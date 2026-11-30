@@ -12,6 +12,7 @@ pub mod codebuff;
 pub mod codex;
 pub mod copilot;
 pub mod copilot_desktop;
+pub mod copilot_session_state;
 pub mod crush;
 pub mod cursor;
 pub mod droid;

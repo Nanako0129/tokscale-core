@@ -127,6 +127,11 @@ pub(crate) fn session_state_event_paths(db_path: &Path) -> std::io::Result<Vec<P
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
+            // A flat `<id>.jsonl` is a Copilot CLI session-state file, read by
+            // its own source; Desktop only reads `<id>/events.jsonl`.
+            if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                continue;
+            }
             return Err(std::io::Error::other(
                 "Copilot Desktop session-state entry is not a directory",
             ));
@@ -261,7 +266,7 @@ fn read_events_metadata(events_path: &Path) -> SessionStateMetadata {
     metadata
 }
 
-fn parse_iso8601_timestamp_ms(value: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601_timestamp_ms(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
         .map(|timestamp| timestamp.timestamp_millis())
         .ok()
@@ -463,6 +468,17 @@ mod tests {
         File::create(dir.path().join("session-state/not-a-directory")).unwrap();
 
         assert!(session_state_event_paths(&db_path).is_err());
+    }
+
+    #[test]
+    fn session_state_dependency_probe_ignores_flat_cli_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data.db");
+        File::create(&db_path).unwrap();
+        let events = write_events(dir.path(), "session-1", &["{}"]);
+        File::create(dir.path().join("session-state/flat-session.jsonl")).unwrap();
+
+        assert_eq!(session_state_event_paths(&db_path).unwrap(), vec![events]);
     }
 
     #[cfg(unix)]

@@ -107,6 +107,10 @@ pub struct ScanResult {
     /// `packages/opencode/src/storage/db.ts` (`getChannelPath`).
     pub opencode_dbs: Vec<PathBuf>,
     pub copilot_desktop_db: Option<PathBuf>,
+    /// Copilot CLI session-state event files: `~/.copilot/session-state/<id>/events.jsonl`
+    /// and flat `<id>.jsonl`. Parsed by their own parser, not the OTEL one, so they
+    /// stay out of `files[Copilot]`.
+    pub copilot_session_state_files: Vec<PathBuf>,
     pub synthetic_db: Option<PathBuf>,
     pub kilo_db: Option<PathBuf>,
     pub hermes_db: Option<PathBuf>,
@@ -126,6 +130,7 @@ impl Default for ScanResult {
             files: std::array::from_fn(|_| Vec::new()),
             opencode_dbs: Vec::new(),
             copilot_desktop_db: None,
+            copilot_session_state_files: Vec::new(),
             synthetic_db: None,
             kilo_db: None,
             hermes_db: None,
@@ -243,6 +248,29 @@ pub fn headless_roots_with_env_strategy(home_dir: &str, use_env_roots: bool) -> 
 
 pub fn headless_roots(home_dir: &str) -> Vec<PathBuf> {
     headless_roots_with_env_strategy(home_dir, true)
+}
+
+/// Event files under a Copilot CLI `session-state` directory: one
+/// `<id>/events.jsonl` per session directory plus flat `<id>.jsonl` files.
+fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(session_state_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                Some(path.join("events.jsonl")).filter(|events| events.is_file())
+            } else {
+                Some(path).filter(|flat| {
+                    flat.is_file() && flat.extension().is_some_and(|ext| ext == "jsonl")
+                })
+            }
+        })
+        .collect();
+    files.sort_unstable();
+    files
 }
 
 pub fn copilot_exporter_path_with_env_strategy(use_env_roots: bool) -> Option<PathBuf> {
@@ -1146,6 +1174,7 @@ impl ScanExclusions {
             files,
             opencode_dbs,
             copilot_desktop_db,
+            copilot_session_state_files,
             // No `ClientId`, so nothing can be excluded for it (see above).
             synthetic_db: _,
             kilo_db,
@@ -1172,6 +1201,7 @@ impl ScanExclusions {
             }
         };
         drop_db(ClientId::Copilot, copilot_desktop_db);
+        copilot_session_state_files.retain(|path| !self.excludes(ClientId::Copilot, path));
         drop_db(ClientId::Kilo, kilo_db);
         drop_db(ClientId::Hermes, hermes_db);
         drop_db(ClientId::Goose, goose_db);
@@ -1772,6 +1802,8 @@ fn scan_all_clients_resolved_inner(
         if exclusions.usable(ClientId::Copilot, &desktop_db) {
             result.copilot_desktop_db = Some(desktop_db);
         }
+        result.copilot_session_state_files =
+            discover_copilot_session_state_files(&home_dir.join(".copilot/session-state"));
         if use_env_roots && context.source_env_is_explicit("COPILOT_OTEL_FILE_EXPORTER_PATH") {
             if let Some(path) = context.source_env_path("COPILOT_OTEL_FILE_EXPORTER_PATH") {
                 let path = path.to_path_buf();
@@ -2281,6 +2313,9 @@ fn scan_all_clients_with_env_strategy_inner(
         if exclusions.usable(ClientId::Copilot, &desktop_db) {
             result.copilot_desktop_db = Some(desktop_db);
         }
+        result.copilot_session_state_files = discover_copilot_session_state_files(
+            &PathBuf::from(home_dir).join(".copilot/session-state"),
+        );
 
         if let Some(path) = copilot_exporter_path_with_env_strategy(use_env_roots) {
             let canonical = std::fs::canonicalize(&path).ok();
@@ -4440,6 +4475,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_copilot_session_state_files_cover_directory_and_flat_layouts() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let state = home.join(".copilot/session-state");
+        fs::create_dir_all(state.join("dir-session")).unwrap();
+        fs::create_dir_all(state.join("no-events")).unwrap();
+        let dir_events = state.join("dir-session/events.jsonl");
+        let flat = state.join("flat-session.jsonl");
+        File::create(&dir_events).unwrap();
+        File::create(&flat).unwrap();
+        File::create(state.join("notes.txt")).unwrap();
+        File::create(state.join("dir-session/other.jsonl")).unwrap();
+
+        let mut expected = vec![dir_events, flat];
+        expected.sort_unstable();
+        for result in scan_both_entries(home, "copilot", false, &ScannerSettings::default()) {
+            assert_eq!(result.copilot_session_state_files, expected);
+            assert!(result.get(ClientId::Copilot).is_empty());
+        }
+        for result in scan_both_entries(home, "claude", false, &ScannerSettings::default()) {
+            assert!(result.copilot_session_state_files.is_empty());
+        }
+    }
+
     /// The backstop: whatever a source's own selection did, the final sweep
     /// clears every file list and every database field under an exclusion.
     /// Fields are listed without `..`, so a new `ScanResult` field must be
@@ -4452,6 +4512,7 @@ mod tests {
             files: std::array::from_fn(|i| vec![at(&format!("f{i}.jsonl"))]),
             opencode_dbs: vec![at("oc.db")],
             copilot_desktop_db: Some(at("copilot.db")),
+            copilot_session_state_files: vec![at("copilot-state.jsonl")],
             synthetic_db: None,
             kilo_db: Some(at("kilo.db")),
             hermes_db: Some(at("hermes.db")),
@@ -4477,6 +4538,7 @@ mod tests {
             files,
             opencode_dbs,
             copilot_desktop_db,
+            copilot_session_state_files,
             synthetic_db: _,
             kilo_db,
             hermes_db,
@@ -4489,6 +4551,7 @@ mod tests {
         } = result;
         assert!(files.iter().all(Vec::is_empty), "file list left populated");
         assert!(opencode_dbs.is_empty() && crush_dbs.is_empty());
+        assert!(copilot_session_state_files.is_empty());
         for (name, db) in [
             ("copilot", copilot_desktop_db),
             ("kilo", kilo_db),
