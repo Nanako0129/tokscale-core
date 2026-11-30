@@ -2964,7 +2964,9 @@ fn dedup_gate_passes(key: &str, seen: &mut HashSet<String>) -> bool {
 /// * Across sources the bare id is treated as one response. Only the CLI side
 ///   was measured (one Mac, 2026-10-28: none of 1157 CLI response ids appeared
 ///   in two conversations); cross-source id collisions are not measured.
-/// * Across sources, in the fixed order IDE -> CLI -> extension, a message
+/// * Across sources, in the fixed order IDE -> CLI -> extension -> IDE rows
+///   dated by a fallback timestamp (see
+///   `sessions::antigravity::parse_antigravity_file_partitioned`), a message
 ///   whose non-empty bare responseId an EARLIER source already recorded is
 ///   dropped; the earlier copy, and its `client`, survives. This deliberately
 ///   differs from upstream tokscale #1362 (one family-wide bare-id set), which
@@ -3023,10 +3025,10 @@ fn for_each_antigravity_family_message(
     mut visit: impl FnMut(ClientId, UnifiedMessage),
 ) {
     type Parser = fn(&Path) -> Vec<UnifiedMessage>;
-    let sources: [(ClientId, Parser, bool); 3] = [
+    let sources: [(ClientId, Parser, bool); 4] = [
         (
             ClientId::Antigravity,
-            sessions::antigravity::parse_antigravity_file,
+            |path| sessions::antigravity::parse_antigravity_file_partitioned(path).0,
             false,
         ),
         (
@@ -3038,6 +3040,13 @@ fn for_each_antigravity_family_message(
             ClientId::AntigravityExtension,
             sessions::antigravity_cli::parse_antigravity_extension_file,
             true,
+        ),
+        // IDE-cache rows dated by a fallback timestamp go last, so a database
+        // row (authoritative timestamp) wins a duplicate response id.
+        (
+            ClientId::Antigravity,
+            |path| sessions::antigravity::parse_antigravity_file_partitioned(path).1,
+            false,
         ),
     ];
     let mut gate = AntigravityFamilyGate::default();
@@ -20647,7 +20656,7 @@ mod tests {
     ) {
         for (source, stem, response_id, seconds) in rows {
             match *source {
-                "ide" => {
+                "ide" | "ide-no-ts" => {
                     let dir = ClientId::Antigravity
                         .data()
                         .resolve_path_with_env_strategy(home.to_str().unwrap(), false);
@@ -20658,11 +20667,19 @@ mod tests {
                     } else {
                         format!(r#","responseId":"{response_id}""#)
                     };
-                    let ms = seconds.unwrap_or(1_789_200_000) * 1000;
+                    // "ide-no-ts": the row has no timestamp (file-mtime fallback).
+                    let ts_field = if *source == "ide-no-ts" {
+                        String::new()
+                    } else {
+                        format!(
+                            r#","timestamp":{}"#,
+                            seconds.unwrap_or(1_789_200_000) * 1000
+                        )
+                    };
                     std::fs::write(
                         dir.join(format!("{stem}.jsonl")),
                         format!(
-                            r#"{{"type":"usage","sessionId":"{stem}","modelId":"gemini-3-flash-a","timestamp":{ms},"input":100,"output":10{id_field}}}"#
+                            r#"{{"type":"usage","sessionId":"{stem}","modelId":"gemini-3-flash-a"{ts_field},"input":100,"output":10{id_field}}}"#
                         ) + "\n",
                     )
                     .unwrap();
@@ -20718,6 +20735,19 @@ mod tests {
             (
                 "(i) IDE + CLI same id: IDE kept, CLI dropped",
                 &[("ide", "ide-1", "R1", None), ("cli", "cli-1", "R1", None)],
+                &[("antigravity", 1, 100)],
+            ),
+            (
+                "(i') IDE row without timestamp + CLI same id: CLI kept, IDE dropped",
+                &[
+                    ("ide-no-ts", "ide-1", "R1", None),
+                    ("cli", "cli-1", "R1", None),
+                ],
+                &[("antigravity-cli", 1, 500)],
+            ),
+            (
+                "(i'') IDE row without timestamp, no database copy: counted",
+                &[("ide-no-ts", "ide-1", "R1", None)],
                 &[("antigravity", 1, 100)],
             ),
             (
