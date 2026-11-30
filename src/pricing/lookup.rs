@@ -99,6 +99,10 @@ const FULL_SESSION_LONG_CONTEXT_LITELLM_KEYS: &[&str] = &[
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
+    "gpt-6.1-sol",
+    "gpt-6.1-sol-2026-09-29",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
 ];
 
 const MIN_FUZZY_MATCH_LEN: usize = 5;
@@ -3786,6 +3790,41 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_1_pro_ids_resolve_to_the_moonshot_rows() {
+        let row = |input, output| ModelPricing {
+            input_cost_per_token: Some(input),
+            output_cost_per_token: Some(output),
+            ..Default::default()
+        };
+        let mut openrouter = HashMap::new();
+        openrouter.insert("moonshotai/kimi-k3.1-pro".to_string(), row(2e-6, 1e-5));
+        openrouter.insert(
+            "moonshotai/kimi-k3.1-pro-highspeed".to_string(),
+            row(4e-6, 2e-5),
+        );
+        let lookup = PricingLookup::new(HashMap::new(), openrouter, HashMap::new());
+        for (model, key, input, output) in [
+            ("k3.1-pro", "moonshotai/kimi-k3.1-pro", 2e-6, 1e-5),
+            ("kimi-code/k3.1-pro", "moonshotai/kimi-k3.1-pro", 2e-6, 1e-5),
+            (
+                "k3.1-pro-highspeed",
+                "moonshotai/kimi-k3.1-pro-highspeed",
+                4e-6,
+                2e-5,
+            ),
+        ] {
+            let result = lookup.lookup(model).unwrap_or_else(|| panic!("{model}"));
+            assert_eq!(result.matched_key, key, "{model}");
+            assert_eq!(result.pricing.input_cost_per_token, Some(input), "{model}");
+            assert_eq!(
+                result.pricing.output_cost_per_token,
+                Some(output),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn test_opencode_zen_kimi_k2_5_aliases_unchanged() {
         let lookup = create_lookup();
 
@@ -7201,6 +7240,88 @@ mod tests {
             let actual = cost(&result, 250_000, 10_000, 50_000);
             let expected = 250_000.0 * 0.000020 + 10_000.0 * 0.000075 + 50_000.0 * 0.000002;
             assert!((actual - expected).abs() < 1e-12, "{key} with cache read");
+        }
+    }
+
+    #[test]
+    fn gpt_6_1_and_6_2_models_use_full_request_rates_above_272k() {
+        // Long-context rates apply to the whole request once input plus cache
+        // exceeds 272k tokens: 2x input and cached input, 1.5x output.
+        for (model, input, output, cached) in [
+            ("gpt-6.1-sol", 2e-6, 10e-6, 0.1e-6),
+            ("gpt-6.1-sol-2026-09-29", 2e-6, 10e-6, 0.1e-6),
+            ("openai/gpt-6.1-sol", 2e-6, 10e-6, 0.1e-6),
+            ("gpt-6.2-sol", 2e-6, 10e-6, 0.1e-6),
+            ("openai/gpt-6.2-sol", 2e-6, 10e-6, 0.1e-6),
+            ("gpt-6.2-astra", 8e-6, 40e-6, 0.4e-6),
+            ("openai/gpt-6.2-astra", 8e-6, 40e-6, 0.4e-6),
+        ] {
+            let result = lookup_result(
+                model,
+                "LiteLLM",
+                ModelPricing {
+                    input_cost_per_token: Some(input),
+                    input_cost_per_token_above_272k_tokens: Some(input * 2.0),
+                    output_cost_per_token: Some(output),
+                    output_cost_per_token_above_272k_tokens: Some(output * 1.5),
+                    cache_read_input_token_cost: Some(cached),
+                    cache_read_input_token_cost_above_272k_tokens: Some(cached * 2.0),
+                    ..Default::default()
+                },
+            );
+            let usage = |input| TokenBreakdown {
+                input,
+                output: 10,
+                cache_read: 1_999,
+                ..Default::default()
+            };
+            let cost =
+                |input| compute_cost_and_coverage_for_lookup_result(&result, &usage(input)).cost;
+
+            // 270,001 + 1,999 = 272,000 exactly: base rates.
+            let expected_base = 270_001.0 * input + 10.0 * output + 1_999.0 * cached;
+            assert!(
+                (cost(270_001) - expected_base).abs() < 1e-12,
+                "base rate mismatch for {model}"
+            );
+
+            // One token over: the whole request at the long-context rates.
+            let expected_high =
+                270_002.0 * input * 2.0 + 10.0 * output * 1.5 + 1_999.0 * cached * 2.0;
+            assert!(
+                (cost(270_002) - expected_high).abs() < 1e-12,
+                "long rate mismatch for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_miss_gpt_6_ids_keep_progressive_pricing() {
+        // Only the exact identities (or a dated snapshot) are request-wide.
+        let pricing = ModelPricing {
+            input_cost_per_token: Some(1e-6),
+            input_cost_per_token_above_272k_tokens: Some(2e-6),
+            ..Default::default()
+        };
+        for key in ["gpt-6.2-astra-law", "gpt-6.1-astra", "gpt-6.1-sol-law"] {
+            assert!(
+                !uses_full_session_long_context_tier(&lookup_result(
+                    key,
+                    "LiteLLM",
+                    pricing.clone()
+                )),
+                "{key}"
+            );
+            let cost = compute_cost_and_coverage_for_lookup_result(
+                &lookup_result(key, "LiteLLM", pricing.clone()),
+                &TokenBreakdown {
+                    input: 272_001,
+                    ..Default::default()
+                },
+            )
+            .cost;
+            // Marginal: only the one token above 272k pays the higher rate.
+            assert!((cost - (272_000.0 * 1e-6 + 2e-6)).abs() < 1e-12, "{key}");
         }
     }
 

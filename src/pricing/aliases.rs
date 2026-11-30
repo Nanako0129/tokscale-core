@@ -38,6 +38,10 @@ static MODEL_ALIASES: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
     m.insert("k3", "kimi-k3");
     // The long-context spelling must resolve to the same row as bare `k3`.
     m.insert("k3-256k", "kimi-k3");
+    // Kimi CLI reports `k3.1-pro`; the Moonshot API row is `kimi-k3.1-pro`
+    // ($2 / $10 per 1M, $0.20 cached input), highspeed $4 / $20.
+    m.insert("k3.1-pro", "kimi-k3.1-pro");
+    m.insert("k3.1-pro-highspeed", "kimi-k3.1-pro-highspeed");
     // Kimi Work (the Kimi desktop app's agent mode) embeds the same kimi-code
     // kernel and writes the same wire protocol, but reports its own ids.
     // Unaliased they fuzzy-match badly: upstream measured `k2d6-agent` landing
@@ -393,6 +397,12 @@ mod tests {
     fn resolves_kimi_coding_plan_and_work_ids_to_their_underlying_models() {
         assert_eq!(resolve_alias("k3"), Some("kimi-k3"));
         assert_eq!(resolve_alias("k3-256k"), Some("kimi-k3"));
+        assert_eq!(resolve_alias("k3.1-pro"), Some("kimi-k3.1-pro"));
+        assert_eq!(
+            resolve_alias("k3.1-pro-highspeed"),
+            Some("kimi-k3.1-pro-highspeed")
+        );
+        assert_eq!(resolve_alias("K3.1-PRO"), Some("kimi-k3.1-pro"));
         assert_eq!(resolve_alias("k2d6-agent"), Some("kimi-k2.6"));
         assert_eq!(resolve_alias("k3-agent"), Some("kimi-k3"));
         assert_eq!(resolve_alias("k3-agent-swarm"), Some("kimi-k3"));
