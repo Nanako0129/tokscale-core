@@ -15,10 +15,10 @@
 //! prost decoder (the IDE path receives JSON because the language server does
 //! the proto→JSON conversion), so this module ships a tiny wire-format reader
 //! and pulls only the few fields it needs. The field numbers below were
-//! reverse-engineered from real databases and cross-checked across 6 sessions
-//! / 140 turns (`#9 + #10 == #3`, i.e. output + thinking == total output;
-//! `#5`/cacheRead only appears once a cached prefix exists and grows with the
-//! conversation):
+//! read from real databases and the protobuf descriptors of the installed
+//! Antigravity binaries (`#9 + #10 == #3`, i.e. thinking + response output ==
+//! total output; `#5`/cacheRead only appears once a cached prefix exists and
+//! grows with the conversation). Mapping follows upstream tokscale #1611:
 //!
 //! - `gen_metadata.#1`            → chatModel message
 //!   - `#19` (string)            → responseModel (e.g. `gemini-3-flash-a`)
@@ -28,11 +28,14 @@
 //!   - `#9.#4` = `{#1: seconds, #2: nanos}` → per-generation wall-clock time
 //!     (agy <= 1.1.17; 1.1.18+ dropped it, see `read_step_timestamps`)
 //!   - `#4`                      → usage message
-//!     - `#1` (varint, const)    → fixed system-prompt tokens (≈1132)
-//!     - `#2` (varint)           → newly-processed (non-cached) input tokens
+//!     - `#1` (varint)           → model enum, `1000 + N` for
+//!       `MODEL_PLACEHOLDER_M<N>` (e.g. 1132); NOT a token count
+//!     - `#2` (varint)           → input tokens
+//!     - `#3` (varint)           → total output tokens (`#9 + #10`)
+//!     - `#4` (varint)           → cacheWrite tokens
 //!     - `#5` (varint)           → cacheRead tokens
-//!     - `#9` (varint)           → output (text) tokens
-//!     - `#10` (varint)          → thinking / reasoning tokens
+//!     - `#9` (varint)           → thinking / reasoning output tokens
+//!     - `#10` (varint)          → response (text) output tokens
 //!     - `#11` (string)          → responseId (dedup key)
 //! - `trajectory_metadata_blob.#2` = `{#1: seconds, #2: nanos}` → created-at
 //! - `trajectory_metadata_blob.#1.#1` (string)                  → workspace URI
@@ -145,20 +148,22 @@ fn parse_gen_metadata(
         .or(by_gen_idx)
         .unwrap_or(session_timestamp);
 
-    // input = fixed system prompt (#1) + newly-processed input (#2). The
-    // constant #1 is, to the best of our reverse-engineering, the agent's fixed
-    // system prompt and counts as billable input; if an official schema later
-    // contradicts this, only the input total needs revisiting.
+    // #1 is the model enum (1000 + N), not tokens, and is ignored here: input
+    // is #2, cache write #4, cache read #5, reasoning #9, response output #10.
+    // A row without #10 falls back to total output (#3) minus reasoning.
     // Clamp untrusted u64 varints into i64 (a corrupt/malicious blob could
-    // encode a value > i64::MAX, which `as i64` would wrap to a negative count)
-    // and combine with saturating_add so totals never overflow.
+    // encode a value > i64::MAX, which `as i64` would wrap to a negative count).
     let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    let input = to_i64(varint_field(usage, 1).unwrap_or(0))
-        .saturating_add(to_i64(varint_field(usage, 2).unwrap_or(0)));
+    let input = to_i64(varint_field(usage, 2).unwrap_or(0));
+    let total_output = to_i64(varint_field(usage, 3).unwrap_or(0));
+    let cache_write = to_i64(varint_field(usage, 4).unwrap_or(0));
     let cache_read = to_i64(varint_field(usage, 5).unwrap_or(0));
-    let output = to_i64(varint_field(usage, 9).unwrap_or(0));
-    let reasoning = to_i64(varint_field(usage, 10).unwrap_or(0));
-    if input == 0 && output == 0 && cache_read == 0 && reasoning == 0 {
+    let reasoning = to_i64(varint_field(usage, 9).unwrap_or(0));
+    let output = match to_i64(varint_field(usage, 10).unwrap_or(0)) {
+        0 => total_output.saturating_sub(reasoning),
+        response => response,
+    };
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
         return None;
     }
 
@@ -200,7 +205,7 @@ fn parse_gen_metadata(
             input,
             output,
             cache_read,
-            cache_write: 0,
+            cache_write,
             reasoning,
             cache_write_1h: 0,
         },
@@ -582,11 +587,12 @@ mod tests {
         native_ts: Option<(u64, u64)>,
     ) -> Vec<u8> {
         let mut usage = Vec::new();
-        usage.extend(enc_varint(1, 1132)); // fixed system prompt
-        usage.extend(enc_varint(2, 500)); // new input
+        usage.extend(enc_varint(1, 1132)); // model enum (M132), not tokens
+        usage.extend(enc_varint(2, 500)); // input
+        usage.extend(enc_varint(3, 340)); // total output
         usage.extend(enc_varint(5, 16000)); // cacheRead
-        usage.extend(enc_varint(9, 300)); // output
-        usage.extend(enc_varint(10, 40)); // thinking
+        usage.extend(enc_varint(9, 40)); // thinking
+        usage.extend(enc_varint(10, 300)); // response output
         if let Some(resp_id) = response_id {
             usage.extend(enc_len(11, resp_id)); // responseId
         }
@@ -616,7 +622,7 @@ mod tests {
         let mut usage = Vec::new();
         usage.extend(enc_varint(1, 1132));
         usage.extend(enc_varint(2, 500));
-        usage.extend(enc_varint(9, 300));
+        usage.extend(enc_varint(10, 300));
         usage.extend(enc_len(11, b"resp-1"));
 
         let mut chat_model = Vec::new();
@@ -662,7 +668,7 @@ mod tests {
         assert_eq!(msg.client, "antigravity-cli");
         assert_eq!(msg.model_id, "gemini-3.5-flash-high");
         assert_eq!(msg.provider_id, "google");
-        assert_eq!(msg.tokens.input, 1632);
+        assert_eq!(msg.tokens.input, 500);
         assert_eq!(msg.tokens.output, 300);
         assert_eq!(msg.tokens.cache_read, 16000);
         assert_eq!(msg.tokens.reasoning, 40);
@@ -707,9 +713,8 @@ mod tests {
         // A corrupt/malicious blob encoding a varint > i64::MAX must clamp to a
         // non-negative i64 (saturating), never wrap `as i64` to a negative count.
         let mut usage = Vec::new();
-        usage.extend(enc_varint(1, u64::MAX)); // huge fixed system prompt
-        usage.extend(enc_varint(2, 10)); // + small input -> saturating_add
-        usage.extend(enc_varint(9, u64::MAX)); // huge output
+        usage.extend(enc_varint(2, u64::MAX)); // huge input
+        usage.extend(enc_varint(10, u64::MAX)); // huge output
         usage.extend(enc_len(11, b"resp-overflow"));
         let mut chat_model = Vec::new();
         chat_model.extend(enc_len(4, &usage));
@@ -721,7 +726,7 @@ mod tests {
             parse_gen_metadata_default(&blob, "s", 1_000, &StepTimestamps::default(), &mut seen)
                 .expect("parses");
         assert_eq!(msg.tokens.output, i64::MAX);
-        assert_eq!(msg.tokens.input, i64::MAX); // saturating_add, not negative
+        assert_eq!(msg.tokens.input, i64::MAX); // clamped, not negative
         assert!(msg.tokens.input >= 0 && msg.tokens.output >= 0);
     }
 
@@ -761,7 +766,7 @@ mod tests {
         assert_eq!(message.model_id, "gemini-3.5-flash-high");
         assert_eq!(message.provider_id, "google");
         assert_eq!(message.session_id, "session-test");
-        assert_eq!(message.tokens.input, 1632); // 1132 + 500
+        assert_eq!(message.tokens.input, 500); // #2 only; #1 is the model enum
         assert_eq!(message.tokens.cache_read, 16000);
         assert_eq!(message.tokens.output, 300);
         assert_eq!(message.tokens.reasoning, 40);
@@ -795,7 +800,7 @@ mod tests {
         assert_eq!(messages[0].client, "antigravity-extension");
         assert_eq!(messages[0].session_id, "extension-conversation");
         assert_eq!(messages[0].dedup_key.as_deref(), Some("resp-1"));
-        assert_eq!(messages[0].tokens.input, 1632);
+        assert_eq!(messages[0].tokens.input, 500);
     }
 
     #[test]
@@ -827,7 +832,7 @@ mod tests {
 
         let mut usage = Vec::new();
         usage.extend(enc_varint(2, 500)); // input
-        usage.extend(enc_varint(9, 300)); // output
+        usage.extend(enc_varint(10, 300)); // output
         usage.extend(enc_len(11, b"with-time")); // responseId
 
         // #9 wraps a sub-message whose #4 is the {seconds, nanos} Timestamp.
@@ -1032,40 +1037,66 @@ mod tests {
         );
     }
 
-    #[test]
-    fn output_and_thinking_map_to_fields_9_and_10() {
-        // Lock the field-mapping contract asserted by the module doc-comment:
-        // `#9 + #10 == #3` (output + thinking == stored total output). Build a
-        // synthetic blob where #9=output, #10=thinking, #3=output+thinking and
-        // verify the parsed message keeps #9 as output and #10 as reasoning.
-        let output = 300u64;
-        let thinking = 40u64;
-        let total_output = output + thinking; // #3
-
+    fn usage_blob(fields: &[(u64, u64)]) -> Vec<u8> {
         let mut usage = Vec::new();
-        usage.extend(enc_varint(1, 1132)); // fixed system prompt
-        usage.extend(enc_varint(2, 500)); // new input
-        usage.extend(enc_varint(3, total_output)); // stored total output (#3)
-        usage.extend(enc_varint(9, output)); // output (#9)
-        usage.extend(enc_varint(10, thinking)); // thinking (#10)
-        usage.extend(enc_len(11, b"invariant-1"));
-
+        for &(field, value) in fields {
+            usage.extend(enc_varint(field, value));
+        }
+        usage.extend(enc_len(11, b"mapping-1"));
         let mut chat_model = Vec::new();
         chat_model.extend(enc_len(4, &usage));
         chat_model.extend(enc_len(19, b"gemini-3-flash-a"));
-        let blob = enc_len(1, &chat_model);
+        enc_len(1, &chat_model)
+    }
 
+    fn parse_usage_blob(fields: &[(u64, u64)]) -> Option<UnifiedMessage> {
         let mut seen = HashSet::new();
-        let message =
-            parse_gen_metadata_default(&blob, "session", 0, &StepTimestamps::default(), &mut seen)
-                .unwrap();
-        assert_eq!(message.tokens.output, output as i64);
-        assert_eq!(message.tokens.reasoning, thinking as i64);
-        // The contract: the two component fields sum to the stored total.
-        assert_eq!(
-            (message.tokens.output + message.tokens.reasoning) as u64,
-            total_output
-        );
+        parse_gen_metadata_default(
+            &usage_blob(fields),
+            "session",
+            0,
+            &StepTimestamps::default(),
+            &mut seen,
+        )
+    }
+
+    #[test]
+    fn usage_fields_map_to_distinct_token_fields() {
+        // #1 is the model enum (1000 + N) and must contribute nothing.
+        let message = parse_usage_blob(&[
+            (1, 1132),
+            (2, 500),
+            (3, 340),
+            (4, 7000),
+            (5, 16000),
+            (9, 40),
+            (10, 300),
+        ])
+        .unwrap();
+        assert_eq!(message.tokens.input, 500);
+        assert_eq!(message.tokens.output, 300);
+        assert_eq!(message.tokens.reasoning, 40);
+        assert_eq!(message.tokens.cache_write, 7000);
+        assert_eq!(message.tokens.cache_read, 16000);
+        assert_eq!(message.tokens.cache_write_1h, 0);
+        // The contract: reasoning + output == the stored total (#3).
+        assert_eq!(message.tokens.output + message.tokens.reasoning, 340);
+    }
+
+    #[test]
+    fn missing_response_output_falls_back_to_total_minus_reasoning() {
+        let message = parse_usage_blob(&[(1, 1132), (2, 500), (3, 340), (9, 40)]).unwrap();
+        assert_eq!(message.tokens.output, 300);
+        assert_eq!(message.tokens.reasoning, 40);
+    }
+
+    #[test]
+    fn cache_write_only_row_is_not_skipped() {
+        let message = parse_usage_blob(&[(1, 1132), (4, 123)]).unwrap();
+        assert_eq!(message.tokens.cache_write, 123);
+        assert_eq!(message.tokens.input, 0);
+        // The enum alone is not usage.
+        assert!(parse_usage_blob(&[(1, 1132)]).is_none());
     }
 
     #[test]
@@ -1169,7 +1200,7 @@ mod tests {
         let session_fallback = 222_000_i64;
         let mut usage = Vec::new();
         usage.extend(enc_varint(2, 500)); // input
-        usage.extend(enc_varint(9, 300)); // output
+        usage.extend(enc_varint(10, 300)); // output
         usage.extend(enc_len(11, b"bad-nanos")); // responseId
 
         let mut gen_time = Vec::new();
@@ -1576,7 +1607,7 @@ mod tests {
     fn build_row_with_gen9(gen9: &[u8], response_id: &str) -> Vec<u8> {
         let mut usage = Vec::new();
         usage.extend(enc_varint(2, 500)); // input
-        usage.extend(enc_varint(9, 300)); // output
+        usage.extend(enc_varint(10, 300)); // output
         usage.extend(enc_len(11, response_id.as_bytes())); // responseId
 
         let mut chat_model = Vec::new();
