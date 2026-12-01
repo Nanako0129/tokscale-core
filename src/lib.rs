@@ -214,19 +214,34 @@ fn retain_for_requested_clients(
             && sessions::synthetic::matches_synthetic_filter(client, model_id, provider_id))
 }
 
+/// OTEL spans are the whole-session authority; Desktop aggregates fill sessions
+/// OTEL lacks; session-state event files fill sessions neither reports. One
+/// session is counted by exactly one of the three.
 fn prefer_copilot_otel_messages(
     mut otel_messages: Vec<UnifiedMessage>,
     desktop_messages: Vec<UnifiedMessage>,
+    session_state_messages: Vec<UnifiedMessage>,
 ) -> Vec<UnifiedMessage> {
-    let otel_sessions: HashSet<String> = otel_messages
+    let mut covered: HashSet<String> = otel_messages
         .iter()
         .map(|message| message.session_id.clone())
         .collect();
-    otel_messages.extend(
-        desktop_messages
-            .into_iter()
-            .filter(|message| !otel_sessions.contains(message.session_id.as_str())),
-    );
+    let desktop_messages: Vec<_> = desktop_messages
+        .into_iter()
+        .filter(|message| !covered.contains(message.session_id.as_str()))
+        .collect();
+    covered.extend(desktop_messages.iter().map(|m| m.session_id.clone()));
+    otel_messages.extend(desktop_messages);
+    // The directory and flat layouts can hold the same session, so repeated
+    // event keys count once here for every lane, not only the streaming one.
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    otel_messages.extend(session_state_messages.into_iter().filter(|message| {
+        !covered.contains(message.session_id.as_str())
+            && message
+                .dedup_key
+                .as_ref()
+                .is_none_or(|key| seen_keys.insert(key.clone()))
+    }));
     otel_messages
 }
 
@@ -1133,6 +1148,10 @@ fn scan_result_cache_sources(
         ClientId::Copilot,
         scan_result.copilot_desktop_db.iter().cloned().collect(),
     );
+    add(
+        ClientId::Copilot,
+        scan_result.copilot_session_state_files.clone(),
+    );
     add(ClientId::Zed, scan_result.zed_db_paths());
     add(
         ClientId::Zcode,
@@ -1699,26 +1718,29 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         }
     }
 
-    let copilot_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Copilot)
-        .par_iter()
-        .map(|path| {
-            load_or_parse_source(
-                path,
-                message_cache::CacheIdentity::for_client(ClientId::Copilot),
-                &source_cache,
-                None,
-                sessions::copilot::parse_copilot_file,
-            )
-        })
-        .collect();
-    let mut copilot_otel_messages = Vec::new();
-    for outcome in copilot_outcomes {
-        copilot_otel_messages.extend(outcome.messages);
-        if let Some(entry) = outcome.cache_entry {
-            source_cache.insert(entry);
+    let copilot_identity = message_cache::CacheIdentity::for_client(ClientId::Copilot);
+    let mut copilot_file_messages = |paths: &[PathBuf], parse: fn(&Path) -> Vec<UnifiedMessage>| {
+        let outcomes: Vec<CachedParseOutcome> = paths
+            .par_iter()
+            .map(|path| load_or_parse_source(path, copilot_identity, &source_cache, None, parse))
+            .collect();
+        let mut messages = Vec::new();
+        for outcome in outcomes {
+            messages.extend(outcome.messages);
+            if let Some(entry) = outcome.cache_entry {
+                source_cache.insert(entry);
+            }
         }
-    }
+        messages
+    };
+    let copilot_otel_messages = copilot_file_messages(
+        scan_result.get(ClientId::Copilot),
+        sessions::copilot::parse_copilot_file,
+    );
+    let copilot_state_messages = copilot_file_messages(
+        &scan_result.copilot_session_state_files,
+        sessions::copilot_session_state::parse_copilot_session_state_file,
+    );
     let mut copilot_desktop_messages = Vec::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         let outcome = load_or_parse_source_with_fingerprint(
@@ -1735,12 +1757,16 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         }
     }
     all_messages.extend(
-        prefer_copilot_otel_messages(copilot_otel_messages, copilot_desktop_messages)
-            .into_iter()
-            .map(|mut message| {
-                apply_pricing_if_available(&mut message, pricing);
-                message
-            }),
+        prefer_copilot_otel_messages(
+            copilot_otel_messages,
+            copilot_desktop_messages,
+            copilot_state_messages,
+        )
+        .into_iter()
+        .map(|mut message| {
+            apply_pricing_if_available(&mut message, pricing);
+            message
+        }),
     );
 
     let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
@@ -4803,61 +4829,63 @@ where
     // ---- Copilot OTEL + Desktop aggregate (whole-session OTEL authority) ----
     {
         let otel_paths = scan_result.get(ClientId::Copilot);
-        if !otel_paths.is_empty() || scan_result.copilot_desktop_db.is_some() {
-            source_cache.ensure_namespace_loaded(message_cache::CacheIdentity::for_client(
-                ClientId::Copilot,
-            ));
+        let state_paths = &scan_result.copilot_session_state_files;
+        let copilot_identity = message_cache::CacheIdentity::for_client(ClientId::Copilot);
+        if !otel_paths.is_empty()
+            || !state_paths.is_empty()
+            || scan_result.copilot_desktop_db.is_some()
+        {
+            source_cache.ensure_namespace_loaded(copilot_identity);
         }
-        let mut raw_by_path: Vec<Option<Vec<UnifiedMessage>>> =
-            (0..otel_paths.len()).map(|_| None).collect();
-        let mut miss_paths: Vec<(usize, &PathBuf)> = Vec::new();
+        let mut load_copilot_files = |paths: &[PathBuf],
+                                      parse: fn(&Path) -> Vec<UnifiedMessage>|
+         -> Vec<UnifiedMessage> {
+            let mut raw_by_path: Vec<Option<Vec<UnifiedMessage>>> =
+                (0..paths.len()).map(|_| None).collect();
+            let mut miss_paths: Vec<(usize, &PathBuf)> = Vec::new();
 
-        for (index, path) in otel_paths.iter().enumerate() {
-            let fingerprint = message_cache::SourceFingerprint::from_path_samples_only(path);
-            let cache_hit = fingerprint.as_ref().and_then(|fingerprint| {
-                source_cache
-                    .get(
-                        message_cache::CacheIdentity::for_client(ClientId::Copilot),
-                        path,
-                    )
-                    .filter(|cached| {
+            for (index, path) in paths.iter().enumerate() {
+                let fingerprint = message_cache::SourceFingerprint::from_path_samples_only(path);
+                let cache_hit = fingerprint.as_ref().and_then(|fingerprint| {
+                    source_cache.get(copilot_identity, path).filter(|cached| {
                         cached.fingerprint == *fingerprint && !cached.messages.is_empty()
                     })
-            });
-            if let Some(cached) = cache_hit {
-                raw_by_path[index] = Some(cached.messages.clone());
-            } else {
-                miss_paths.push((index, path));
-            }
-        }
-
-        let parsed_misses: Vec<(usize, &PathBuf, Vec<UnifiedMessage>)> = miss_paths
-            .par_iter()
-            .map(|(index, path)| (*index, *path, sessions::copilot::parse_copilot_file(path)))
-            .collect();
-        for (index, path, messages) in parsed_misses {
-            if !messages.is_empty() {
-                if let Some(fingerprint) =
-                    message_cache::SourceFingerprint::from_path_samples_only(path)
-                {
-                    source_cache.insert(message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::for_client(ClientId::Copilot),
-                        path,
-                        fingerprint,
-                        messages.clone(),
-                        Vec::new(),
-                        None,
-                    ));
+                });
+                if let Some(cached) = cache_hit {
+                    raw_by_path[index] = Some(cached.messages.clone());
+                } else {
+                    miss_paths.push((index, path));
                 }
             }
-            raw_by_path[index] = Some(messages);
-        }
 
-        let otel_messages = raw_by_path
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect::<Vec<_>>();
+            let parsed_misses: Vec<(usize, &PathBuf, Vec<UnifiedMessage>)> = miss_paths
+                .par_iter()
+                .map(|(index, path)| (*index, *path, parse(path)))
+                .collect();
+            for (index, path, messages) in parsed_misses {
+                if !messages.is_empty() {
+                    if let Some(fingerprint) =
+                        message_cache::SourceFingerprint::from_path_samples_only(path)
+                    {
+                        source_cache.insert(message_cache::CachedSourceEntry::new(
+                            copilot_identity,
+                            path,
+                            fingerprint,
+                            messages.clone(),
+                            Vec::new(),
+                            None,
+                        ));
+                    }
+                }
+                raw_by_path[index] = Some(messages);
+            }
+            raw_by_path.into_iter().flatten().flatten().collect()
+        };
+        let otel_messages = load_copilot_files(otel_paths, sessions::copilot::parse_copilot_file);
+        let state_messages = load_copilot_files(
+            state_paths,
+            sessions::copilot_session_state::parse_copilot_session_state_file,
+        );
         let desktop_messages = scan_result
             .copilot_desktop_db
             .as_ref()
@@ -4895,7 +4923,9 @@ where
             .unwrap_or_default();
 
         let mut seen_keys: HashSet<String> = HashSet::new();
-        for mut message in prefer_copilot_otel_messages(otel_messages, desktop_messages) {
+        for mut message in
+            prefer_copilot_otel_messages(otel_messages, desktop_messages, state_messages)
+        {
             message.refresh_derived_fields();
             reprice_lane_message(&mut message, pricing, false);
             if !passes_client(&message) {
@@ -6070,6 +6100,9 @@ fn latest_source_mtime_ms_from_scan(scan_result: &scanner::ScanResult) -> u64 {
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         latest = latest.max(copilot_desktop_source_mtime_ms(db_path).unwrap_or(0));
     }
+    for path in &scan_result.copilot_session_state_files {
+        latest = latest.max(file_mtime_ms(path).unwrap_or(0));
+    }
     // jcode snapshots (`session_*.json`) carry a sibling `.journal.jsonl`
     // append-log; jcode writes new turns there between snapshot rewrites,
     // leaving the snapshot's mtime untouched. The snapshot itself is already
@@ -6210,6 +6243,7 @@ fn local_source_change_token_inner(scan_result: &scanner::ScanResult) -> Result<
         );
     }
 
+    paths.extend(scan_result.copilot_session_state_files.iter().cloned());
     for snapshot in scan_result.get(ClientId::Jcode) {
         paths.push(message_cache::jcode_journal_path(snapshot));
     }
@@ -6420,9 +6454,16 @@ fn grok_source_mtime_ms(source_path: &Path) -> Option<u64> {
 /// Any stat failure keeps the file — over-parsing is safe, silently skipping is
 /// not.
 fn prune_scan_result_by_mtime(scan_result: &mut scanner::ScanResult, threshold_ms: u64) {
-    let copilot_desktop_fresh = scan_result.copilot_desktop_db.as_ref().is_some_and(|path| {
-        copilot_desktop_source_mtime_ms(path).is_none_or(|mtime| mtime >= threshold_ms)
-    });
+    scan_result
+        .copilot_session_state_files
+        .retain(|path| file_mtime_ms(path).is_none_or(|mtime| mtime >= threshold_ms));
+    // A fresh event file may belong to a session an older OTEL or Desktop
+    // source also reports; keep those complete so the selector suppresses it
+    // exactly as a full scan does.
+    let copilot_desktop_fresh = !scan_result.copilot_session_state_files.is_empty()
+        || scan_result.copilot_desktop_db.as_ref().is_some_and(|path| {
+            copilot_desktop_source_mtime_ms(path).is_none_or(|mtime| mtime >= threshold_ms)
+        });
     if !copilot_desktop_fresh {
         scan_result.copilot_desktop_db = None;
     }
@@ -6708,11 +6749,19 @@ fn parse_local_clients_inner(
         .as_ref()
         .map(|path| sessions::copilot_desktop::parse_copilot_desktop_db(path))
         .unwrap_or_default();
-    let copilot_msgs: Vec<ParsedMessage> =
-        prefer_copilot_otel_messages(copilot_otel_messages, copilot_desktop_messages)
-            .iter()
-            .map(unified_to_parsed)
-            .collect();
+    let copilot_state_messages: Vec<UnifiedMessage> = scan_result
+        .copilot_session_state_files
+        .par_iter()
+        .flat_map(|path| sessions::copilot_session_state::parse_copilot_session_state_file(path))
+        .collect();
+    let copilot_msgs: Vec<ParsedMessage> = prefer_copilot_otel_messages(
+        copilot_otel_messages,
+        copilot_desktop_messages,
+        copilot_state_messages,
+    )
+    .iter()
+    .map(unified_to_parsed)
+    .collect();
     let copilot_count = copilot_msgs.len() as i32;
     counts.set(ClientId::Copilot, copilot_count);
     messages.extend(copilot_msgs);
@@ -11492,6 +11541,156 @@ mod tests {
         }
     }
 
+    /// Event-file records for one session: `(event id, timestamp, input tokens)`.
+    fn write_copilot_session_state(
+        home: &Path,
+        relative: &str,
+        records: &[(&str, &str, i64)],
+    ) -> PathBuf {
+        let path = home.join(".copilot/session-state").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines: String = records
+            .iter()
+            .map(|(id, timestamp, input)| {
+                format!(
+                    "{{\"type\":\"session.usage_record\",\"id\":\"{id}\",\"timestamp\":\"{timestamp}\",\"data\":{{\"usage\":{{\"model\":\"gpt-5.4-mini\",\"inputTokens\":{input},\"outputTokens\":1}}}}}}\n"
+                )
+            })
+            .collect();
+        std::fs::write(&path, lines).unwrap();
+        path
+    }
+
+    /// `(message count, input tokens)` as seen by the materialized lane, the
+    /// shipping streaming lane and the count consumer.
+    fn copilot_consumer_totals(home: &Path) -> [(usize, i64); 3] {
+        let home_str = home.to_str().unwrap();
+        let clients = ["copilot".to_string()];
+        let sum = |messages: &[UnifiedMessage]| {
+            (
+                messages.len(),
+                messages.iter().map(|m| m.tokens.input).sum::<i64>(),
+            )
+        };
+        let materialized = super::parse_local_unified_messages_resolved(
+            copilot_local_options(home),
+            home_str,
+            &clients,
+            None,
+        )
+        .unwrap();
+        let mut streamed = Vec::new();
+        scan_messages_streaming(
+            home_str,
+            &clients,
+            None,
+            false,
+            &scanner::ScannerSettings::default(),
+            &|_| true,
+            &mut |message| streamed.push(message.clone()),
+        );
+        let counted = parse_local_clients(copilot_local_options(home)).unwrap();
+        [
+            sum(&materialized),
+            sum(&streamed),
+            (
+                counted.counts.get(ClientId::Copilot) as usize,
+                counted.messages.iter().map(|m| m.input).sum(),
+            ),
+        ]
+    }
+
+    fn copilot_session_state_fixture(home: &Path) {
+        let (_, connection) = copilot_desktop_test_db(home);
+        insert_copilot_desktop_session(
+            &connection,
+            "desk-s",
+            "gpt-5.4-mini",
+            100,
+            10,
+            0,
+            0,
+            "2026-07-01T12:34:56Z",
+            None,
+        );
+        write_copilot_otel_message(home, "otel-s", 1_735_689_600, 10, 1, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_session_state_control_without_event_files_is_unchanged() {
+        let source_home = tempfile::TempDir::new().unwrap();
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        copilot_session_state_fixture(source_home.path());
+        assert!(!source_home.path().join(".copilot/session-state").exists());
+
+        // OTEL 10 + Desktop 100, exactly as before event files were a source.
+        assert_eq!(copilot_consumer_totals(source_home.path()), [(2, 110); 3]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_session_state_is_counted_once_and_only_when_nothing_else_has_the_session() {
+        let source_home = tempfile::TempDir::new().unwrap();
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        let home = source_home.path();
+        copilot_session_state_fixture(home);
+        // The same session as an OTEL span and as a Desktop row: both ignored.
+        write_copilot_session_state(
+            home,
+            "otel-s/events.jsonl",
+            &[("a", "2026-07-01T10:00:00.000Z", 5_000)],
+        );
+        write_copilot_session_state(
+            home,
+            "desk-s.jsonl",
+            &[("b", "2026-07-01T10:00:00.000Z", 5_000)],
+        );
+        assert_eq!(copilot_consumer_totals(home), [(2, 110); 3]);
+
+        // A session only the event files know: two turns 10 ms apart are both
+        // kept, and it is counted once although the directory layout and the
+        // flat layout both hold it.
+        let state_only = write_copilot_session_state(
+            home,
+            "state-only/events.jsonl",
+            &[
+                ("c", "2026-07-01T11:00:00.000Z", 7),
+                ("d", "2026-07-01T11:00:00.010Z", 7),
+            ],
+        );
+        write_copilot_session_state(
+            home,
+            "state-only.jsonl",
+            &[
+                ("c", "2026-07-01T11:00:00.000Z", 7),
+                ("d", "2026-07-01T11:00:00.010Z", 7),
+            ],
+        );
+        assert_eq!(copilot_consumer_totals(home), [(4, 124); 3]);
+
+        // The shard cache sees a change to an event file.
+        let mut grown = std::fs::read_to_string(&state_only).unwrap();
+        grown.push_str(
+            "{\"type\":\"session.usage_record\",\"id\":\"e\",\"timestamp\":\"2026-07-01T11:00:01.000Z\",\"data\":{\"usage\":{\"model\":\"gpt-5.4-mini\",\"inputTokens\":9,\"outputTokens\":1}}}\n",
+        );
+        std::fs::write(&state_only, grown).unwrap();
+        let after = copilot_consumer_totals(home);
+        assert_eq!(after[1], (5, 133));
+        assert_eq!(after[0], after[1]);
+        assert_eq!(after[2], after[1]);
+    }
+
     #[test]
     fn copilot_desktop_selector_prefers_otel_per_session() {
         let message = |session_id: &str, dedup_key: &str, input: i64| {
@@ -11515,12 +11714,26 @@ mod tests {
                 message("shared", "copilot-desktop:shared", 100),
                 message("desktop-only", "copilot-desktop:desktop-only", 20),
             ],
+            vec![
+                message("shared", "copilot-session-event:shared", 1),
+                message("desktop-only", "copilot-session-event:desktop-only", 1),
+                message("state-only", "copilot-session-event:state-only", 5),
+            ],
         );
 
-        assert_eq!(selected.len(), 2);
-        assert!(selected
+        let mut keys: Vec<_> = selected
             .iter()
-            .any(|message| message.dedup_key.as_deref() == Some("otel:shared")));
+            .filter_map(|message| message.dedup_key.as_deref())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "copilot-desktop:desktop-only",
+                "copilot-session-event:state-only",
+                "otel:shared"
+            ]
+        );
         assert!(selected.iter().any(|message| {
             message.dedup_key.as_deref() == Some("copilot-desktop:desktop-only")
         }));
@@ -11699,6 +11912,59 @@ mod tests {
                 &cache_db_path,
             )
             .is_some_and(|entry| entry.messages.iter().all(|message| message.cost == 0.0)));
+    }
+
+    #[test]
+    fn copilot_session_state_modified_after_keeps_the_sources_that_suppress_it() {
+        let source_home = tempfile::TempDir::new().unwrap();
+        let (db_path, connection) = copilot_desktop_test_db(source_home.path());
+        drop(connection);
+        let otel_path =
+            write_copilot_otel_message(source_home.path(), "shared", 1_735_689_600, 10, 1, None);
+        let state_path = write_copilot_session_state(
+            source_home.path(),
+            // Flat layout: unlike `<id>/events.jsonl`, not a Desktop dependency.
+            "shared.jsonl",
+            &[("a", "2026-07-01T10:00:00.000Z", 5)],
+        );
+        let stale_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let fresh_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_086_400);
+        let set_mtime = |path: &Path, time| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_mtime(&db_path, stale_time);
+        set_mtime(&otel_path, stale_time);
+        set_mtime(&state_path, fresh_time);
+
+        let scan = || {
+            let mut scan = scanner::ScanResult {
+                copilot_desktop_db: Some(db_path.clone()),
+                copilot_session_state_files: vec![state_path.clone()],
+                ..Default::default()
+            };
+            scan.get_mut(ClientId::Copilot).push(otel_path.clone());
+            scan
+        };
+        let mut state_fresh = scan();
+        prune_scan_result_by_mtime(&mut state_fresh, 1_700_043_200_000);
+        assert_eq!(
+            state_fresh.copilot_session_state_files,
+            std::slice::from_ref(&state_path)
+        );
+        assert_eq!(state_fresh.get(ClientId::Copilot), &vec![otel_path.clone()]);
+        assert!(state_fresh.copilot_desktop_db.is_some());
+
+        set_mtime(&state_path, stale_time);
+        let mut all_stale = scan();
+        prune_scan_result_by_mtime(&mut all_stale, 1_700_043_200_000);
+        assert!(all_stale.copilot_session_state_files.is_empty());
+        assert!(all_stale.copilot_desktop_db.is_none());
+        assert!(all_stale.get(ClientId::Copilot).is_empty());
     }
 
     #[test]

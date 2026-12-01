@@ -951,7 +951,11 @@ fn parser_version(client: ClientId) -> u32 {
         // non-UTF-8 line (`lossy_lines`) instead of stopping, and the desktop
         // DB entry can be served for an unchanged fingerprint, so only the
         // bump lets truncated metadata re-read.
-        ClientId::Copilot => 5,
+        // 6: Copilot CLI `session-state` event files are a new source cached
+        // under this namespace. The bump rebuilds shards written before it
+        // existed cold, so the three Copilot sources are selected from one
+        // consistent generation.
+        ClientId::Copilot => 6,
         // 4: session files are now read past a non-UTF-8 line instead of
         // stopping at the first one (upstream `cfe1304a`, #1031). A Grok
         // session file that is never appended to again keeps its fingerprint,
@@ -7350,7 +7354,7 @@ mod tests {
     fn test_parser_versions_are_identity_scoped() {
         assert_eq!(parser_version(ClientId::Codex), 6);
         assert_eq!(parser_version(ClientId::Jcode), 4);
-        assert_eq!(parser_version(ClientId::Copilot), 5);
+        assert_eq!(parser_version(ClientId::Copilot), 6);
         assert_eq!(parser_version(ClientId::Grok), 4);
         // 2 is the OpenCode 2.x `session_v2` join-table fallback: a database
         // fingerprint unchanged since the `session`-only parse must re-parse
