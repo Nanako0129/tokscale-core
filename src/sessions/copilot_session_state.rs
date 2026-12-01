@@ -368,6 +368,11 @@ fn extract_fallback_session_id(path: &Path) -> String {
 fn read_sidecar_workspace_cwd(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let workspace_file = parent.join("workspace.yaml");
+    // Never read the sidecar through a symlink, as discovery never follows
+    // one to the event file.
+    if !std::fs::symlink_metadata(&workspace_file).ok()?.is_file() {
+        return None;
+    }
     let content = std::fs::read_to_string(workspace_file).ok()?;
     for line in content.lines() {
         let trimmed = line.trim();
@@ -784,6 +789,36 @@ mod tests {
         let msgs = parse_copilot_session_state_file(&events_path);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].tokens.input, 100);
+    }
+
+    /// A `workspace.yaml` that is a symlink is not read; a real sibling
+    /// session's sidecar still is.
+    #[cfg(unix)]
+    #[test]
+    fn does_not_read_a_symlinked_workspace_sidecar() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.yaml");
+        std::fs::write(&outside, "cwd: /elsewhere/secret-repo\n").unwrap();
+        let record = r#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":100,"outputTokens":20}},"id":"ev-1","timestamp":"2026-11-01T10:01:00.000Z"}
+"#;
+        let session = |name: &str| {
+            let session_dir = dir.path().join(name);
+            std::fs::create_dir_all(&session_dir).unwrap();
+            let events_path = session_dir.join("events.jsonl");
+            std::fs::write(&events_path, record).unwrap();
+            (session_dir, events_path)
+        };
+        let (linked_dir, linked_events) = session("linked");
+        std::os::unix::fs::symlink(&outside, linked_dir.join("workspace.yaml")).unwrap();
+        let (real_dir, real_events) = session("real");
+        std::fs::write(real_dir.join("workspace.yaml"), "cwd: /Users/dev/myrepo\n").unwrap();
+
+        let linked = parse_copilot_session_state_file(&linked_events);
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].workspace_key, None);
+        assert_eq!(linked[0].workspace_label, None);
+        let real = parse_copilot_session_state_file(&real_events);
+        assert_eq!(real[0].workspace_label.as_deref(), Some("myrepo"));
     }
 
     #[test]
