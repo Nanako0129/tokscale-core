@@ -252,6 +252,13 @@ pub fn headless_roots(home_dir: &str) -> Vec<PathBuf> {
 
 /// Event files under a Copilot CLI `session-state` directory: one
 /// `<id>/events.jsonl` per session directory plus flat `<id>.jsonl` files.
+///
+/// Symlinks are never followed here: a linked session directory, a linked
+/// `events.jsonl` and a linked flat file would each read a file outside
+/// this directory, so all three are skipped. The Desktop lane's
+/// `session_state_event_paths` skips a linked session directory the same
+/// way but still follows a linked `events.jsonl` inside a real one (it
+/// reads metadata from it, not usage).
 fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(session_state_dir) else {
         return Vec::new();
@@ -259,12 +266,17 @@ fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
+            // `DirEntry::file_type` does not follow a symlink.
+            let file_type = entry.file_type().ok()?;
             let path = entry.path();
-            if path.is_dir() {
-                Some(path.join("events.jsonl")).filter(|events| events.is_file())
+            if file_type.is_dir() {
+                let events = path.join("events.jsonl");
+                std::fs::symlink_metadata(&events)
+                    .is_ok_and(|metadata| metadata.is_file())
+                    .then_some(events)
             } else {
                 Some(path).filter(|flat| {
-                    flat.is_file() && flat.extension().is_some_and(|ext| ext == "jsonl")
+                    file_type.is_file() && flat.extension().is_some_and(|ext| ext == "jsonl")
                 })
             }
         })
@@ -4497,6 +4509,37 @@ mod tests {
         }
         for result in scan_both_entries(home, "claude", false, &ScannerSettings::default()) {
             assert!(result.copilot_session_state_files.is_empty());
+        }
+    }
+
+    /// A symlinked session directory, a symlinked `events.jsonl` inside a
+    /// real session directory, and a symlinked flat `<id>.jsonl` all point
+    /// outside `session-state` and are skipped; the real siblings are kept.
+    #[cfg(unix)]
+    #[test]
+    fn test_copilot_session_state_discovery_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside/session");
+        let state = home.join(".copilot/session-state");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(state.join("real-session")).unwrap();
+        fs::create_dir_all(state.join("linked-events")).unwrap();
+        let outside_events = outside.join("events.jsonl");
+        File::create(&outside_events).unwrap();
+        let real_events = state.join("real-session/events.jsonl");
+        let real_flat = state.join("real-flat.jsonl");
+        File::create(&real_events).unwrap();
+        File::create(&real_flat).unwrap();
+        symlink(&outside, state.join("linked-session")).unwrap();
+        symlink(&outside_events, state.join("linked-events/events.jsonl")).unwrap();
+        symlink(&outside_events, state.join("linked-flat.jsonl")).unwrap();
+
+        let mut expected = vec![real_events, real_flat];
+        expected.sort_unstable();
+        for result in scan_both_entries(&home, "copilot", false, &ScannerSettings::default()) {
+            assert_eq!(result.copilot_session_state_files, expected);
         }
     }
 

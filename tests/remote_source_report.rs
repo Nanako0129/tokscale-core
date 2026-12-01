@@ -252,12 +252,17 @@ fn remote_fingerprint_golden() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    // `RESOLVER_CONTRACT_VERSION` 5 -> 6 moved all three. macOS measured on
+    // Apple hardware under Rust 1.96.1; Linux computed on a Mac with the
+    // `target_os` branches switched, a method that first reproduced the
+    // version-5 Linux value. Windows cannot be computed on a Mac: fill it in
+    // from the `actual = ...` line of CI's windows-latest leg.
     #[cfg(target_os = "macos")]
-    let expected = "0b51665a7cc724b4d576daa68a71d4af28bdb704f11e0857a70a331aedbc750f";
+    let expected = "41914933b575f31c52c0d8c0e5e85c58ee941b30f8dc871cabbb410e0e106ec2";
     #[cfg(target_os = "linux")]
-    let expected = "ed00d63e7ed92676b1c298b5033d87ea16ca72b9060627631b0a4787cc80a935";
+    let expected = "18a321f080f118799c4fe8e4026c717bf5773bdc0e386228e70fd93216e9e899";
     #[cfg(target_os = "windows")]
-    let expected = "07a2d2a34b8dbec03f008fcf814451b2f73f44d971cfb2e7b721d2483cc88a45";
+    let expected = "7d896999e098d437e56a6948823251bc85e32064bbeccb27b2ebeda6e106adaa";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(
@@ -1085,6 +1090,76 @@ fn source_fold_still_rejects_invalid_rows_inside_the_query_range() {
         ),
         Err(RemoteSourceUsageError::InvalidText)
     );
+}
+
+/// A legacy Antigravity IDE-cache row whose reasoning exceeds its output used
+/// to come out with a negative output count, which fails the whole report
+/// with `InvalidNumerator`.
+#[test]
+#[serial]
+fn source_fold_accepts_an_antigravity_row_with_reasoning_above_output() {
+    let roots = TempDir::new().unwrap();
+    let config = roots.path().join("config");
+    let sessions = config.join("tokscale/antigravity-cache/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    // 2040-01-01T11:00:00Z, inside the query window.
+    fs::write(
+        sessions.join("legacy.jsonl"),
+        r#"{"type":"usage","sessionId":"s","modelId":"claude-sonnet-4.6","timestamp":2209028400000,"input":12,"output":1,"reasoning":5,"responseId":"resp-1"}"#,
+    )
+    .unwrap();
+    let (context, _) = context(
+        &roots.path().join("home"),
+        &config,
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+
+    let bundle = aggregate_remote_usage_from_source_v1(
+        &context,
+        &query_for_clients(vec!["antigravity".to_owned()]),
+        &RemotePricingSnapshot::from_cache_root(roots.path().join("pricing")),
+    )
+    .expect("a clamped output must not fail the report");
+    assert_eq!(bundle.graph.len(), 1);
+    assert_eq!(bundle.graph[0].input_tokens, 12);
+    assert_eq!(bundle.graph[0].output_tokens, 0);
+    assert_eq!(bundle.graph[0].reasoning_tokens, 5);
+}
+
+/// A Copilot CLI session-state usage record with a negative `duration` used
+/// to carry it into the message, which fails the whole report with
+/// `InvalidNumerator`.
+#[test]
+#[serial]
+fn source_fold_accepts_a_copilot_usage_record_with_negative_duration() {
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    let session = home.join(".copilot/session-state/sess-1");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("events.jsonl"),
+        r#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":300,"outputTokens":70,"duration":-1}},"id":"ev-1","timestamp":"2040-01-01T11:00:00.000Z"}"#,
+    )
+    .unwrap();
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+
+    let bundle = aggregate_remote_usage_from_source_v1(
+        &context,
+        &query_for_clients(vec!["copilot".to_owned()]),
+        &RemotePricingSnapshot::from_cache_root(roots.path().join("pricing")),
+    )
+    .expect("a dropped duration must not fail the report");
+    assert_eq!(bundle.graph.len(), 1);
+    assert_eq!(bundle.graph[0].input_tokens, 300);
+    assert_eq!(bundle.graph[0].output_tokens, 70);
 }
 
 /// A scan root named by *file content* rather than by the caller must not be

@@ -159,8 +159,10 @@ fn parse_gen_metadata(
     let cache_write = to_i64(varint_field(usage, 4).unwrap_or(0));
     let cache_read = to_i64(varint_field(usage, 5).unwrap_or(0));
     let reasoning = to_i64(varint_field(usage, 9).unwrap_or(0));
+    // Clamped at zero: a row whose reasoning exceeds its total would go
+    // negative, and one negative count fails a whole remote report.
     let output = match to_i64(varint_field(usage, 10).unwrap_or(0)) {
-        0 => total_output.saturating_sub(reasoning),
+        0 => total_output.saturating_sub(reasoning).max(0),
         response => response,
     };
     if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
@@ -1088,6 +1090,14 @@ mod tests {
         let message = parse_usage_blob(&[(1, 1132), (2, 500), (3, 340), (9, 40)]).unwrap();
         assert_eq!(message.tokens.output, 300);
         assert_eq!(message.tokens.reasoning, 40);
+    }
+
+    #[test]
+    fn fallback_output_is_clamped_at_zero_when_reasoning_exceeds_total() {
+        let message = parse_usage_blob(&[(1, 1132), (2, 500), (3, 10), (9, 40)]).unwrap();
+        assert_eq!(message.tokens.output, 0);
+        assert_eq!(message.tokens.reasoning, 40);
+        assert_eq!(message.tokens.input, 500);
     }
 
     #[test]
