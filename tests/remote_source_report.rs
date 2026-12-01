@@ -1123,6 +1123,40 @@ fn source_fold_accepts_an_antigravity_row_with_reasoning_above_output() {
     assert_eq!(bundle.graph[0].reasoning_tokens, 5);
 }
 
+/// A Copilot CLI session-state usage record with a negative `duration` used
+/// to carry it into the message, which fails the whole report with
+/// `InvalidNumerator`.
+#[test]
+#[serial]
+fn source_fold_accepts_a_copilot_usage_record_with_negative_duration() {
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    let session = home.join(".copilot/session-state/sess-1");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("events.jsonl"),
+        r#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":300,"outputTokens":70,"duration":-1}},"id":"ev-1","timestamp":"2040-01-01T11:00:00.000Z"}"#,
+    )
+    .unwrap();
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+
+    let bundle = aggregate_remote_usage_from_source_v1(
+        &context,
+        &query_for_clients(vec!["copilot".to_owned()]),
+        &RemotePricingSnapshot::from_cache_root(roots.path().join("pricing")),
+    )
+    .expect("a dropped duration must not fail the report");
+    assert_eq!(bundle.graph.len(), 1);
+    assert_eq!(bundle.graph[0].input_tokens, 300);
+    assert_eq!(bundle.graph[0].output_tokens, 70);
+}
+
 /// A scan root named by *file content* rather than by the caller must not be
 /// reachable from an injected context. Both known vectors put an absolute path
 /// in a file under home: a cc-mirror variant's `configDir` and a Crush

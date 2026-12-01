@@ -268,7 +268,12 @@ fn parse_usage_record(
         Some(dedup_key),
     );
 
-    message.duration_ms = usage.get("duration").and_then(Value::as_i64);
+    // Only a positive duration is kept, as in the other parsers: a negative
+    // one fails a whole remote report.
+    message.duration_ms = usage
+        .get("duration")
+        .and_then(Value::as_i64)
+        .filter(|duration| *duration > 0);
 
     if total_nano_aiu > 0 {
         message.mark_provider_reported_cost();
@@ -779,6 +784,24 @@ mod tests {
         let msgs = parse_copilot_session_state_file(&events_path);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn drops_a_non_positive_duration() {
+        let dir = tempdir().unwrap();
+        let events_path = dir.path().join("sess-duration.jsonl");
+        std::fs::write(
+            &events_path,
+            r#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":100,"outputTokens":20,"duration":-1}},"id":"ev-1","timestamp":"2026-11-01T10:01:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":100,"outputTokens":20,"duration":0}},"id":"ev-2","timestamp":"2026-11-01T10:02:00.000Z"}
+"#,
+        )
+        .unwrap();
+
+        let msgs = parse_copilot_session_state_file(&events_path);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().all(|m| m.duration_ms.is_none()));
+        assert!(msgs.iter().all(|m| m.tokens.input == 100));
     }
 
     #[test]
