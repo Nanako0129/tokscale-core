@@ -1087,6 +1087,42 @@ fn source_fold_still_rejects_invalid_rows_inside_the_query_range() {
     );
 }
 
+/// A legacy Antigravity IDE-cache row whose reasoning exceeds its output used
+/// to come out with a negative output count, which fails the whole report
+/// with `InvalidNumerator`.
+#[test]
+#[serial]
+fn source_fold_accepts_an_antigravity_row_with_reasoning_above_output() {
+    let roots = TempDir::new().unwrap();
+    let config = roots.path().join("config");
+    let sessions = config.join("tokscale/antigravity-cache/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    // 2040-01-01T11:00:00Z, inside the query window.
+    fs::write(
+        sessions.join("legacy.jsonl"),
+        r#"{"type":"usage","sessionId":"s","modelId":"claude-sonnet-4.6","timestamp":2209028400000,"input":12,"output":1,"reasoning":5,"responseId":"resp-1"}"#,
+    )
+    .unwrap();
+    let (context, _) = context(
+        &roots.path().join("home"),
+        &config,
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+
+    let bundle = aggregate_remote_usage_from_source_v1(
+        &context,
+        &query_for_clients(vec!["antigravity".to_owned()]),
+        &RemotePricingSnapshot::from_cache_root(roots.path().join("pricing")),
+    )
+    .expect("a clamped output must not fail the report");
+    assert_eq!(bundle.graph.len(), 1);
+    assert_eq!(bundle.graph[0].input_tokens, 12);
+    assert_eq!(bundle.graph[0].output_tokens, 0);
+    assert_eq!(bundle.graph[0].reasoning_tokens, 5);
+}
+
 /// A scan root named by *file content* rather than by the caller must not be
 /// reachable from an injected context. Both known vectors put an absolute path
 /// in a file under home: a cc-mirror variant's `configDir` and a Crush

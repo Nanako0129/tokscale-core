@@ -132,10 +132,12 @@ fn parse_usage_row(
     let cache_read = to_safe_i64(value.get("cacheRead"));
     let cache_write = to_safe_i64(value.get("cacheWrite"));
     let reasoning = to_safe_i64(value.get("reasoning"));
+    // A legacy row whose reasoning exceeds its output would go negative here,
+    // and one negative count fails a whole remote report; clamp at zero.
     let output = if is_v2_format {
         raw_output
     } else {
-        raw_output.saturating_sub(reasoning)
+        raw_output.saturating_sub(reasoning).max(0)
     };
     if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
         return None;
@@ -252,6 +254,20 @@ mod tests {
         );
         assert_eq!(auth[0].tokens.output, 6);
         assert_eq!(auth[0].tokens.reasoning, 4);
+    }
+
+    #[test]
+    fn legacy_row_output_is_clamped_at_zero_when_reasoning_exceeds_it() {
+        let (auth, _, _) = parse_text(
+            r#"{"type":"usage","sessionId":"s","modelId":"claude-sonnet-4.6","timestamp":1711200000000,"input":12,"output":1,"cacheRead":2,"cacheWrite":3,"reasoning":5}
+"#,
+        );
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0].tokens.output, 0);
+        assert_eq!(auth[0].tokens.reasoning, 5);
+        assert_eq!(auth[0].tokens.input, 12);
+        assert_eq!(auth[0].tokens.cache_read, 2);
+        assert_eq!(auth[0].tokens.cache_write, 3);
     }
 
     #[test]
