@@ -253,10 +253,12 @@ pub fn headless_roots(home_dir: &str) -> Vec<PathBuf> {
 /// Event files under a Copilot CLI `session-state` directory: one
 /// `<id>/events.jsonl` per session directory plus flat `<id>.jsonl` files.
 ///
-/// Symlinks are never followed, as in the Desktop lane's
-/// `session_state_event_paths`: a linked session directory, a linked
+/// Symlinks are never followed here: a linked session directory, a linked
 /// `events.jsonl` and a linked flat file would each read a file outside
-/// this directory, so all three are skipped.
+/// this directory, so all three are skipped. The Desktop lane's
+/// `session_state_event_paths` skips a linked session directory the same
+/// way but still follows a linked `events.jsonl` inside a real one (it
+/// reads metadata from it, not usage).
 fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(session_state_dir) else {
         return Vec::new();

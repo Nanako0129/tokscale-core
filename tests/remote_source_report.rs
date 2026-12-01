@@ -262,7 +262,7 @@ fn remote_fingerprint_golden() {
     #[cfg(target_os = "linux")]
     let expected = "18a321f080f118799c4fe8e4026c717bf5773bdc0e386228e70fd93216e9e899";
     #[cfg(target_os = "windows")]
-    let expected = "WINDOWS_PLACEHOLDER_TO_BE_FILLED_FROM_CI";
+    let expected = "7d896999e098d437e56a6948823251bc85e32064bbeccb27b2ebeda6e106adaa";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(
