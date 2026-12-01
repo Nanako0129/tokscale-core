@@ -86,7 +86,7 @@ pub(crate) fn strip_parenthesized_reasoning_tier(model_id: &str) -> Option<&str>
 /// This is [`normalize_syntactic`] with **no alias folding**: purely structural
 /// canonicalization (lowercase, strip a `(reasoning-tier)` suffix, strip a
 /// trailing `-YYYYMMDD` date, rewrite `.`→`-` inside claude version numbers, and
-/// fold an `anthropic/claude-…` prefix). It never consults the user's
+/// fold a first-party `<provider>/` prefix such as `anthropic/claude-…`). It never consults the user's
 /// machine-local model aliases.
 ///
 /// Every path that submits, uploads, exports as raw data, or persists a model id
@@ -116,7 +116,8 @@ pub fn normalize_model_for_grouping(model_id: &str) -> String {
 
 /// Structural-only model-name normalization: lowercase, strip a
 /// `(reasoning-tier)` suffix, strip a trailing `-YYYYMMDD` date, rewrite `.`→`-`
-/// inside claude version numbers, and fold an `anthropic/claude-…` prefix.
+/// inside claude version numbers, and fold a first-party `<provider>/` prefix
+/// (see [`strip_first_party_provider_prefix`]).
 ///
 /// This is the syntactic half of [`normalize_model_for_grouping`] /
 /// [`canonical_model_id`]. It is also used by [`model_alias`] to normalize
@@ -157,6 +158,8 @@ pub(crate) fn normalize_syntactic(model_id: &str) -> String {
 
     if let Some(canonical) = normalize_anthropic_prefixed_claude_model(&name) {
         name = canonical;
+    } else if let Some(bare) = strip_first_party_provider_prefix(&name) {
+        name = bare.to_string();
     }
 
     name
@@ -177,6 +180,26 @@ fn normalize_anthropic_prefixed_claude_model(model_id: &str) -> Option<String> {
     }
 
     Some(format!("claude-{family}-{major}-{minor}"))
+}
+
+/// Drop a `<provider>/` prefix when the prefix names the vendor that makes the
+/// model after it: `anthropic/claude-opus-5-5`, `openai-codex/gpt-6.1-sol`.
+///
+/// The prefix must canonicalize to the same provider that
+/// [`provider_identity::inferred_provider_from_model_delimited`] reads from the
+/// model family (word-boundary match, so `mistral/demistralized` is not a
+/// Mistral model). Router labels, resellers (`openrouter/…`, `azure/gpt-4o`)
+/// and nested paths keep the slash: there it is part of the model name.
+/// Port of junhoyeo/tokscale #1603.
+fn strip_first_party_provider_prefix(model_id: &str) -> Option<&str> {
+    let (prefix, model) = model_id.split_once('/')?;
+    if model.is_empty() || model.contains('/') {
+        return None;
+    }
+    let prefix_provider = provider_identity::canonical_provider(prefix)?;
+    let model_provider = provider_identity::inferred_provider_from_model_delimited(model)
+        .and_then(provider_identity::canonical_provider)?;
+    (prefix_provider == model_provider).then_some(model)
 }
 
 fn retain_for_requested_clients(
@@ -13003,6 +13026,157 @@ mod tests {
             workspace_label.map(str::to_string),
         );
         msg
+    }
+
+    #[test]
+    fn first_party_provider_prefix_folds_into_the_bare_model_id() {
+        for (raw, canonical) in [
+            ("anthropic/claude-opus-5-5", "claude-opus-5-5"),
+            ("anthropic/claude-sonnet-5.5", "claude-sonnet-5-5"),
+            ("anthropic/claude-opus-4-8-20260101", "claude-opus-4-8"),
+            ("openai-codex/gpt-6.1-sol", "gpt-6.1-sol"),
+            ("openai/gpt-5.4(high)", "gpt-5.4"),
+            ("x-ai/grok-4.7", "grok-4.7"),
+            ("xai/grok-4.7", "grok-4.7"),
+            ("Google/Gemini-3.8-Flash", "gemini-3.8-flash"),
+            ("gemini/gemini-3.8-flash", "gemini-3.8-flash"),
+        ] {
+            assert_eq!(normalize_syntactic(raw), canonical, "{raw}");
+        }
+    }
+
+    #[test]
+    fn prefixes_that_are_part_of_the_model_name_are_kept() {
+        for raw in [
+            // router label: `cohere` does not make `north-mini-code`
+            "cohere/north-mini-code:free",
+            "cline-free/mimo-v2.6-flash",
+            // router and reseller prefixes
+            "openrouter/gpt-4o",
+            "azure/gpt-4o",
+            "github_copilot/gpt-4o",
+            "vertex_ai/gemini-2.5-pro",
+            // a prefix whose vendor differs from the model family
+            "openai/claude-opus-5-5",
+            "google/gpt-5-4",
+            // nested path
+            "openrouter/anthropic/claude-opus-5-5",
+            "anthropic/claude/opus-5-5",
+            "a/b/c",
+            // nothing after the prefix, and no prefix
+            "anthropic/",
+            "openai/",
+            "gpt-6.1-sol",
+        ] {
+            assert_eq!(normalize_syntactic(raw), raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn prefix_is_kept_when_the_family_word_is_only_a_substring() {
+        for raw in [
+            "mistral/demistralized",
+            "openai/hypergpt-9",
+            "google/ungeminied-1",
+            "xai/ungrokked",
+            "anthropic/preclaude-3",
+        ] {
+            assert_eq!(normalize_syntactic(raw), raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn model_grouping_merges_provider_qualified_ids_but_keeps_providers_apart() {
+        // Before the fold: `openai-codex/gpt-6.1-sol` and `gpt-6.1-sol` were two
+        // Model rows (and two ClientProviderModel rows per provider).
+        let messages = || {
+            vec![
+                make_workspace_message(
+                    "hermes",
+                    "openai-codex/gpt-6.1-sol",
+                    "omp-smoke",
+                    "session-1",
+                    1.25,
+                    None,
+                    None,
+                ),
+                make_workspace_message(
+                    "omp",
+                    "gpt-6.1-sol",
+                    "openai",
+                    "session-2",
+                    2.75,
+                    None,
+                    None,
+                ),
+            ]
+        };
+
+        let entries = aggregate_model_usage_entries(messages(), &GroupBy::Model);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model, "gpt-6.1-sol");
+        assert_eq!(entries[0].message_count, 2);
+        assert_eq!(entries[0].input, 20);
+        assert_eq!(entries[0].output, 10);
+        assert_eq!(entries[0].cost, 4.0);
+
+        // provider_id is part of the key, so different providers stay separate.
+        let mut per_provider =
+            aggregate_model_usage_entries(messages(), &GroupBy::ClientProviderModel);
+        per_provider.sort_by(|a, b| a.provider.cmp(&b.provider));
+        assert_eq!(per_provider.len(), 2);
+        assert!(per_provider.iter().all(|e| e.model == "gpt-6.1-sol"));
+        assert_eq!(per_provider[0].provider, "omp-smoke");
+        assert_eq!(per_provider[1].provider, "openai");
+
+        // Same client and provider, prefixed and bare spelling: one row.
+        let same_provider = aggregate_model_usage_entries(
+            vec![
+                make_workspace_message(
+                    "hermes",
+                    "openai-codex/gpt-6.1-sol",
+                    "openai",
+                    "s1",
+                    1.0,
+                    None,
+                    None,
+                ),
+                make_workspace_message("hermes", "gpt-6.1-sol", "openai", "s2", 2.0, None, None),
+            ],
+            &GroupBy::ClientProviderModel,
+        );
+        assert_eq!(same_provider.len(), 1);
+        assert_eq!(same_provider[0].input, 20);
+    }
+
+    #[test]
+    fn pricing_reads_the_raw_prefixed_id_not_the_folded_one() {
+        // Only the prefixed spelling is priced, at a rate no bare lookup would
+        // find. The fold is report-time only, so the message keeps its raw id
+        // and is priced by it, exactly as before the fold existed.
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "openai-codex/gpt-6.1-sol".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.01),
+                    output_cost_per_token: Some(0.02),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let mut msg = make_workspace_message(
+            "hermes",
+            "openai-codex/gpt-6.1-sol",
+            "openai",
+            "s1",
+            0.0,
+            None,
+            None,
+        );
+        apply_pricing_if_available(&mut msg, Some(&pricing));
+        assert_eq!(msg.model_id, "openai-codex/gpt-6.1-sol");
+        assert!((msg.cost - (10.0 * 0.01 + 5.0 * 0.02)).abs() < 1e-9);
     }
 
     fn make_trae_message(
