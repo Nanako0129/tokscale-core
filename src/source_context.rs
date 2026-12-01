@@ -228,7 +228,10 @@ const REMOTE_DOMAIN: &[u8] = b"tokenbar-remote-source-context-v1";
 /// 4: Roo/Kilo/Cline VS Code roots (upstream #1406).
 /// 5: Goose's Windows roaming database, `<roaming>/Block/goose/data/sessions`
 ///    (upstream #1458).
-const RESOLVER_CONTRACT_VERSION: u32 = 5;
+/// 6: Copilot CLI event files under `<home>/.copilot/session-state` are a
+///    usage source whenever Copilot is enabled (upstream #1601); before, only
+///    the Desktop lane read that directory, for metadata.
+const RESOLVER_CONTRACT_VERSION: u32 = 6;
 
 const ENV_HOME: &str = "HOME";
 const ENV_XDG_DATA_HOME: &str = "XDG_DATA_HOME";
@@ -2886,15 +2889,22 @@ mod tests {
         // value was computed on a Mac with `target_os` branches switched (the
         // method reproduced the version-4 Linux golden above); confirmed by CI
         // run 41651616031 (ubuntu-latest, PR #87 head 7f01c269).
+        //
+        // `RESOLVER_CONTRACT_VERSION` 5 -> 6 (Copilot CLI session-state event
+        // files, upstream #1601) moved it again, only through that field. The
+        // macOS value was measured on Apple hardware under Rust 1.96.1. The
+        // Linux value was computed on a Mac by the same `target_os` switch,
+        // which first reproduced the version-5 Linux value above on this tree;
+        // CI's ubuntu-latest leg has not yet confirmed it.
         #[cfg(target_os = "macos")]
         assert_eq!(
             identity,
-            "sc1:2193b08dd1540bf5f470c716141443141add1c9fb94bf8138dee2ce4eb14e0d3"
+            "sc1:a6dff29af8325e28966280787b8655404f37d27d55b58f61668ad5e93f7b524c"
         );
         #[cfg(target_os = "linux")]
         assert_eq!(
             identity,
-            "sc1:ce8c601157ef014b3f8ce3dfe9d62635bdf6d5cc9a15fc4474bc90d8ebf4f3f4"
+            "sc1:8fc3b35b44de9aff2b6836615a6fbdb5c021e52721582d56d62d16be35673296"
         );
 
         // The raw-byte path encoding, unlike the identity, is genuinely

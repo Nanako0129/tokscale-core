@@ -252,12 +252,17 @@ fn remote_fingerprint_golden() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    // `RESOLVER_CONTRACT_VERSION` 5 -> 6 moved all three. macOS measured on
+    // Apple hardware under Rust 1.96.1; Linux computed on a Mac with the
+    // `target_os` branches switched, a method that first reproduced the
+    // version-5 Linux value. Windows cannot be computed on a Mac: fill it in
+    // from the `actual = ...` line of CI's windows-latest leg.
     #[cfg(target_os = "macos")]
-    let expected = "0b51665a7cc724b4d576daa68a71d4af28bdb704f11e0857a70a331aedbc750f";
+    let expected = "41914933b575f31c52c0d8c0e5e85c58ee941b30f8dc871cabbb410e0e106ec2";
     #[cfg(target_os = "linux")]
-    let expected = "ed00d63e7ed92676b1c298b5033d87ea16ca72b9060627631b0a4787cc80a935";
+    let expected = "18a321f080f118799c4fe8e4026c717bf5773bdc0e386228e70fd93216e9e899";
     #[cfg(target_os = "windows")]
-    let expected = "07a2d2a34b8dbec03f008fcf814451b2f73f44d971cfb2e7b721d2483cc88a45";
+    let expected = "WINDOWS_PLACEHOLDER_TO_BE_FILLED_FROM_CI";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(
