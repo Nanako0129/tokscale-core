@@ -408,6 +408,45 @@ Not yet landed, for the next reader: S5 (Codex, Cursor) and S6 (Pi billed operat
 
 Corrections made by this sync (the wording they replace is rewritten in place in the local-patches table below): (1) the 1h/5m cache-write rows said upstream has no 1h/5m split; upstream has had it since #1374 (`2cd6c648`, 2026-09-29, before `fe72e1f9`); (2) the DSH row said upstream has no DSH source; upstream added DeepSeek Harness in #1126 (`59712ada`, 2026-08-14); (3) the Kiro credits row said upstream sums credits onto the first turn; upstream fixed that in #1404 (`e6ef4b4e`, 2026-10-11), after this fork's own fix.
 
+## Upstream sync b26c433d..b265e836 (2026-12)
+
+Range checkpoint: upstream `b26c433d..b265e836` (`b265e836` is "chore: bump version to 4.23.1", 2026-11-22, and was the tip of upstream main when this was written), limited to `crates/tokscale-core`: 28 commits, one row per upstream PR below. Scope of this round: fixes for clients the fork already has; no new clients.
+
+Dispositions: PORTED means ported into the fork by the named fork PR (hand ports), ALREADY means the fork already had the behaviour, DEFER means not ported and still open (a reason is given), SKIP means not wanted, N/A means the code or client it touches is absent from the fork, OUT means a new client, excluded by maintainer decision. Mixed PRs name the part taken; the rest is as stated in the row.
+
+| Upstream PR | What | Disposition | Fork PR / reason |
+|---|---|---|---|
+| [upstream #1577](https://github.com/junhoyeo/tokscale/pull/1577) | Windows timezone auto-pin | N/A | the fork has no timezone auto-pin code |
+| [upstream #1580](https://github.com/junhoyeo/tokscale/pull/1580) | Codex: attribute response usage from Magpie evidence | N/A | no Magpie source in the fork; the `opencodex.rs` hunk is a refactor feeding it, not an independent fix |
+| [upstream #1584](https://github.com/junhoyeo/tokscale/pull/1584) | Submission-safety explanation field | SKIP | submit-only; the evidence layer is absent from the fork |
+| [upstream #1587](https://github.com/junhoyeo/tokscale/pull/1587) | SharedStr interning (performance refactor) | DEFER | performance refactor; the fork has its own streaming lane |
+| [upstream #1588](https://github.com/junhoyeo/tokscale/pull/1588) | New client (BB) | OUT | new client, out of scope by maintainer decision |
+| [upstream #1589](https://github.com/junhoyeo/tokscale/pull/1589) | Freebuff client | N/A | Freebuff client absent; the Codebuff side is unchanged |
+| [upstream #1591](https://github.com/junhoyeo/tokscale/pull/1591) | Devin incremental parsing | N/A | no Devin client |
+| [upstream #1592](https://github.com/junhoyeo/tokscale/pull/1592) | CodeBuddy client | N/A | CodeBuddy client absent |
+| [upstream #1597](https://github.com/junhoyeo/tokscale/pull/1597) | OpenCode `claude-agent` turns counted twice (OpenCode database and Claude transcript) | DEFER | needs `opencode_schema.rs` and `opencode_claude_agent.rs`, about 2,300 lines the fork lacks. KNOWN DOUBLE COUNT: turns run through OpenCode's `claude-agent` provider are counted in both the OpenCode database and the Claude transcript |
+| [upstream #1598](https://github.com/junhoyeo/tokscale/pull/1598) | `gemini/` treated as a Google original | ALREADY | [fork PR 83](https://github.com/Nanako0129/tokscale-core/pull/83), in a deliberately different form: `LITELLM_GEMINI_NAMESPACE` is kept out of `ORIGINAL_PROVIDER_PREFIXES` |
+| [upstream #1601](https://github.com/junhoyeo/tokscale/pull/1601) | Copilot CLI `~/.copilot/session-state` event files as a usage source | PORTED | [fork PR 96](https://github.com/Nanako0129/tokscale-core/pull/96); Copilot `parser_version` 5 to 6. Not ported: the 20 ms overlap map and its index, which guard a session-store reader the fork lacks |
+| [upstream #1603](https://github.com/junhoyeo/tokscale/pull/1603) | Fold first-party provider prefixes into model ids (`openai-codex/gpt-6.1-sol` to `gpt-6.1-sol`) | PORTED | [fork PR 97](https://github.com/Nanako0129/tokscale-core/pull/97); report-time only, no cache version change. The fork's provider table lacks upstream's `deepseek_ai`, `novita_ai` and `stepfun_ai` folds, so those prefixes do not fold here; `vertex` and `vertex_ai` canonicalise to `anthropic` in both |
+| [upstream #1604](https://github.com/junhoyeo/tokscale/pull/1604) | Adapt the BB, Magpie and Copilot lanes to `SharedStr` message fields | N/A | follows upstream #1587 (DEFER) and clients the fork lacks |
+| [upstream #1605](https://github.com/junhoyeo/tokscale/pull/1605) | Copilot fixes (tracker-model shutdown key, store rows and overlap index) and Devin parts | PORTED | [fork PR 96](https://github.com/Nanako0129/tokscale-core/pull/96), the tracker-model shutdown dedup key only; the store-row and overlap-index parts are not ported (no session-store reader); the Devin parts are N/A (no Devin client) |
+| [upstream #1606](https://github.com/junhoyeo/tokscale/pull/1606) | Streamed model reports (performance refactor) | DEFER | performance refactor; the fork has its own streaming lane |
+| [upstream #1608](https://github.com/junhoyeo/tokscale/pull/1608) | BB: count Claude and Codex responses mirrored by BB once | N/A | no BB client; its `claudecode.rs` hunks (entry `uuid`, turn rows) are plumbing for BB matching and carry no independent Claude fix |
+| [upstream #1611](https://github.com/junhoyeo/tokscale/pull/1611) | Antigravity usage fields: #1 is a model enum, #9 reasoning, #10 response output, #4 cache write; IDE-cache legacy output, timestamp fallback | PORTED | [fork PR 95](https://github.com/Nanako0129/tokscale-core/pull/95): database mapping, IDE-cache legacy output, timestamp fallback, family order. Not ported: `v1_compat`, recount proofs and `ANTIGRAVITY_DB_PARSER_BASE_VERSION`, which serve upstream's submit path. No version change: the Antigravity family is uncached |
+| [upstream #1612](https://github.com/junhoyeo/tokscale/pull/1612) | New client (Qoder) | OUT | new client, out of scope by maintainer decision |
+| [upstream #1614](https://github.com/junhoyeo/tokscale/pull/1614) | OMP: attribute routing labels from confirmed Magpie responses | N/A | no Magpie source; its `pi.rs` hunks gate on the `omp` namespace only and leave Pi parsing unchanged |
+| [upstream #1615](https://github.com/junhoyeo/tokscale/pull/1615) | Kimi K3.1 Pro priced via Moonshot rows | PORTED | [fork PR 94](https://github.com/Nanako0129/tokscale-core/pull/94), alias part only (`k3.1-pro`, `k3.1-pro-highspeed`); the zero-priced subscription roots are not ported (structure absent) |
+| [upstream #1621](https://github.com/junhoyeo/tokscale/pull/1621) | Antigravity generation boundary (a failed `gen_metadata` read is no longer a complete empty read); BB, Qoder and OMP attribution | SKIP | Antigravity part: the read status feeds upstream's submit path and has no local consumer. BB, Qoder and OMP parts: N/A |
+| [upstream #1633](https://github.com/junhoyeo/tokscale/pull/1633) | OpenClaw archived SQLite transcripts | DEFER | the fork has no SQLite reader for OpenClaw; new data source |
+| [upstream #1636](https://github.com/junhoyeo/tokscale/pull/1636) | New client (Capy) | OUT | new client, out of scope by maintainer decision |
+| [upstream #1638](https://github.com/junhoyeo/tokscale/pull/1638) | Capy: preserve bucket totals and isolate cached usage | OUT | follow-up to the Capy client (upstream #1636), out of scope by maintainer decision |
+| [upstream #1644](https://github.com/junhoyeo/tokscale/pull/1644) | Kimi: duration from `step.end` when there is no `llm.request` | DEFER | builds on an upstream request-timing feature the fork lacks; the fork's Kimi Code parser sets no duration |
+| [upstream #1655](https://github.com/junhoyeo/tokscale/pull/1655) | Zed: native ChatGPT-subscription threads counted; cumulative totals preferred | DEFER | needs a session-title field `UnifiedMessage` lacks, and upstream's billing identity |
+| [upstream #1656](https://github.com/junhoyeo/tokscale/pull/1656) | Pi: saved session name becomes the session title | DEFER | needs a session-title field `UnifiedMessage` lacks |
+| [upstream #1657](https://github.com/junhoyeo/tokscale/pull/1657) | gpt-6.2-astra, gpt-6.2-sol and gpt-6.1-sol billed at full-request rates above 272k | PORTED | [fork PR 94](https://github.com/Nanako0129/tokscale-core/pull/94); report-time pricing only, no version change |
+
+Evidence for #1611: usage field #1 equals 1000 + N for `MODEL_PLACEHOLDER_M<N>` in every row of a real-data sample covering 36 (model enum, response model) groups, so it is an enum and not a token count. The protobuf descriptors embedded in the installed `language_server` and `agy` binaries give `input_tokens` = 2, `output_tokens` = 3, `cache_write_tokens` = 4, `cache_read_tokens` = 5, `thinking_output_tokens` = 9 and `response_output_tokens` = 10.
+
 ## Cherry-picked upstream commits (ahead of baseline)
 
 Specific later upstream fixes pulled in selectively (we do **not** re-vendor
@@ -570,7 +609,7 @@ The former schema-32 `source-message-cache.bin` is deliberately inert: M26-A nev
 | Parser identity | Preserved dependencies and authority | Format-1 evidence | Format-2 result |
 |---|---|---|---|
 | Claude | `.meta.json`, cc-mirror variant, nested/flat parent transcripts | Sidecar/parent invalidation, materialized and streaming cache paths | Exact paths/existence persist; cached parent paths reuse after a primary match |
-| Copilot | OTEL files plus Desktop DB, optional WAL, dynamic `session-state/*/events.jsonl`; OTEL whole-session authority stays post-cache | WAL/event invalidation and unreadable-dependency fail-open | Dynamic related-set discovery, exact path/cardinality checks, and fail-open behavior remain intact |
+| Copilot | OTEL files plus Desktop DB, optional WAL, dynamic `session-state/*/events.jsonl` (since fork PR 96 those event files are also a usage source, selected after OTEL and Desktop); OTEL whole-session authority stays post-cache | WAL/event invalidation and unreadable-dependency fail-open | Dynamic related-set discovery, exact path/cardinality checks, and fail-open behavior remain intact |
 | Jcode | Snapshot plus `.journal.jsonl` | Journal-only mutation invalidates warm cache | Absent journal path persists and creation/removal invalidates |
 | Droid | Settings snapshot plus fallback `session.jsonl` | Fallback-only mutation invalidates warm cache | Absent fallback path persists and creation/removal invalidates |
 | Kimi | Legacy `config.json`; Kimi Code remains self-contained | Legacy config mutations invalidate; nearby Kimi Code config does not | Exact legacy path/existence persists without adding a Code dependency |
