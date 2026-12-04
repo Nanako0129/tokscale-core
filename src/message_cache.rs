@@ -2609,6 +2609,8 @@ fn write_shard_with_limit(
     // INVARIANT: shard writes use atomic temp-file replacement. Never remove
     // the canonical shard before the replacement is completely serialized and
     // fsynced, or one failed large shard write could destroy its last good copy.
+    // Only retaining namespaces (Claude) re-open and fsync the final path after
+    // rename; non-retaining shards skip that second barrier.
     let write_result = (|| -> std::io::Result<()> {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::new(file);
@@ -2620,8 +2622,10 @@ fn write_shard_with_limit(
         writer.get_ref().sync_all()?;
         drop(writer);
         crate::fs_atomic::replace_file(&tmp_path, final_path)?;
-        let final_file = OpenOptions::new().read(true).write(true).open(final_path)?;
-        final_file.sync_all()?;
+        if retained_history_key_filter(identity.namespace).is_some() {
+            let final_file = OpenOptions::new().read(true).write(true).open(final_path)?;
+            final_file.sync_all()?;
+        }
         Ok(())
     })();
 
