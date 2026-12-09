@@ -3209,6 +3209,7 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[test]
+    #[serial_test::serial]
     fn test_claude_envelope_round_trips_the_checkpoint_and_is_distinct() {
         let dir = TempDir::new().unwrap();
         let identity = CacheIdentity::for_client(ClientId::Claude);
