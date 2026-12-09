@@ -4199,14 +4199,14 @@ fn resume_claude_source(
     fingerprint: &message_cache::SourceFingerprint,
     claude_home: &Path,
 ) -> Option<sessions::claudecode::ClaudeParse> {
-    let checkpoint = entry.claude_checkpoint.as_ref()?;
     if entry.fingerprint.related_files != fingerprint.related_files {
         return None;
     }
+    let checkpoint = entry.decode_claude_checkpoint()?;
     let parsed = sessions::claudecode::resume_claude_file(
         path,
         Some(claude_home),
-        checkpoint,
+        checkpoint.as_ref(),
         &entry.messages,
     )?;
     #[cfg(test)]
@@ -4589,7 +4589,6 @@ where
     // one path and touches no shared state.
     let mut deferred_retained: Vec<UnifiedMessage> = Vec::new();
     for chunk in scan_result.get(ClientId::Claude).chunks(PARSE_BATCH_SIZE) {
-        // Never released: Claude entries can hold retained history.
         source_cache.ensure_namespace_loaded(claude_identity);
         let stage_a: Vec<ClaudeStageA> = chunk
             .par_iter()
@@ -4695,6 +4694,11 @@ where
             }
         }
     }
+    // Every Claude source has been read or re-parsed; drop clean Claude entries
+    // from RAM before loading subsequent namespaces. Dirty entries stay for
+    // `save_if_dirty`, which re-reads each affected shard from disk so clean
+    // siblings' retained history and raw checkpoints are preserved.
+    source_cache.release_clean_namespace(claude_identity);
     for mut m in deferred_retained {
         m.refresh_derived_fields();
         apply_pricing_if_available(&mut m, pricing);
@@ -10081,7 +10085,7 @@ mod tests {
                 "{lane:?}: live prefix first, retained history after it"
             );
             assert!(entry.retained_keys.contains("msg_1:req_1"), "{lane:?}");
-            assert!(entry.claude_checkpoint.is_some(), "{lane:?}");
+            assert!(entry.decode_claude_checkpoint().is_some(), "{lane:?}");
 
             // And the entry the resume stored is itself resumable.
             s1b_append(&path, &s1b_turn(4, 2));
@@ -10116,7 +10120,7 @@ mod tests {
             std::fs::write(&path, format!("{}{}", s1b_turn(1, 5), s1b_turn(2, 1))).unwrap();
             s1b_scan(lane, source_home.path());
             let seeded = s1b_only_entry();
-            assert!(seeded.claude_checkpoint.is_some());
+            assert!(seeded.decode_claude_checkpoint().is_some());
 
             // A concurrent writer saved a fuller copy of turn 2; this process
             // then saves its own entry, and the save merges the stored copy
@@ -10150,7 +10154,10 @@ mod tests {
                 .tokens
                 .output;
             assert_eq!(merged_output, 99, "the save merged the stored copy");
-            assert_eq!(merged.claude_checkpoint, seeded.claude_checkpoint);
+            assert_eq!(
+                merged.decode_claude_checkpoint().as_deref(),
+                seeded.decode_claude_checkpoint().as_deref()
+            );
 
             s1b_append(&path, &s1b_turn(3, 7));
             let warm = s1b_scan(lane, source_home.path());
@@ -10277,7 +10284,7 @@ mod tests {
             std::fs::write(&path, format!("{}{}", s1b_turn(1, 5), s1b_turn(2, 1))).unwrap();
             s1b_scan(lane, source_home.path());
             let seeded = s1b_only_entry();
-            assert!(seeded.claude_checkpoint.is_some());
+            assert!(seeded.decode_claude_checkpoint().is_some());
 
             s1b_append(&path, &s1b_turn(3, 7));
             // An append whose open fails: no resume, and the full parse that
@@ -10291,7 +10298,11 @@ mod tests {
             );
             let kept = s1b_only_entry();
             assert_eq!(kept.messages, seeded.messages, "{lane:?}");
-            assert_eq!(kept.claude_checkpoint, seeded.claude_checkpoint, "{lane:?}");
+            assert_eq!(
+                kept.decode_claude_checkpoint().as_deref(),
+                seeded.decode_claude_checkpoint().as_deref(),
+                "{lane:?}"
+            );
 
             // The open works, the read of the appended tail fails.
             set_read_fault_for_test(&path, Some(ReadFault::ReadsAfter(0)));
@@ -10305,7 +10316,11 @@ mod tests {
             let kept = s1b_only_entry();
             assert_eq!(kept.messages, seeded.messages, "{lane:?}");
             assert_eq!(kept.fingerprint, seeded.fingerprint, "{lane:?}");
-            assert_eq!(kept.claude_checkpoint, seeded.claude_checkpoint, "{lane:?}");
+            assert_eq!(
+                kept.decode_claude_checkpoint().as_deref(),
+                seeded.decode_claude_checkpoint().as_deref(),
+                "{lane:?}"
+            );
 
             let rows = s1b_scan(lane, source_home.path());
             assert_eq!(
@@ -10315,6 +10330,72 @@ mod tests {
             );
             assert_eq!(rows.len(), 3, "{lane:?}");
         }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn test_claude_cache_hit_does_not_decode_checkpoint_and_corrupt_raw_falls_back_to_full_parse() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let cold_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+        ]);
+        let claude_dir = source_home.path().join(".claude/projects/myproject");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let path = claude_dir.join("session.jsonl");
+        std::fs::write(&path, format!("{}{}", s1b_turn(1, 5), s1b_turn(2, 1))).unwrap();
+
+        let cold_initial = s1b_scan(S1bLane::Streaming, source_home.path());
+        assert_eq!(cold_initial.len(), 2);
+
+        // Warm cache hit must not decode any checkpoint bytes.
+        message_cache::reset_claude_checkpoint_decode_call_count();
+        let warm_hit = s1b_scan(S1bLane::Streaming, source_home.path());
+        assert_eq!(warm_hit, cold_initial);
+        assert_eq!(
+            message_cache::claude_checkpoint_decode_call_count(),
+            0,
+            "warm Claude cache hit must not decode checkpoint"
+        );
+
+        // Growing the transcript decodes the checkpoint once and resumes.
+        s1b_append(&path, &s1b_turn(3, 7));
+        message_cache::reset_claude_checkpoint_decode_call_count();
+        let resumed = s1b_scan(S1bLane::Streaming, source_home.path());
+        assert_eq!(message_cache::claude_checkpoint_decode_call_count(), 1);
+        assert_eq!(s1b_resumes(source_home.path()), 1);
+        assert_eq!(
+            resumed,
+            s1b_cold_scan(S1bLane::Streaming, source_home.path(), cold_home.path())
+        );
+
+        // Corrupt the raw checkpoint bytes on disk, then append another turn:
+        // lazy decode safely returns None and falls back to a full parse.
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
+        let mut cache = message_cache::SourceMessageCache::load();
+        let mut entry = cache.get(identity, &path).unwrap().clone();
+        entry.claude_checkpoint = Some(message_cache::StoredClaudeCheckpoint::Raw(vec![
+            0xff, 0x00, 0xde, 0xad,
+        ]));
+        cache.insert(entry);
+        cache.save_if_dirty();
+
+        s1b_append(&path, &s1b_turn(4, 2));
+        message_cache::reset_claude_checkpoint_decode_call_count();
+        let recovered = s1b_scan(S1bLane::Streaming, source_home.path());
+        assert_eq!(message_cache::claude_checkpoint_decode_call_count(), 1);
+        assert_eq!(
+            s1b_resumes(source_home.path()),
+            1,
+            "corrupt raw checkpoint must fall back to full parse instead of resuming"
+        );
+        assert_eq!(
+            recovered,
+            s1b_cold_scan(S1bLane::Streaming, source_home.path(), cold_home.path())
+        );
     }
 
     const S1B_SIDECHAIN_LINE: &str = concat!(
