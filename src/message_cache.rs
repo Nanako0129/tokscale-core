@@ -4,14 +4,16 @@ use crate::UnifiedMessage;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 // CACHE_FORMAT_VERSION changes only when the serialized storage layout or a
@@ -63,6 +65,7 @@ const FINGERPRINT_SAMPLE_POINTS: usize = 5;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 // ponytail: clear all at 256 entries; upgrade to LRU only if multi-root churn is measured.
 const RETAINED_SHARD_MEMO_MAX_ENTRIES: usize = 256;
+const RETAINED_SHARD_LOCK_STRIPES: usize = 64;
 
 #[cfg(test)]
 thread_local! {
@@ -71,6 +74,24 @@ thread_local! {
 
 #[cfg(test)]
 static RETAINED_SHARD_DECODE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static CLAUDE_CHECKPOINT_DECODE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static ASSERT_MEMO_UNLOCKED_ON_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_claude_checkpoint_decode_call_count() {
+    CLAUDE_CHECKPOINT_DECODE_CALLS.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn claude_checkpoint_decode_call_count() -> usize {
+    CLAUDE_CHECKPOINT_DECODE_CALLS.load(Ordering::SeqCst)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1281,6 +1302,39 @@ fn format_version_is_migratable(namespace: &str, format_version: u32) -> bool {
     format_version == 3 && retained_history_key_filter(namespace).is_some()
 }
 
+/// Claude checkpoint held either as raw versioned wire bytes (when loaded from
+/// a shard) or as an already-decoded struct (when produced by a fresh parse).
+///
+/// Keeping shard checkpoints raw avoids deserializing and SHA-256-verifying
+/// thousands of checkpoints on warm cache hits, shard rewrites, or
+/// `retained_state_change_token` probes; only a changed transcript attempting
+/// to resume decodes it.
+#[derive(Debug, Clone)]
+pub(crate) enum StoredClaudeCheckpoint {
+    Raw(Vec<u8>),
+    Decoded(Box<crate::sessions::claudecode::ClaudeCheckpoint>),
+}
+
+impl StoredClaudeCheckpoint {
+    fn decode(&self) -> Option<Cow<'_, crate::sessions::claudecode::ClaudeCheckpoint>> {
+        match self {
+            Self::Decoded(checkpoint) => Some(Cow::Borrowed(checkpoint.as_ref())),
+            Self::Raw(bytes) => {
+                #[cfg(test)]
+                CLAUDE_CHECKPOINT_DECODE_CALLS.fetch_add(1, Ordering::SeqCst);
+                crate::sessions::claudecode::ClaudeCheckpoint::decode(bytes).map(Cow::Owned)
+            }
+        }
+    }
+
+    fn wire_bytes(&self) -> Option<Cow<'_, [u8]>> {
+        match self {
+            Self::Raw(bytes) => Some(Cow::Borrowed(bytes.as_slice())),
+            Self::Decoded(checkpoint) => checkpoint.encode().map(Cow::Owned),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedSourceEntry {
     parser_namespace: String,
@@ -1310,7 +1364,7 @@ pub(crate) struct CachedSourceEntry {
     /// Not part of the positional layout (so no generic format bump): the
     /// Claude envelope serializes it beside the entry as versioned bytes.
     #[serde(skip)]
-    pub claude_checkpoint: Option<crate::sessions::claudecode::ClaudeCheckpoint>,
+    pub claude_checkpoint: Option<StoredClaudeCheckpoint>,
 }
 
 impl CachedSourceEntry {
@@ -1342,8 +1396,24 @@ impl CachedSourceEntry {
         mut self,
         checkpoint: Option<crate::sessions::claudecode::ClaudeCheckpoint>,
     ) -> Self {
-        self.claude_checkpoint = checkpoint;
+        self.claude_checkpoint = checkpoint.map(|cp| StoredClaudeCheckpoint::Decoded(Box::new(cp)));
         self
+    }
+
+    fn with_raw_claude_checkpoint(mut self, bytes: Option<Vec<u8>>) -> Self {
+        self.claude_checkpoint = bytes.map(StoredClaudeCheckpoint::Raw);
+        self
+    }
+
+    /// Decode and integrity-verify the stored Claude checkpoint on demand.
+    /// Returns `None` if no checkpoint was stored or if raw bytes fail to
+    /// decode or verify.
+    pub(crate) fn decode_claude_checkpoint(
+        &self,
+    ) -> Option<Cow<'_, crate::sessions::claudecode::ClaudeCheckpoint>> {
+        self.claude_checkpoint
+            .as_ref()
+            .and_then(StoredClaudeCheckpoint::decode)
     }
 
     /// Tag which of `self.messages`' dedup keys are retained carry-overs
@@ -1718,11 +1788,11 @@ impl SourceMessageCache {
 
     /// Drops a lazy cache's clean entries for `identity`'s namespace once its
     /// lane has finished. Dirty entries stay for `save_if_dirty`, which re-reads
-    /// every shard it rewrites from disk, so nothing clean is needed again. A
-    /// namespace that retains history (Claude) is never released: its entries
-    /// can hold the only copy of turns the live file no longer has.
+    /// every shard it rewrites from disk and merges dirty entries against the
+    /// on-disk shard, preserving clean sibling entries (including retained
+    /// Claude history and raw checkpoints).
     pub(crate) fn release_clean_namespace(&mut self, identity: CacheIdentity) {
-        if !self.lazy || retained_history_key_filter(identity.namespace).is_some() {
+        if !self.lazy {
             return;
         }
         let dirty_keys = &self.dirty_keys;
@@ -2211,16 +2281,39 @@ fn shard_path(root: &Path, key: &CacheShardKey) -> PathBuf {
     root.join(&key.namespace).join(shard_filename(key.index))
 }
 
+type RetainedShardRecords = HashMap<CacheKey, Vec<[u8; 32]>>;
+
 #[derive(Debug, Clone)]
 struct RetainedShardMemo {
     fingerprint: SourceFingerprint,
-    records: HashMap<CacheKey, Vec<[u8; 32]>>,
+    records: Arc<RetainedShardRecords>,
 }
 
 static RETAINED_SHARD_MEMO: OnceLock<Mutex<HashMap<PathBuf, RetainedShardMemo>>> = OnceLock::new();
+static RETAINED_SHARD_LOCKS: OnceLock<Box<[Mutex<()>]>> = OnceLock::new();
 
 fn retained_shard_memo() -> &'static Mutex<HashMap<PathBuf, RetainedShardMemo>> {
     RETAINED_SHARD_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Striped per-shard lock acquired before shard I/O in
+/// `retained_state_change_token`. Serializes overlapping probes of the same
+/// shard path (preventing duplicate decodes) while keeping the global
+/// `RETAINED_SHARD_MEMO` lock free during disk I/O and deserialization.
+///
+/// Lock ordering invariant: a stripe lock is always acquired before
+/// `retained_shard_memo()`, at most one stripe lock is held at a time, and
+/// `retained_shard_memo()` is always a leaf lock.
+fn retained_shard_lock(path: &Path) -> &'static Mutex<()> {
+    let locks = RETAINED_SHARD_LOCKS.get_or_init(|| {
+        (0..RETAINED_SHARD_LOCK_STRIPES)
+            .map(|_| Mutex::new(()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    &locks[(hasher.finish() as usize) % locks.len()]
 }
 
 fn memoize_retained_shard(
@@ -2267,25 +2360,49 @@ pub(crate) fn retained_state_change_token(
         let shard_root = cache_root.join(CACHE_SHARD_DIRNAME);
         for shard_key in shard_keys {
             let path = shard_path(&shard_root, &shard_key);
-            let Ok(mut memo) = retained_shard_memo().lock() else {
-                continue;
+            let stripe_guard = retained_shard_lock(&path)
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = {
+                let Ok(memo) = retained_shard_memo().lock() else {
+                    continue;
+                };
+                memo.get(&path)
+                    .map(|entry| (entry.fingerprint.clone(), Arc::clone(&entry.records)))
             };
-            let cached_fingerprint = memo.get(&path).map(|entry| entry.fingerprint.clone());
-            let fingerprint =
-                SourceFingerprint::check_path_samples_only(&path, cached_fingerprint.as_ref());
+            let fingerprint = SourceFingerprint::check_path_samples_only(
+                &path,
+                cached.as_ref().map(|(fp, _)| fp),
+            );
             let records = match fingerprint {
-                Some(FingerprintStatus::Unchanged) => memo
-                    .get(&path)
-                    .map(|entry| entry.records.clone())
-                    .unwrap_or_default(),
+                Some(FingerprintStatus::Unchanged) => {
+                    let (_, cached_records) = cached.expect(
+                        "check_path_samples_only returns Unchanged only when cached fingerprint is Some",
+                    );
+                    cached_records
+                }
                 Some(FingerprintStatus::Changed(fingerprint)) => {
                     #[cfg(test)]
-                    RETAINED_SHARD_DECODE_CALLS.fetch_add(1, Ordering::SeqCst);
-                    let shard_status =
-                        read_shard_with_limit(&path, identity, MAX_CACHE_SHARD_BYTES);
+                    {
+                        RETAINED_SHARD_DECODE_CALLS.fetch_add(1, Ordering::SeqCst);
+                        ASSERT_MEMO_UNLOCKED_ON_DECODE.with(|check| {
+                            if check.get() {
+                                assert!(
+                                    retained_shard_memo().try_lock().is_ok(),
+                                    "RETAINED_SHARD_MEMO lock must not be held during shard I/O"
+                                );
+                            }
+                        });
+                    }
+                    let shard_status = read_shard_with_limit_mode(
+                        &path,
+                        identity,
+                        MAX_CACHE_SHARD_BYTES,
+                        ClaudeCheckpointLoad::Skip,
+                    );
                     match shard_status {
                         ShardReadStatus::Loaded(entries) => {
-                            let mut records: HashMap<CacheKey, Vec<[u8; 32]>> = HashMap::new();
+                            let mut records: RetainedShardRecords = HashMap::new();
                             for entry in entries {
                                 let entry_key = CacheKey::from_entry(&entry);
                                 // Current only: a pre-bump entry reaches no
@@ -2311,42 +2428,52 @@ pub(crate) fn retained_state_change_token(
                                     records.insert(entry_key, digests);
                                 }
                             }
-                            memoize_retained_shard(
-                                &mut memo,
-                                path.clone(),
-                                RetainedShardMemo {
-                                    fingerprint,
-                                    records: records.clone(),
-                                },
-                            );
+                            let records = Arc::new(records);
+                            if let Ok(mut memo) = retained_shard_memo().lock() {
+                                memoize_retained_shard(
+                                    &mut memo,
+                                    path.clone(),
+                                    RetainedShardMemo {
+                                        fingerprint,
+                                        records: Arc::clone(&records),
+                                    },
+                                );
+                            }
                             records
                         }
                         ShardReadStatus::Stale | ShardReadStatus::Invalid(_) => {
-                            memoize_retained_shard(
-                                &mut memo,
-                                path.clone(),
-                                RetainedShardMemo {
-                                    fingerprint,
-                                    records: HashMap::new(),
-                                },
-                            );
-                            HashMap::new()
+                            let empty = Arc::new(HashMap::new());
+                            if let Ok(mut memo) = retained_shard_memo().lock() {
+                                memoize_retained_shard(
+                                    &mut memo,
+                                    path.clone(),
+                                    RetainedShardMemo {
+                                        fingerprint,
+                                        records: Arc::clone(&empty),
+                                    },
+                                );
+                            }
+                            empty
                         }
                         ShardReadStatus::Missing => {
-                            memo.remove(&path);
+                            if let Ok(mut memo) = retained_shard_memo().lock() {
+                                memo.remove(&path);
+                            }
                             continue;
                         }
                     }
                 }
                 None => {
-                    memo.remove(&path);
+                    if let Ok(mut memo) = retained_shard_memo().lock() {
+                        memo.remove(&path);
+                    }
                     continue;
                 }
             };
-            drop(memo);
+            drop(stripe_guard);
 
-            for (entry_key, message_digests) in records {
-                let Some(source_index) = requested_keys.get(&entry_key) else {
+            for (entry_key, message_digests) in records.iter() {
+                let Some(source_index) = requested_keys.get(entry_key) else {
                     continue;
                 };
                 let mut path_hasher = Sha256::new();
@@ -2447,10 +2574,69 @@ pub(crate) fn set_shard_parser_version_for_test(identity: CacheIdentity, parser_
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClaudeCheckpointLoad {
+    /// Keep raw checkpoint wire bytes for lazy decoding on transcript resume.
+    LazyRaw,
+    /// Skip checkpoint wire bytes without allocating (used by probes that only
+    /// inspect messages and `retained_keys`).
+    Skip,
+}
+
+struct SkipByteSeq;
+
+impl<'de> Deserialize<'de> for SkipByteSeq {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SkipByteSeq;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a byte sequence")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<u8>()?.is_some() {}
+                Ok(SkipByteSeq)
+            }
+
+            fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SkipByteSeq)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
 fn read_shard_with_limit(
     path: &Path,
     identity: CacheIdentity,
     max_shard_bytes: u64,
+) -> ShardReadStatus {
+    read_shard_with_limit_mode(
+        path,
+        identity,
+        max_shard_bytes,
+        ClaudeCheckpointLoad::LazyRaw,
+    )
+}
+
+fn read_shard_with_limit_mode(
+    path: &Path,
+    identity: CacheIdentity,
+    max_shard_bytes: u64,
+    checkpoint_load: ClaudeCheckpointLoad,
 ) -> ShardReadStatus {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -2489,24 +2675,32 @@ fn read_shard_with_limit(
         {
             return ShardReadStatus::Stale;
         }
-        // A checkpoint that fails to decode or verify costs only the resume,
-        // never the entry.
-        return match bincode::options()
-            .with_limit(max_shard_bytes)
-            .deserialize::<Vec<(CachedSourceEntry, Option<Vec<u8>>)>>(&envelope.payload)
-        {
-            Ok(entries) => ShardReadStatus::Loaded(
-                entries
-                    .into_iter()
-                    .map(|(entry, bytes)| {
-                        let checkpoint = bytes.and_then(|bytes| {
-                            crate::sessions::claudecode::ClaudeCheckpoint::decode(&bytes)
-                        });
-                        entry.with_claude_checkpoint(checkpoint)
-                    })
-                    .collect(),
-            ),
-            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        // Keep raw wire bytes without decoding or integrity-verifying until
+        // `resume_claude_source` actually needs them (or skip them altogether
+        // for read-only retained-state probes). A checkpoint that later fails
+        // to decode or verify still costs only the resume, never the entry.
+        return match checkpoint_load {
+            ClaudeCheckpointLoad::LazyRaw => match bincode::options()
+                .with_limit(max_shard_bytes)
+                .deserialize::<Vec<(CachedSourceEntry, Option<Vec<u8>>)>>(&envelope.payload)
+            {
+                Ok(entries) => ShardReadStatus::Loaded(
+                    entries
+                        .into_iter()
+                        .map(|(entry, bytes)| entry.with_raw_claude_checkpoint(bytes))
+                        .collect(),
+                ),
+                Err(error) => ShardReadStatus::Invalid(error.to_string()),
+            },
+            ClaudeCheckpointLoad::Skip => match bincode::options()
+                .with_limit(max_shard_bytes)
+                .deserialize::<Vec<(CachedSourceEntry, Option<SkipByteSeq>)>>(&envelope.payload)
+            {
+                Ok(entries) => {
+                    ShardReadStatus::Loaded(entries.into_iter().map(|(entry, _)| entry).collect())
+                }
+                Err(error) => ShardReadStatus::Invalid(error.to_string()),
+            },
         };
     }
     // A retaining namespace's older shard is decoded through its own layout
@@ -2559,7 +2753,7 @@ fn write_shard_with_limit(
 ) -> std::io::Result<()> {
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let payload = if is_claude {
-        let wire: Vec<_> = entries
+        let wire: Vec<(&CachedSourceEntry, Option<Cow<'_, [u8]>>)> = entries
             .iter()
             .map(|entry| {
                 (
@@ -2567,7 +2761,7 @@ fn write_shard_with_limit(
                     entry
                         .claude_checkpoint
                         .as_ref()
-                        .and_then(crate::sessions::claudecode::ClaudeCheckpoint::encode),
+                        .and_then(StoredClaudeCheckpoint::wire_bytes),
                 )
             })
             .collect();
@@ -3035,8 +3229,15 @@ mod tests {
             panic!("a Claude envelope loads");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].claude_checkpoint, entry.claude_checkpoint);
-        assert!(entries[0].claude_checkpoint.is_some());
+        assert!(matches!(
+            entries[0].claude_checkpoint,
+            Some(StoredClaudeCheckpoint::Raw(_))
+        ));
+        assert_eq!(
+            entries[0].decode_claude_checkpoint().as_deref(),
+            entry.decode_claude_checkpoint().as_deref()
+        );
+        assert!(entries[0].decode_claude_checkpoint().is_some());
         assert_eq!(entries[0].messages, entry.messages);
 
         // Another namespace keeps the generic format.
@@ -3052,29 +3253,21 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[test]
+    #[serial_test::serial]
     fn test_claude_checkpoint_bytes_that_fail_to_decode_cost_only_the_checkpoint() {
         let dir = TempDir::new().unwrap();
         let identity = CacheIdentity::for_client(ClientId::Claude);
         let entry = claude_checkpointed_entry(&dir);
         let shard = dir.path().join("shard.bin");
-        let good = entry.claude_checkpoint.as_ref().unwrap().encode().unwrap();
+        let good = entry.decode_claude_checkpoint().unwrap().encode().unwrap();
 
-        let mut corrupted = entry.clone();
-        corrupted
-            .claude_checkpoint
-            .as_mut()
-            .unwrap()
-            .corrupt_state_for_test();
+        let mut corrupted_cp = entry.decode_claude_checkpoint().unwrap().into_owned();
+        corrupted_cp.corrupt_state_for_test();
         let mut other_layout = good.clone();
         other_layout[0] ^= 0xff;
         let mut truncated = good.clone();
         truncated.truncate(good.len() / 2);
-        let state_mutated = corrupted
-            .claude_checkpoint
-            .as_ref()
-            .unwrap()
-            .encode()
-            .unwrap();
+        let state_mutated = corrupted_cp.encode().unwrap();
 
         for (case, bytes) in [
             ("a valid-looking mutation of parser state", state_mutated),
@@ -3091,10 +3284,21 @@ mod tests {
                 payload,
             };
             std::fs::write(&shard, bincode::options().serialize(&envelope).unwrap()).unwrap();
+            reset_claude_checkpoint_decode_call_count();
             let ShardReadStatus::Loaded(entries) = read_shard(&shard, identity) else {
                 panic!("{case}: the entry still loads");
             };
-            assert!(entries[0].claude_checkpoint.is_none(), "{case}");
+            assert_eq!(
+                claude_checkpoint_decode_call_count(),
+                0,
+                "{case}: read_shard must not eagerly decode checkpoint bytes"
+            );
+            assert!(entries[0].decode_claude_checkpoint().is_none(), "{case}");
+            assert_eq!(
+                claude_checkpoint_decode_call_count(),
+                1,
+                "{case}: lazy decode runs once on demand"
+            );
             assert_eq!(entries[0].messages, entry.messages, "{case}");
         }
     }
@@ -3430,7 +3634,7 @@ mod tests {
         let fingerprint = SourceFingerprint::from_path_samples_only(source.path()).unwrap();
         let value = RetainedShardMemo {
             fingerprint,
-            records: HashMap::new(),
+            records: Arc::new(HashMap::new()),
         };
         let mut memo = HashMap::new();
 
@@ -3445,6 +3649,68 @@ mod tests {
 
         memoize_retained_shard(&mut memo, PathBuf::from("overflow"), value);
         assert_eq!(memo.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_retained_state_change_token_skips_checkpoint_decode_and_releases_global_mutex_during_io(
+    ) {
+        reset_retained_shard_decode_call_count();
+        reset_claude_checkpoint_decode_call_count();
+        let source_dir = TempDir::new().unwrap();
+        let cache_root = TempDir::new().unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let mut entry = claude_checkpointed_entry(&source_dir);
+        let source = entry.path.to_path_buf();
+        let retained_key = "retained:req_skip_cp".to_string();
+        entry
+            .messages
+            .push(keyed_message("claude", "session", &retained_key));
+        entry.retained_keys.insert(retained_key);
+
+        let mut cache = SourceMessageCache::load_from_root(Some(cache_root.path()));
+        cache.insert(entry);
+        cache.save_if_dirty();
+
+        ASSERT_MEMO_UNLOCKED_ON_DECODE.with(|flag| flag.set(true));
+        let token_cold =
+            retained_state_change_token(Some(cache_root.path()), std::slice::from_ref(&source));
+        let token_warm =
+            retained_state_change_token(Some(cache_root.path()), std::slice::from_ref(&source));
+        ASSERT_MEMO_UNLOCKED_ON_DECODE.with(|flag| flag.set(false));
+
+        assert_eq!(token_cold, token_warm);
+        assert_eq!(retained_shard_decode_call_count(), 1);
+        assert_eq!(
+            claude_checkpoint_decode_call_count(),
+            0,
+            "retained_state_change_token must skip checkpoint decoding"
+        );
+
+        let shard_root = cache_root.path().join(CACHE_SHARD_DIRNAME);
+        let path = shard_path(&shard_root, &CacheKey::new(identity, &source).shard());
+        let first_ptr = {
+            let memo = retained_shard_memo().lock().unwrap();
+            Arc::as_ptr(&memo.get(&path).unwrap().records)
+        };
+        assert_eq!(
+            retained_state_change_token(Some(cache_root.path()), std::slice::from_ref(&source)),
+            token_cold
+        );
+        let second_ptr = {
+            let memo = retained_shard_memo().lock().unwrap();
+            Arc::as_ptr(&memo.get(&path).unwrap().records)
+        };
+        assert_eq!(
+            first_ptr, second_ptr,
+            "warm hit reuses the same Arc<HashMap> without replacing or cloning it"
+        );
+
+        retained_shard_memo().lock().unwrap().clear();
+        let token_recomputed =
+            retained_state_change_token(Some(cache_root.path()), std::slice::from_ref(&source));
+        assert_eq!(token_recomputed, token_cold);
+        assert_eq!(claude_checkpoint_decode_call_count(), 0);
     }
 
     fn cache_shard_path(identity: CacheIdentity, path: &Path) -> PathBuf {
@@ -7639,17 +7905,91 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn claude_namespace_is_never_released() {
+    fn claude_clean_namespace_releases_clean_entries_and_preserves_same_shard_retained_history_on_save(
+    ) {
         let temp_home = TempDir::new().unwrap();
         let prev_env = sandbox_cache_env(temp_home.path());
         let source_dir = TempDir::new().unwrap();
-        let (_, _, _, _, claude, claude_path) = lazy_fixture(&source_dir);
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+        let (clean_path, dirty_path) = write_sources_in_same_shard(&source_dir, claude);
+        assert_eq!(
+            CacheKey::new(claude, &clean_path).shard(),
+            CacheKey::new(claude, &dirty_path).shard()
+        );
+
+        // Seed both entries in the same Claude shard; the clean sibling holds a
+        // retained compacted turn (not present in the live file) plus a
+        // checkpoint when supported on this platform.
+        std::fs::write(
+            &clean_path,
+            r#"{"type":"assistant","timestamp":"2026-10-01T10:00:01.000Z","requestId":"req_live","message":{"id":"msg_live","model":"claude-sonnet-4-5","usage":{"input_tokens":3,"output_tokens":1}}}
+"#,
+        )
+        .unwrap();
+        let clean_parsed =
+            crate::sessions::claudecode::parse_claude_file_with_checkpoint(&clean_path, None);
+        let retained_key = "msg_compacted:req_compacted".to_string();
+        let mut clean_messages = clean_parsed.messages;
+        clean_messages.push(keyed_message("claude", "clean-session", &retained_key));
+        let clean_entry = CachedSourceEntry::new(
+            claude,
+            &clean_path,
+            SourceFingerprint::from_path(&clean_path).unwrap(),
+            clean_messages.clone(),
+            Vec::new(),
+            None,
+        )
+        .with_retained_keys(HashSet::from([retained_key.clone()]))
+        .with_claude_checkpoint(clean_parsed.checkpoint.clone());
+        let dirty_initial = test_entry(claude, &dirty_path, "dirty-initial");
+
+        let mut seed = SourceMessageCache::load();
+        seed.insert(clean_entry);
+        seed.insert(dirty_initial);
+        seed.save_if_dirty();
 
         let mut lazy = SourceMessageCache::open();
         lazy.ensure_namespace_loaded(claude);
+        assert!(lazy.get(claude, &clean_path).is_some());
+        assert!(lazy.get(claude, &dirty_path).is_some());
+
+        // Update only the dirty sibling, then release clean Claude entries.
+        std::fs::write(&dirty_path, b"dirty updated\n").unwrap();
+        let dirty_updated = test_entry(claude, &dirty_path, "dirty-updated");
+        lazy.insert(dirty_updated);
         lazy.release_clean_namespace(claude);
-        assert!(lazy.get(claude, &claude_path).is_some());
-        assert_eq!(lazy.retainable_history(claude, &claude_path).len(), 1);
+
+        assert!(
+            lazy.get(claude, &clean_path).is_none(),
+            "clean Claude entry must be dropped from RAM"
+        );
+        assert!(
+            lazy.get(claude, &dirty_path).is_some(),
+            "dirty Claude entry must remain in RAM until save_if_dirty"
+        );
+        take_namespace_reads();
+        lazy.ensure_namespace_loaded(claude);
+        assert!(take_namespace_reads().is_empty());
+
+        // Saving the dirty sibling re-reads the shard from disk and must keep
+        // 100% of the clean sibling's retained compacted turns and checkpoint.
+        lazy.save_if_dirty();
+
+        let reloaded = SourceMessageCache::load();
+        let reloaded_dirty = reloaded
+            .get(claude, &dirty_path)
+            .expect("updated dirty sibling saved");
+        assert_eq!(reloaded_dirty.messages[0].session_id, "dirty-updated");
+
+        let reloaded_clean = reloaded
+            .get(claude, &clean_path)
+            .expect("clean sibling preserved on disk across same-shard save");
+        assert_eq!(reloaded_clean.messages, clean_messages);
+        assert!(reloaded_clean.retained_keys.contains(&retained_key));
+        assert_eq!(
+            reloaded_clean.decode_claude_checkpoint().as_deref(),
+            clean_parsed.checkpoint.as_ref()
+        );
 
         restore_cache_env(prev_env);
     }
