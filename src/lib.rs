@@ -2733,82 +2733,135 @@ fn workspace_bucket(msg: &UnifiedMessage) -> (String, Option<String>, String) {
     }
 }
 
-fn aggregate_model_usage_entries(
-    messages: Vec<UnifiedMessage>,
-    group_by: &GroupBy,
-) -> Vec<ModelUsage> {
-    let mut model_map: HashMap<String, ModelUsage> = HashMap::new();
-    // One alias snapshot for the whole fold so a mid-fold set_model_aliases
-    // cannot split messages across two grouping configs.
-    let aliases = model_alias::snapshot_grouping_aliases();
+struct ModelUsageAggregator<'a> {
+    group_by: &'a GroupBy,
+    aliases: model_alias::GroupingAliasSnapshot,
+    normalized_models: HashMap<String, String>,
+    model_map: HashMap<String, ModelUsage>,
+    key_buf: String,
+}
 
-    for msg in messages {
-        let normalized = aliases.fold(normalize_syntactic(&msg.model_id));
-        let (workspace_group_key, workspace_key, workspace_label) = workspace_bucket(&msg);
-        let key = match group_by {
-            GroupBy::Model => normalized.clone(),
-            GroupBy::ClientModel => format!("{}:{}", msg.client, normalized),
-            GroupBy::ClientProviderModel => {
-                format!("{}:{}:{}", msg.client, msg.provider_id, normalized)
-            }
-            GroupBy::WorkspaceModel => format!("{}:{}", workspace_group_key, normalized),
-            GroupBy::Session => format!("{}:{}", msg.session_id, normalized),
-            GroupBy::ClientSession => {
-                format!("{}:{}:{}", msg.client, msg.session_id, normalized)
-            }
+impl<'a> ModelUsageAggregator<'a> {
+    fn new(group_by: &'a GroupBy) -> Self {
+        Self {
+            group_by,
+            // One alias snapshot for the whole fold so a mid-fold set_model_aliases
+            // cannot split messages across two grouping configs.
+            aliases: model_alias::snapshot_grouping_aliases(),
+            normalized_models: HashMap::new(),
+            model_map: HashMap::new(),
+            key_buf: String::new(),
+        }
+    }
+
+    fn push(&mut self, msg: &UnifiedMessage) {
+        let normalized: &str = if let Some(cached) = self.normalized_models.get(msg.model_id.as_str())
+        {
+            cached.as_str()
+        } else {
+            let computed = self.aliases.fold(normalize_syntactic(&msg.model_id));
+            self.normalized_models
+                .entry(msg.model_id.clone())
+                .or_insert(computed)
+                .as_str()
         };
-        let merge_clients = matches!(group_by, GroupBy::Model | GroupBy::WorkspaceModel);
-        let session_grouped = matches!(group_by, GroupBy::Session | GroupBy::ClientSession);
-        let entry = model_map.entry(key).or_insert_with(|| ModelUsage {
-            client: msg.client.clone(),
-            merged_clients: if merge_clients {
-                Some(msg.client.clone())
+
+        self.key_buf.clear();
+        match self.group_by {
+            GroupBy::Model => self.key_buf.push_str(normalized),
+            GroupBy::ClientModel => {
+                self.key_buf.push_str(&msg.client);
+                self.key_buf.push(':');
+                self.key_buf.push_str(normalized);
+            }
+            GroupBy::ClientProviderModel => {
+                self.key_buf.push_str(&msg.client);
+                self.key_buf.push(':');
+                self.key_buf.push_str(&msg.provider_id);
+                self.key_buf.push(':');
+                self.key_buf.push_str(normalized);
+            }
+            GroupBy::WorkspaceModel => {
+                let workspace_group_key = msg
+                    .workspace_key
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_WORKSPACE_GROUP_KEY);
+                self.key_buf.push_str(workspace_group_key);
+                self.key_buf.push(':');
+                self.key_buf.push_str(normalized);
+            }
+            GroupBy::Session => {
+                self.key_buf.push_str(&msg.session_id);
+                self.key_buf.push(':');
+                self.key_buf.push_str(normalized);
+            }
+            GroupBy::ClientSession => {
+                self.key_buf.push_str(&msg.client);
+                self.key_buf.push(':');
+                self.key_buf.push_str(&msg.session_id);
+                self.key_buf.push(':');
+                self.key_buf.push_str(normalized);
+            }
+        }
+
+        let merge_clients = matches!(self.group_by, GroupBy::Model | GroupBy::WorkspaceModel);
+        let entry = if let Some(existing) = self.model_map.get_mut(self.key_buf.as_str()) {
+            existing
+        } else {
+            let session_grouped = matches!(self.group_by, GroupBy::Session | GroupBy::ClientSession);
+            let (workspace_key, workspace_label) = if matches!(self.group_by, GroupBy::WorkspaceModel)
+            {
+                let (_, key, label) = workspace_bucket(msg);
+                (key, Some(label))
             } else {
-                None
-            },
-            workspace_key: if matches!(group_by, GroupBy::WorkspaceModel) {
-                workspace_key.clone()
-            } else {
-                None
-            },
-            workspace_label: if matches!(group_by, GroupBy::WorkspaceModel) {
-                Some(workspace_label.clone())
-            } else {
-                None
-            },
-            session_id: if session_grouped {
-                Some(msg.session_id.clone())
-            } else {
-                None
-            },
-            model: normalized.clone(),
-            provider: msg.provider_id.clone(),
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
-            reasoning: 0,
-            message_count: 0,
-            cost: 0.0,
-            performance: ModelPerformance::default(),
-        });
+                (None, None)
+            };
+            self.model_map.entry(self.key_buf.clone()).or_insert(ModelUsage {
+                client: msg.client.clone(),
+                merged_clients: if merge_clients {
+                    Some(msg.client.clone())
+                } else {
+                    None
+                },
+                workspace_key,
+                workspace_label,
+                session_id: if session_grouped {
+                    Some(msg.session_id.clone())
+                } else {
+                    None
+                },
+                model: normalized.to_string(),
+                provider: msg.provider_id.clone(),
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                message_count: 0,
+                cost: 0.0,
+                performance: ModelPerformance::default(),
+            })
+        };
 
         if merge_clients {
             if !entry.client.split(", ").any(|s| s == msg.client) {
-                entry.client = format!("{}, {}", entry.client, msg.client);
+                entry.client.push_str(", ");
+                entry.client.push_str(&msg.client);
             }
 
             if let Some(merged_clients) = &mut entry.merged_clients {
                 if !merged_clients.split(", ").any(|s| s == msg.client) {
-                    *merged_clients = format!("{}, {}", merged_clients, msg.client);
+                    merged_clients.push_str(", ");
+                    merged_clients.push_str(&msg.client);
                 }
             }
         }
 
-        if *group_by != GroupBy::ClientProviderModel
+        if *self.group_by != GroupBy::ClientProviderModel
             && !entry.provider.split(", ").any(|p| p == msg.provider_id)
         {
-            entry.provider = format!("{}, {}", entry.provider, msg.provider_id);
+            entry.provider.push_str(", ");
+            entry.provider.push_str(&msg.provider_id);
         }
 
         // saturating_add so clamped (i64::MAX) buckets from a corrupt source
@@ -2825,35 +2878,50 @@ fn aggregate_model_usage_entries(
             .record_message(positive_token_total(&msg.tokens), msg.duration_ms);
     }
 
-    let mut entries: Vec<ModelUsage> = model_map
-        .into_values()
-        .map(|mut entry| {
-            let total_tokens = entry
-                .input
-                .max(0)
-                .saturating_add(entry.output.max(0))
-                .saturating_add(entry.cache_read.max(0))
-                .saturating_add(entry.cache_write.max(0))
-                .saturating_add(entry.reasoning.max(0));
-            entry.performance.finalize(total_tokens);
-            let mut providers: Vec<&str> = entry.provider.split(", ").collect();
-            providers.sort_unstable();
-            providers.dedup();
-            entry.provider = providers.join(", ");
-            entry
-        })
-        .collect();
-    entries.sort_by(|a, b| match (a.cost.is_nan(), b.cost.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => b
-            .cost
-            .partial_cmp(&a.cost)
-            .unwrap_or(std::cmp::Ordering::Equal),
-    });
+    fn finalize(self) -> Vec<ModelUsage> {
+        let mut entries: Vec<ModelUsage> = self
+            .model_map
+            .into_values()
+            .map(|mut entry| {
+                let total_tokens = entry
+                    .input
+                    .max(0)
+                    .saturating_add(entry.output.max(0))
+                    .saturating_add(entry.cache_read.max(0))
+                    .saturating_add(entry.cache_write.max(0))
+                    .saturating_add(entry.reasoning.max(0));
+                entry.performance.finalize(total_tokens);
+                let mut providers: Vec<&str> = entry.provider.split(", ").collect();
+                providers.sort_unstable();
+                providers.dedup();
+                entry.provider = providers.join(", ");
+                entry
+            })
+            .collect();
+        entries.sort_by(|a, b| match (a.cost.is_nan(), b.cost.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b
+                .cost
+                .partial_cmp(&a.cost)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        });
 
-    entries
+        entries
+    }
+}
+
+#[cfg(test)]
+fn aggregate_model_usage_entries(
+    messages: Vec<UnifiedMessage>,
+    group_by: &GroupBy,
+) -> Vec<ModelUsage> {
+    let mut aggregator = ModelUsageAggregator::new(group_by);
+    for msg in &messages {
+        aggregator.push(msg);
+    }
+    aggregator.finalize()
 }
 
 fn positive_token_total(tokens: &TokenBreakdown) -> i64 {
@@ -3463,7 +3531,7 @@ async fn get_model_report_inner(
         }
         true
     };
-    let mut model_msgs: Vec<UnifiedMessage> = Vec::new();
+    let mut aggregator = ModelUsageAggregator::new(&options.group_by);
     if let Some(context) = context {
         scan_messages_streaming_with_context(
             context,
@@ -3471,7 +3539,7 @@ async fn get_model_report_inner(
             pricing.as_deref(),
             None,
             &msg_filter,
-            &mut |message| model_msgs.push(message.clone()),
+            &mut |message| aggregator.push(message),
         )
         .map_err(|error| error.to_string())?;
     } else {
@@ -3482,12 +3550,10 @@ async fn get_model_report_inner(
             options.use_env_roots,
             &options.scanner_settings,
             &msg_filter,
-            &mut |m: &UnifiedMessage| {
-                model_msgs.push(m.clone());
-            },
+            &mut |message: &UnifiedMessage| aggregator.push(message),
         );
     }
-    let entries = aggregate_model_usage_entries(model_msgs, &options.group_by);
+    let entries = aggregator.finalize();
 
     let (total_input, total_output, total_cache_read, total_cache_write) =
         model_report_token_totals(&entries);
@@ -13840,6 +13906,340 @@ mod tests {
         assert!((entries[0].cost - 3.0).abs() < 1e-12);
 
         clear_model_aliases();
+    }
+
+    #[test]
+    fn model_usage_aggregator_keeps_fold_start_alias_snapshot_across_mid_fold_reload() {
+        let _guard = crate::model_alias::lock_global_alias_tests();
+        clear_model_aliases();
+        set_model_aliases(&test_alias_map(&[("alias-a", "canonical-b")]));
+
+        let tokens = TokenBreakdown {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+            cache_write_1h: 0,
+        };
+        let msg_a = UnifiedMessage::new(
+            "claude",
+            "alias-a",
+            "anthropic",
+            "s1",
+            1_733_011_200_000,
+            tokens.clone(),
+            1.0,
+        );
+        let msg_b = UnifiedMessage::new(
+            "claude",
+            "alias-a",
+            "anthropic",
+            "s2",
+            1_733_011_200_001,
+            tokens.clone(),
+            2.0,
+        );
+        // Distinct raw spellings that are NOT in `normalized_models` yet:
+        // "ALIAS-A" must still fold to "canonical-b" via the fold-start snapshot,
+        // and "alias-c" must NOT pick up the mid-fold "canonical-other" mapping.
+        let msg_b_upper = UnifiedMessage::new(
+            "claude",
+            "ALIAS-A",
+            "anthropic",
+            "s3",
+            1_733_011_200_002,
+            tokens.clone(),
+            4.0,
+        );
+        let msg_c = UnifiedMessage::new(
+            "claude",
+            "alias-c",
+            "anthropic",
+            "s4",
+            1_733_011_200_003,
+            tokens,
+            0.5,
+        );
+
+        let mut aggregator = super::ModelUsageAggregator::new(&GroupBy::Model);
+        aggregator.push(&msg_a);
+        // Mutate process-wide aliases mid-fold; both memoized ("alias-a") and
+        // unmemoized ("ALIAS-A", "alias-c") lookups inside the same streaming
+        // fold must stay on the fold-start snapshot.
+        set_model_aliases(&test_alias_map(&[
+            ("alias-a", "canonical-other"),
+            ("alias-c", "canonical-other"),
+        ]));
+        aggregator.push(&msg_b);
+        aggregator.push(&msg_b_upper);
+        aggregator.push(&msg_c);
+        let entries = aggregator.finalize();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model, "canonical-b");
+        assert!((entries[0].cost - 7.0).abs() < 1e-12);
+        assert_eq!(entries[1].model, "alias-c");
+        assert!((entries[1].cost - 0.5).abs() < 1e-12);
+
+        clear_model_aliases();
+    }
+
+    #[test]
+    fn model_usage_aggregator_matches_reference_across_all_group_by_modes() {
+        let _guard = crate::model_alias::lock_global_alias_tests();
+        clear_model_aliases();
+
+        let make_msg = |client: &str,
+                        model: &str,
+                        provider: &str,
+                        session: &str,
+                        workspace_key: Option<&str>,
+                        workspace_label: Option<&str>,
+                        input: i64,
+                        output: i64,
+                        cost: f64,
+                        duration_ms: Option<i64>,
+                        message_count: i32| {
+            let mut msg = UnifiedMessage::new(
+                client,
+                model,
+                provider,
+                session,
+                1_733_011_200_000,
+                TokenBreakdown {
+                    input,
+                    output,
+                    cache_read: 7,
+                    cache_write: 3,
+                    reasoning: 2,
+                    cache_write_1h: 0,
+                },
+                cost,
+            );
+            msg.workspace_key = workspace_key.map(str::to_string);
+            msg.workspace_label = workspace_label.map(str::to_string);
+            msg.duration_ms = duration_ms;
+            msg.message_count = message_count;
+            msg
+        };
+
+        let fixture = vec![
+            make_msg(
+                "claude",
+                "claude-sonnet-4-5-20250929",
+                "anthropic",
+                "sess-1",
+                Some("/repo/alpha"),
+                Some("alpha"),
+                100,
+                50,
+                1.5,
+                Some(1200),
+                1,
+            ),
+            make_msg(
+                "codex",
+                "claude-sonnet-4-5",
+                "openrouter",
+                "sess-1",
+                Some("/repo/alpha"),
+                Some("alpha"),
+                200,
+                80,
+                2.25,
+                Some(800),
+                2,
+            ),
+            make_msg(
+                "codex",
+                "claude-sonnet-4-5",
+                "anthropic",
+                "sess-2",
+                Some("/repo/beta"),
+                None,
+                40,
+                20,
+                0.75,
+                None,
+                -3,
+            ),
+            make_msg(
+                "opencode",
+                "openai-codex/gpt-5.4",
+                "openai",
+                "sess-3",
+                None,
+                None,
+                300,
+                150,
+                4.0,
+                Some(500),
+                1,
+            ),
+            make_msg(
+                "claude",
+                "gpt-5.4",
+                "openai",
+                "sess-3",
+                None,
+                None,
+                10,
+                5,
+                0.1,
+                Some(250),
+                1,
+            ),
+        ];
+
+        // Independent reference fold (materialized, no key_buf or model memoization)
+        // so the test does not compare ModelUsageAggregator against itself.
+        let reference_fold =
+            |messages: &[UnifiedMessage], group_by: &GroupBy| -> Vec<crate::ModelUsage> {
+                let aliases = snapshot_grouping_aliases();
+                let mut map: HashMap<String, crate::ModelUsage> = HashMap::new();
+                for msg in messages {
+                    let normalized = aliases.fold(normalize_syntactic(&msg.model_id));
+                    let (wgk, wk, wl) = super::workspace_bucket(msg);
+                    let key = match group_by {
+                        GroupBy::Model => normalized.clone(),
+                        GroupBy::ClientModel => format!("{}:{}", msg.client, normalized),
+                        GroupBy::ClientProviderModel => {
+                            format!("{}:{}:{}", msg.client, msg.provider_id, normalized)
+                        }
+                        GroupBy::WorkspaceModel => format!("{}:{}", wgk, normalized),
+                        GroupBy::Session => format!("{}:{}", msg.session_id, normalized),
+                        GroupBy::ClientSession => {
+                            format!("{}:{}:{}", msg.client, msg.session_id, normalized)
+                        }
+                    };
+                    let merge_clients =
+                        matches!(group_by, GroupBy::Model | GroupBy::WorkspaceModel);
+                    let session_grouped =
+                        matches!(group_by, GroupBy::Session | GroupBy::ClientSession);
+                    let entry = map.entry(key).or_insert_with(|| crate::ModelUsage {
+                        client: msg.client.clone(),
+                        merged_clients: if merge_clients {
+                            Some(msg.client.clone())
+                        } else {
+                            None
+                        },
+                        workspace_key: if matches!(group_by, GroupBy::WorkspaceModel) {
+                            wk
+                        } else {
+                            None
+                        },
+                        workspace_label: if matches!(group_by, GroupBy::WorkspaceModel) {
+                            Some(wl)
+                        } else {
+                            None
+                        },
+                        session_id: if session_grouped {
+                            Some(msg.session_id.clone())
+                        } else {
+                            None
+                        },
+                        model: normalized,
+                        provider: msg.provider_id.clone(),
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        reasoning: 0,
+                        message_count: 0,
+                        cost: 0.0,
+                        performance: crate::ModelPerformance::default(),
+                    });
+                    if merge_clients {
+                        if !entry.client.split(", ").any(|s| s == msg.client) {
+                            entry.client = format!("{}, {}", entry.client, msg.client);
+                        }
+                        if let Some(mc) = &mut entry.merged_clients {
+                            if !mc.split(", ").any(|s| s == msg.client) {
+                                *mc = format!("{}, {}", mc, msg.client);
+                            }
+                        }
+                    }
+                    if *group_by != GroupBy::ClientProviderModel
+                        && !entry.provider.split(", ").any(|p| p == msg.provider_id)
+                    {
+                        entry.provider = format!("{}, {}", entry.provider, msg.provider_id);
+                    }
+                    entry.input = entry.input.saturating_add(msg.tokens.input);
+                    entry.output = entry.output.saturating_add(msg.tokens.output);
+                    entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
+                    entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
+                    entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
+                    entry.message_count =
+                        entry.message_count.saturating_add(msg.message_count.max(0));
+                    entry.cost += msg.cost;
+                    entry
+                        .performance
+                        .record_message(super::positive_token_total(&msg.tokens), msg.duration_ms);
+                }
+                let mut entries: Vec<crate::ModelUsage> = map
+                    .into_values()
+                    .map(|mut entry| {
+                        let total_tokens = entry
+                            .input
+                            .max(0)
+                            .saturating_add(entry.output.max(0))
+                            .saturating_add(entry.cache_read.max(0))
+                            .saturating_add(entry.cache_write.max(0))
+                            .saturating_add(entry.reasoning.max(0));
+                        entry.performance.finalize(total_tokens);
+                        let mut providers: Vec<&str> = entry.provider.split(", ").collect();
+                        providers.sort_unstable();
+                        providers.dedup();
+                        entry.provider = providers.join(", ");
+                        entry
+                    })
+                    .collect();
+                entries.sort_by(|a, b| match (a.cost.is_nan(), b.cost.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => b
+                        .cost
+                        .partial_cmp(&a.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                });
+                entries
+            };
+
+        let expected_counts = [
+            (GroupBy::Model, 2usize),
+            (GroupBy::ClientModel, 4),
+            (GroupBy::ClientProviderModel, 5),
+            (GroupBy::WorkspaceModel, 3),
+            (GroupBy::Session, 3),
+            (GroupBy::ClientSession, 5),
+        ];
+
+        for (group_by, expected_len) in expected_counts {
+            // Empty input must finalize to an empty Vec.
+            assert!(super::ModelUsageAggregator::new(&group_by)
+                .finalize()
+                .is_empty());
+
+            let mut streamed = super::ModelUsageAggregator::new(&group_by);
+            for msg in &fixture {
+                streamed.push(msg);
+            }
+            let actual = streamed.finalize();
+            let expected = reference_fold(&fixture, &group_by);
+
+            assert_eq!(actual.len(), expected_len, "group_by={group_by:?}");
+            // Every fixture bucket has a distinct cost across all 6 modes, so
+            // compare finalized descending-cost order directly without re-sorting.
+            assert_eq!(actual.len(), expected.len(), "group_by={group_by:?}");
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(
+                    serde_json::to_value(a).unwrap(),
+                    serde_json::to_value(e).unwrap(),
+                    "group_by={group_by:?}"
+                );
+            }
+        }
     }
 
     #[test]
