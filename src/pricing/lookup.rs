@@ -77,7 +77,7 @@ const FUZZY_BLOCKLIST: &[&str] = &[
     "router",
 ];
 
-const MAX_LOOKUP_CACHE_ENTRIES: usize = 512;
+pub(crate) const MAX_LOOKUP_CACHE_ENTRIES: usize = 512;
 const TIERED_PRICING_THRESHOLD_128K_TOKENS: f64 = 128_000.0;
 const TIERED_PRICING_THRESHOLD_200K_TOKENS: f64 = 200_000.0;
 const TIERED_PRICING_THRESHOLD_256K_TOKENS: f64 = 256_000.0;
@@ -122,17 +122,17 @@ const MAX_SUFFIX_STRIP_SEGMENTS: usize = 4;
 /// One resolved lookup, kept for the life of the `PricingLookup` that produced
 /// it. The tables are immutable once built and a refresh builds a new
 /// `PricingLookup`, so an entry can never outlive the table it was resolved from.
-struct CachedResult {
-    pricing: ModelPricing,
-    source: String,
-    matched_key: String,
+pub(crate) struct CachedResult {
+    pub(crate) pricing: ModelPricing,
+    pub(crate) source: String,
+    pub(crate) matched_key: String,
     /// `uses_full_session_long_context_tier` of this row, decided once here
     /// instead of re-derived (string normalisation) on every priced message.
-    full_session_long_context: bool,
+    pub(crate) full_session_long_context: bool,
 }
 
 impl CachedResult {
-    fn new(result: LookupResult) -> Self {
+    pub(crate) fn new(result: LookupResult) -> Self {
         let full_session_long_context = uses_full_session_long_context_tier(&result);
         Self {
             pricing: result.pricing,
@@ -308,16 +308,18 @@ impl PricingLookup {
     /// The cached resolution for (provider hint, model id). A hint that was
     /// given but normalises to nothing (blank, `unknown`) is resolved fresh on
     /// every call and never cached.
-    fn lookup_entry(&self, model_id: &str, provider_id: Option<&str>) -> Option<Arc<CachedResult>> {
+    pub(crate) fn lookup_entry(
+        &self,
+        model_id: &str,
+        provider_id: Option<&str>,
+    ) -> Option<Arc<CachedResult>> {
         let resolve = || {
             self.lookup_with_source_and_provider(model_id, None, provider_id)
                 .map(|r| Arc::new(CachedResult::new(r)))
         };
-        let normalized_provider_id = normalize_provider_hint(provider_id);
-        if provider_id.is_some() && normalized_provider_id.is_none() {
+        let Some(cache_key) = lookup_cache_key_for_hint(model_id, provider_id) else {
             return resolve();
-        }
-        let cache_key = build_lookup_cache_key(model_id, normalized_provider_id);
+        };
         if let Some(cached) = self
             .lookup_cache
             .read()
@@ -1403,6 +1405,14 @@ impl PricingLookup {
     }
 }
 
+pub(crate) fn compute_cost_and_coverage_for_cached(
+    entry: &CachedResult,
+    usage: &TokenBreakdown,
+) -> CostEstimate {
+    compute_cost_and_coverage(&entry.pricing, entry.full_session_long_context, usage)
+}
+
+#[cfg(test)]
 pub(crate) fn compute_cost_and_coverage_for_lookup_result(
     result: &LookupResult,
     usage: &TokenBreakdown,
@@ -2841,6 +2851,17 @@ fn provider_prefix_matches_scoped_provider(prefix: &str, scoped_tags: &[String])
     provider_identity::provider_tags(prefix.trim_end_matches('/'))
         .iter()
         .any(|prefix_tag| scoped_tags.iter().any(|scoped| scoped == prefix_tag))
+}
+
+pub(crate) fn lookup_cache_key_for_hint(
+    model_id: &str,
+    provider_id: Option<&str>,
+) -> Option<String> {
+    let normalized_provider_id = normalize_provider_hint(provider_id);
+    if provider_id.is_some() && normalized_provider_id.is_none() {
+        return None;
+    }
+    Some(build_lookup_cache_key(model_id, normalized_provider_id))
 }
 
 fn normalize_provider_hint(provider_id: Option<&str>) -> Option<&str> {

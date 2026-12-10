@@ -247,10 +247,12 @@ impl SourceFingerprint {
         Self::from_path_with_related(path, std::iter::empty())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_path_samples_only(path: &Path) -> Option<Self> {
         Self::from_path_with_related_mode(path, std::iter::empty(), ContentHashMode::SamplesOnly)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_sqlite_path(path: &Path) -> Option<Self> {
         let related_paths = ["-wal"]
             .into_iter()
@@ -261,6 +263,7 @@ impl SourceFingerprint {
     /// Fingerprint for Copilot Desktop's SQLite database, WAL, and dynamic
     /// `session-state/*/events.jsonl` dependencies. Any unreadable dependency
     /// fails open to a cache miss instead of serving a DB-only stale entry.
+    #[cfg(test)]
     pub(crate) fn from_copilot_desktop_path(path: &Path) -> Option<Self> {
         let related_paths = copilot_desktop_related_paths(path)?;
         Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)
@@ -279,6 +282,7 @@ impl SourceFingerprint {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_jcode_path(path: &Path) -> Option<Self> {
         let related_paths = std::iter::once((
             ".journal.jsonl".to_string(),
@@ -292,6 +296,7 @@ impl SourceFingerprint {
     /// sibling for the model and agent, so a history-only rewrite (the UI file
     /// unchanged) must still invalidate the cache or reports keep stale
     /// model/agent/pricing.
+    #[cfg(test)]
     pub(crate) fn from_roo_path(path: &Path) -> Option<Self> {
         let history = crate::sessions::roocode::history_path_for_ui_messages(path);
         let related_paths = std::iter::once(("api_conversation_history.json".to_string(), history));
@@ -313,6 +318,7 @@ impl SourceFingerprint {
 
     /// Fingerprint for a Grok `updates.jsonl` session and every sibling read by
     /// its parser for rollup and session metadata.
+    #[cfg(test)]
     pub(crate) fn from_grok_path(path: &Path) -> Option<Self> {
         if path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
             return Self::from_path_samples_only(path);
@@ -327,6 +333,7 @@ impl SourceFingerprint {
     /// Fingerprint for a Kiro source file. IDE sessions consume a sibling
     /// `messages.jsonl`, while CLI `*.json` headers consume same-stem `*.jsonl`.
     /// Global-storage and `.chat` snapshots are self-contained.
+    #[cfg(test)]
     pub(crate) fn from_kiro_path(path: &Path) -> Option<Self> {
         let Some(messages) = crate::sessions::kiro::kiro_related_messages_path(path) else {
             return Self::from_path_samples_only(path);
@@ -335,6 +342,7 @@ impl SourceFingerprint {
         Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_droid_path(path: &Path) -> Option<Self> {
         let Some(jsonl) = crate::sessions::droid::droid_jsonl_path(path) else {
             return Self::from_path_samples_only(path);
@@ -343,6 +351,7 @@ impl SourceFingerprint {
         Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_kimi_path(path: &Path) -> Option<Self> {
         if crate::sessions::kimi::is_kimi_code_path(path) {
             return Self::from_path_samples_only(path);
@@ -2829,7 +2838,12 @@ fn write_shard_with_limit(
     write_result
 }
 
-fn read_sample_hash(file: &mut File, offset: u64, len: usize) -> Option<FileSampleHash> {
+fn read_sample_hash_with_buf(
+    file: &mut File,
+    offset: u64,
+    len: usize,
+    stack_buf: &mut [u8; FINGERPRINT_SAMPLE_BYTES],
+) -> Option<FileSampleHash> {
     if len == 0 {
         return Some(FileSampleHash {
             offset,
@@ -2839,13 +2853,20 @@ fn read_sample_hash(file: &mut File, offset: u64, len: usize) -> Option<FileSamp
     }
 
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut buffer = vec![0_u8; len];
-    file.read_exact(&mut buffer).ok()?;
+    let hash = if len <= stack_buf.len() {
+        let slice = &mut stack_buf[..len];
+        file.read_exact(slice).ok()?;
+        hash_bytes(slice)
+    } else {
+        let mut heap_buf = vec![0_u8; len];
+        file.read_exact(&mut heap_buf).ok()?;
+        hash_bytes(&heap_buf)
+    };
 
     Some(FileSampleHash {
         offset,
         len: len as u64,
-        hash: hash_bytes(&buffer),
+        hash,
     })
 }
 
@@ -2856,9 +2877,10 @@ fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> 
 
     let mut file = File::open(path).ok()?;
     let offsets = sample_offsets(size);
+    let mut stack_buf = [0_u8; FINGERPRINT_SAMPLE_BYTES];
     offsets
         .into_iter()
-        .map(|(offset, len)| read_sample_hash(&mut file, offset, len))
+        .map(|(offset, len)| read_sample_hash_with_buf(&mut file, offset, len, &mut stack_buf))
         .collect()
 }
 

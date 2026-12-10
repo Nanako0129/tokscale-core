@@ -3532,23 +3532,30 @@ async fn get_model_report_inner(
         true
     };
     let mut aggregator = ModelUsageAggregator::new(&options.group_by);
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
     if let Some(context) = context {
-        scan_messages_streaming_with_context(
+        scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
             pricing.as_deref(),
             None,
+            policy,
             &msg_filter,
             &mut |message| aggregator.push(message),
         )
         .map_err(|error| error.to_string())?;
     } else {
-        scan_messages_streaming(
+        scan_messages_streaming_with_policy(
             &home_dir,
             &clients,
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            policy,
             &msg_filter,
             &mut |message: &UnifiedMessage| aggregator.push(message),
         );
@@ -3623,12 +3630,18 @@ pub async fn get_monthly_report(options: ReportOptions) -> Result<MonthlyReport,
     // cannot split messages across two grouping configs.
     let aliases = model_alias::snapshot_grouping_aliases();
 
-    scan_messages_streaming(
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
+    scan_messages_streaming_with_policy(
         &home_dir,
         &clients,
         pricing.as_deref(),
         options.use_env_roots,
         &options.scanner_settings,
+        policy,
         &msg_filter,
         &mut |msg: &UnifiedMessage| {
             let month = if msg.date.len() >= 7 {
@@ -3817,23 +3830,30 @@ async fn get_agents_report_inner(
     let mut fold = |msg: &UnifiedMessage| {
         by_agent.entry(agent_bucket_key(msg)).or_default().add(msg);
     };
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
     if let Some(context) = context {
-        scan_messages_streaming_with_context(
+        scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
             pricing.as_deref(),
             None,
+            policy,
             &msg_filter,
             &mut fold,
         )
         .map_err(|error| error.to_string())?;
     } else {
-        scan_messages_streaming(
+        scan_messages_streaming_with_policy(
             &home_dir,
             &clients,
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            policy,
             &msg_filter,
             &mut fold,
         );
@@ -4002,23 +4022,30 @@ async fn get_hourly_report_inner(
         }
         entry.cost += msg.cost;
     };
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
     if let Some(context) = context {
-        scan_messages_streaming_with_context(
+        scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
             pricing.as_deref(),
             None,
+            policy,
             &msg_filter,
             &mut fold,
         )
         .map_err(|error| error.to_string())?;
     } else {
-        scan_messages_streaming(
+        scan_messages_streaming_with_policy(
             &home_dir,
             &clients,
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            policy,
             &msg_filter,
             &mut fold,
         );
@@ -4142,23 +4169,26 @@ async fn get_window_usage_inner(
             is_turn_start: msg.is_turn_start,
         });
     };
+    let policy = StreamingScanPolicy::for_window(from_ms, until_ms);
     if let Some(context) = context {
-        scan_messages_streaming_with_context(
+        scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
             pricing.as_deref(),
             None,
+            policy,
             &msg_filter,
             &mut fold,
         )
         .map_err(|error| error.to_string())?;
     } else {
-        scan_messages_streaming(
+        scan_messages_streaming_with_policy(
             &home_dir,
             &clients,
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            policy,
             &msg_filter,
             &mut fold,
         );
@@ -4380,6 +4410,538 @@ fn codex_stage_a(path: &Path, source_cache: &message_cache::SourceMessageCache) 
     reparse_from_start(true)
 }
 
+#[cfg(test)]
+thread_local! {
+    static OPENCODE_SQLITE_STREAMING_PARSE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static STREAMING_LOCAL_DATE_FORMAT_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn parse_opencode_sqlite_for_streaming(db_path: &Path) -> Vec<UnifiedMessage> {
+    #[cfg(test)]
+    OPENCODE_SQLITE_STREAMING_PARSE_CALLS.with(|c| c.set(c.get() + 1));
+    sessions::opencode::parse_opencode_sqlite(db_path)
+}
+
+#[derive(Clone, Copy, Default)]
+struct DateRangeFilter<'a> {
+    year_prefix: Option<&'a str>,
+    since: Option<&'a str>,
+    until: Option<&'a str>,
+}
+
+impl DateRangeFilter<'_> {
+    fn is_active(&self) -> bool {
+        self.year_prefix.is_some() || self.since.is_some() || self.until.is_some()
+    }
+
+    fn matches(&self, date: &str) -> bool {
+        if let Some(yp) = self.year_prefix {
+            if !date.starts_with(yp) {
+                return false;
+            }
+        }
+        if let Some(s) = self.since {
+            if date < s {
+                return false;
+            }
+        }
+        if let Some(u) = self.until {
+            if date > u {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamingScanPolicy<'a> {
+    need_date: bool,
+    timestamp_window: Option<(i64, i64)>,
+    date_bounds: DateRangeFilter<'a>,
+}
+
+impl<'a> StreamingScanPolicy<'a> {
+    fn full() -> Self {
+        Self {
+            need_date: true,
+            timestamp_window: None,
+            date_bounds: DateRangeFilter::default(),
+        }
+    }
+
+    fn for_date_filter(
+        year_prefix: Option<&'a str>,
+        since: Option<&'a str>,
+        until: Option<&'a str>,
+    ) -> Self {
+        Self {
+            need_date: true,
+            timestamp_window: None,
+            date_bounds: DateRangeFilter {
+                year_prefix,
+                since,
+                until,
+            },
+        }
+    }
+
+    fn for_window(from_ms: i64, until_ms: i64) -> Self {
+        Self {
+            need_date: false,
+            timestamp_window: Some((from_ms, until_ms)),
+            date_bounds: DateRangeFilter::default(),
+        }
+    }
+
+    /// Returns true if a message with `timestamp` should survive window
+    /// pre-filtering. Undated messages (`timestamp <= 0`) are preserved so
+    /// `get_window_usage` still counts `undated_count` identically.
+    fn keeps_timestamp(&self, timestamp: i64) -> bool {
+        match self.timestamp_window {
+            Some((from_ms, until_ms)) => {
+                timestamp <= 0 || (timestamp >= from_ms && timestamp < until_ms)
+            }
+            None => true,
+        }
+    }
+}
+
+/// Scan-local calendar day cache that turns `timestamp_ms -> "YYYY-MM-DD"`
+/// into a 2 ns range check for normal constant-offset local days while falling
+/// through directly to `chrono::TimeZone::timestamp_millis_opt` on DST
+/// transition days (where day start and day end differ in offset or date).
+struct LocalDateCache<Tz> {
+    timezone: Tz,
+    days: Vec<(i64, i64, String)>,
+    last_index: Option<usize>,
+    scratch: String,
+    #[cfg(test)]
+    format_calls: usize,
+}
+
+impl<Tz> LocalDateCache<Tz>
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    fn new(timezone: Tz) -> Self {
+        Self {
+            timezone,
+            days: Vec::with_capacity(64),
+            last_index: None,
+            scratch: String::new(),
+            #[cfg(test)]
+            format_calls: 0,
+        }
+    }
+
+    fn date_for(&mut self, timestamp_ms: i64) -> &str {
+        if let Some(idx) = self.last_index {
+            let (start, end, _) = self.days[idx];
+            if timestamp_ms >= start && timestamp_ms < end {
+                return self.days[idx].2.as_str();
+            }
+        }
+        let pos = self
+            .days
+            .partition_point(|(start, _, _)| *start <= timestamp_ms);
+        if pos > 0 {
+            let idx = pos - 1;
+            if timestamp_ms < self.days[idx].1 {
+                self.last_index = Some(idx);
+                return self.days[idx].2.as_str();
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.format_calls += 1;
+            STREAMING_LOCAL_DATE_FORMAT_CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        let chrono::LocalResult::Single(dt) = self.timezone.timestamp_millis_opt(timestamp_ms)
+        else {
+            return "";
+        };
+        let formatted = dt.format("%Y-%m-%d").to_string();
+        let date = dt.date_naive();
+        use chrono::Offset as _;
+        let offset = dt.offset().fix();
+        let offset_ms = i64::from(offset.local_minus_utc()) * 1_000;
+        const DAY_MS: i64 = 86_400_000;
+        let verified_interval = timestamp_ms.checked_add(offset_ms).and_then(|local_ms| {
+            let local_start = local_ms.div_euclid(DAY_MS).checked_mul(DAY_MS)?;
+            let day_start = local_start.checked_sub(offset_ms)?;
+            let day_end = day_start.checked_add(DAY_MS)?;
+            let day_last = day_end.checked_sub(1)?;
+            let chrono::LocalResult::Single(start_dt) =
+                self.timezone.timestamp_millis_opt(day_start)
+            else {
+                return None;
+            };
+            let chrono::LocalResult::Single(last_dt) = self.timezone.timestamp_millis_opt(day_last)
+            else {
+                return None;
+            };
+            (start_dt.date_naive() == date
+                && last_dt.date_naive() == date
+                && start_dt.offset().fix() == offset
+                && last_dt.offset().fix() == offset)
+                .then_some((day_start, day_end))
+        });
+
+        if let Some((day_start, day_end)) = verified_interval {
+            if self.days.len() < 2048 {
+                let overlaps_prev = pos > 0 && self.days[pos - 1].1 > day_start;
+                let overlaps_next = pos < self.days.len() && self.days[pos].0 < day_end;
+                if !overlaps_prev && !overlaps_next {
+                    self.days.insert(pos, (day_start, day_end, formatted));
+                    self.last_index = Some(pos);
+                    return self.days[pos].2.as_str();
+                }
+            }
+        }
+
+        self.scratch = formatted;
+        self.scratch.as_str()
+    }
+
+    fn assign_date(&mut self, message: &mut UnifiedMessage, timestamp_ms: i64) {
+        let date = self.date_for(timestamp_ms);
+        if message.date.as_str() != date {
+            message.date.clear();
+            message.date.push_str(date);
+        }
+    }
+
+    fn refresh_date(&mut self, message: &mut UnifiedMessage) {
+        let ts = message.timestamp;
+        self.assign_date(message, ts);
+    }
+}
+
+/// Scan-local single-threaded pricing lookup map keyed by `(provider_id, model_id)`.
+/// Eliminates per-message `RwLock` acquisition, cache-key `String` formatting,
+/// and `Arc` refcount churn on the streaming hot path.
+struct ScanPricingCache<'a> {
+    pricing: Option<&'a pricing::PricingService>,
+    entries: HashMap<String, HashMap<String, Option<Arc<pricing::lookup::CachedResult>>>>,
+    total_entries: usize,
+}
+
+impl<'a> ScanPricingCache<'a> {
+    const MAX_ENTRIES: usize = 2048;
+
+    fn new(pricing: Option<&'a pricing::PricingService>) -> Self {
+        Self {
+            pricing,
+            entries: HashMap::new(),
+            total_entries: 0,
+        }
+    }
+
+    fn apply_pricing_if_available(&mut self, message: &mut UnifiedMessage) {
+        if message.has_authoritative_cost() {
+            return;
+        }
+        let Some(pricing) = self.pricing else {
+            return;
+        };
+        let resolved = if let Some(cached) = self
+            .entries
+            .get(&message.provider_id)
+            .and_then(|by_model| by_model.get(&message.model_id))
+        {
+            cached.as_deref()
+        } else {
+            let entry = pricing.resolve_cached_entry(&message.model_id, Some(&message.provider_id));
+            if self.total_entries < Self::MAX_ENTRIES {
+                self.total_entries += 1;
+                let slot = self
+                    .entries
+                    .entry(message.provider_id.clone())
+                    .or_default()
+                    .entry(message.model_id.clone())
+                    .or_insert(entry);
+                slot.as_deref()
+            } else {
+                let Some(entry) = entry else {
+                    return;
+                };
+                let estimate =
+                    pricing::lookup::compute_cost_and_coverage_for_cached(&entry, &message.tokens);
+                apply_cost_estimate(message, estimate);
+                return;
+            }
+        };
+
+        let Some(entry) = resolved else {
+            return;
+        };
+        let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(entry, &message.tokens);
+        apply_cost_estimate(message, estimate);
+    }
+
+    fn reprice_lane_message(
+        &mut self,
+        message: &mut UnifiedMessage,
+        guard_authoritative_cost: bool,
+    ) {
+        if !guard_authoritative_cost || message.cost <= 0.0 {
+            self.apply_pricing_if_available(message);
+        }
+    }
+}
+
+fn check_cache_entry<'a, F>(
+    source_cache: &'a message_cache::SourceMessageCache,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+    require_non_empty: bool,
+    check_fn: F,
+) -> Result<&'a message_cache::CachedSourceEntry, Option<message_cache::SourceFingerprint>>
+where
+    F: FnOnce(
+        &Path,
+        Option<&message_cache::SourceFingerprint>,
+    ) -> Option<message_cache::FingerprintStatus>,
+{
+    let cached = source_cache.get(identity, path);
+    match check_fn(path, cached.map(|entry| &entry.fingerprint)) {
+        Some(message_cache::FingerprintStatus::Unchanged) => {
+            let entry = cached.expect("Unchanged requires a cached entry");
+            if !require_non_empty || !entry.messages.is_empty() {
+                Ok(entry)
+            } else {
+                Err(Some(entry.fingerprint.clone()))
+            }
+        }
+        Some(message_cache::FingerprintStatus::Changed(fp)) => {
+            if let Some(entry) = cached.filter(|entry| {
+                entry.fingerprint == fp && (!require_non_empty || !entry.messages.is_empty())
+            }) {
+                Ok(entry)
+            } else {
+                Err(Some(fp))
+            }
+        }
+        None => Err(None),
+    }
+}
+
+fn scan_messages_streaming_with_context<F, S>(
+    context: &ResolvedLocalSourceContext,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    modified_after: Option<u64>,
+    filter: &F,
+    sink: &mut S,
+) -> Result<(), SourceContextUnavailable>
+where
+    F: Fn(&UnifiedMessage) -> bool,
+    S: FnMut(&UnifiedMessage),
+{
+    scan_messages_streaming_with_context_and_policy(
+        context,
+        clients,
+        pricing,
+        modified_after,
+        StreamingScanPolicy::full(),
+        filter,
+        sink,
+    )
+}
+
+fn scan_messages_streaming_with_context_and_policy<F, S>(
+    context: &ResolvedLocalSourceContext,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    modified_after: Option<u64>,
+    policy: StreamingScanPolicy<'_>,
+    filter: &F,
+    sink: &mut S,
+) -> Result<(), SourceContextUnavailable>
+where
+    F: Fn(&UnifiedMessage) -> bool,
+    S: FnMut(&UnifiedMessage),
+{
+    scan_messages_streaming_inner(
+        Some(context),
+        context.home_dir(),
+        clients,
+        pricing,
+        context.use_env_roots(),
+        context.scanner_settings(),
+        modified_after,
+        policy,
+        filter,
+        sink,
+    )
+}
+
+#[cfg(test)]
+fn scan_messages_streaming<F, S>(
+    home_dir: &str,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    use_env_roots: bool,
+    scanner_settings: &scanner::ScannerSettings,
+    filter: &F,
+    sink: &mut S,
+) where
+    F: Fn(&UnifiedMessage) -> bool,
+    S: FnMut(&UnifiedMessage),
+{
+    scan_messages_streaming_with_policy(
+        home_dir,
+        clients,
+        pricing,
+        use_env_roots,
+        scanner_settings,
+        StreamingScanPolicy::full(),
+        filter,
+        sink,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_messages_streaming_with_policy<F, S>(
+    home_dir: &str,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    use_env_roots: bool,
+    scanner_settings: &scanner::ScannerSettings,
+    policy: StreamingScanPolicy<'_>,
+    filter: &F,
+    sink: &mut S,
+) where
+    F: Fn(&UnifiedMessage) -> bool,
+    S: FnMut(&UnifiedMessage),
+{
+    scan_messages_streaming_inner(
+        None,
+        Path::new(home_dir),
+        clients,
+        pricing,
+        use_env_roots,
+        scanner_settings,
+        None,
+        policy,
+        filter,
+        sink,
+    )
+    .expect("legacy streaming scan cannot fail source-context resolution")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_simple_lane(
+    client_id: ClientId,
+    paths: &[PathBuf],
+    source_cache: &mut message_cache::SourceMessageCache,
+    date_cache: &mut LocalDateCache<chrono::Local>,
+    pricing_cache: &mut ScanPricingCache<'_>,
+    policy: StreamingScanPolicy<'_>,
+    guard_cost: bool,
+    parse_fn: fn(&Path) -> Vec<UnifiedMessage>,
+    check_fn: fn(
+        &Path,
+        Option<&message_cache::SourceFingerprint>,
+    ) -> Option<message_cache::FingerprintStatus>,
+    passes_client: &dyn Fn(&UnifiedMessage) -> bool,
+    filter: &dyn Fn(&UnifiedMessage) -> bool,
+    sink: &mut dyn FnMut(&UnifiedMessage),
+) {
+    let identity = message_cache::CacheIdentity::for_client(client_id);
+    // Per-lane dedup set: persists across this client's files, never
+    // shared with other clients (see the note above the trae buffer).
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    // Separate paths into cache-hit (emit immediately) vs cache-miss (par-parse).
+    let mut miss_paths: Vec<(&PathBuf, Option<message_cache::SourceFingerprint>)> = Vec::new();
+    for path in paths {
+        source_cache.ensure_namespace_loaded(identity);
+        match check_cache_entry(source_cache, identity, path, true, check_fn) {
+            Ok(cached) => {
+                for msg in cached.messages.iter() {
+                    if !passes_client(msg) {
+                        continue;
+                    }
+                    let keep = msg
+                        .dedup_key
+                        .as_ref()
+                        .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
+                    if !keep || !policy.keeps_timestamp(msg.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active()
+                        && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                    {
+                        continue;
+                    }
+                    let mut m = msg.clone();
+                    if policy.need_date {
+                        date_cache.refresh_date(&mut m);
+                    }
+                    pricing_cache.reprice_lane_message(&mut m, guard_cost);
+                    if filter(&m) {
+                        sink(&m);
+                    }
+                }
+            }
+            Err(fp) => {
+                miss_paths.push((path, fp));
+            }
+        }
+    }
+    // Par-parse all cache-miss files, then sequential writeback + emit.
+    let parsed_misses: Vec<(
+        &PathBuf,
+        Option<message_cache::SourceFingerprint>,
+        Vec<UnifiedMessage>,
+    )> = miss_paths
+        .par_iter()
+        .map(|(path, fp)| (*path, fp.clone(), parse_fn(path)))
+        .collect();
+    for (path, fp, msgs) in parsed_misses {
+        if !msgs.is_empty() {
+            if let Some(fp) = fp {
+                let entry = message_cache::CachedSourceEntry::new(
+                    identity,
+                    path,
+                    fp,
+                    msgs.clone(),
+                    Vec::new(),
+                    None,
+                );
+                source_cache.insert(entry);
+            }
+        }
+        for mut m in msgs {
+            if !passes_client(&m) {
+                continue;
+            }
+            let keep = m
+                .dedup_key
+                .as_ref()
+                .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
+            if !keep || !policy.keeps_timestamp(m.timestamp) {
+                continue;
+            }
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
+            pricing_cache.reprice_lane_message(&mut m, guard_cost);
+            if filter(&m) {
+                sink(&m);
+            }
+        }
+    }
+    source_cache.release_clean_namespace(identity);
+}
+
+#[allow(clippy::too_many_arguments)]
 /// Streaming scan driver — mirrors `parse_all_messages_with_pricing_with_env_strategy`
 /// but never materialises a full-history `Vec<UnifiedMessage>`.
 ///
@@ -4402,59 +4964,7 @@ fn codex_stage_a(path: &Path, source_cache: &message_cache::SourceMessageCache) 
 /// serially over that batch in original path order, so `claude_seen` /
 /// `codex_seen` see messages in exactly today's order and cache mutations
 /// apply in original path order — both required for identical output.
-fn scan_messages_streaming_with_context<F, S>(
-    context: &ResolvedLocalSourceContext,
-    clients: &[String],
-    pricing: Option<&pricing::PricingService>,
-    modified_after: Option<u64>,
-    filter: &F,
-    sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
-where
-    F: Fn(&UnifiedMessage) -> bool,
-    S: FnMut(&UnifiedMessage),
-{
-    scan_messages_streaming_inner(
-        Some(context),
-        context.home_dir(),
-        clients,
-        pricing,
-        context.use_env_roots(),
-        context.scanner_settings(),
-        modified_after,
-        filter,
-        sink,
-    )
-}
-
-fn scan_messages_streaming<F, S>(
-    home_dir: &str,
-    clients: &[String],
-    pricing: Option<&pricing::PricingService>,
-    use_env_roots: bool,
-    scanner_settings: &scanner::ScannerSettings,
-    filter: &F,
-    sink: &mut S,
-) where
-    F: Fn(&UnifiedMessage) -> bool,
-    S: FnMut(&UnifiedMessage),
-{
-    scan_messages_streaming_inner(
-        None,
-        Path::new(home_dir),
-        clients,
-        pricing,
-        use_env_roots,
-        scanner_settings,
-        None,
-        filter,
-        sink,
-    )
-    .expect("legacy streaming scan cannot fail source-context resolution")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_messages_streaming_inner<F, S>(
+fn scan_messages_streaming_inner(
     context: Option<&ResolvedLocalSourceContext>,
     home_dir: &Path,
     clients: &[String],
@@ -4462,13 +4972,10 @@ fn scan_messages_streaming_inner<F, S>(
     use_env_roots: bool,
     scanner_settings: &scanner::ScannerSettings,
     modified_after: Option<u64>,
-    filter: &F,
-    sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
-where
-    F: Fn(&UnifiedMessage) -> bool,
-    S: FnMut(&UnifiedMessage),
-{
+    policy: StreamingScanPolicy<'_>,
+    filter: &dyn Fn(&UnifiedMessage) -> bool,
+    sink: &mut dyn FnMut(&UnifiedMessage),
+) -> Result<(), SourceContextUnavailable> {
     let mut scan_result = if let Some(context) = context {
         scanner::scan_all_clients_with_source_context(context, clients)?
     } else {
@@ -4502,6 +5009,8 @@ where
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
     let requested: HashSet<&str> = clients.iter().map(String::as_str).collect();
+    let mut date_cache = LocalDateCache::new(chrono::Local);
+    let mut pricing_cache = ScanPricingCache::new(pricing);
 
     // Inline helper: should this message pass the client filter?
     let passes_client = |m: &UnifiedMessage| -> bool {
@@ -4522,30 +5031,32 @@ where
     // ---- OpenCode SQLite + legacy JSON ----
     // The sink cannot retract an estimated duplicate, so pre-scan source-key
     // alias groups and expand provider authority across each connected group.
-    // Legacy JSON is parsed again below; this pass retains identities, not bodies.
+    // Parse each OpenCode SQLite database once and reuse its rows below;
+    // legacy JSON is parsed again below so this pass retains identities only.
     let mut opencode_identity_groups: Vec<_> = scan_result
         .get(ClientId::OpenCode)
         .par_iter()
         .filter_map(|path| sessions::opencode::parse_opencode_file(path))
         .map(|message| opencode_identity_group(&message))
         .collect();
+    let mut opencode_sqlite_messages: Vec<UnifiedMessage> = Vec::new();
     for db_path in &scan_result.opencode_dbs {
-        opencode_identity_groups.extend(
-            sessions::opencode::parse_opencode_sqlite(db_path)
-                .into_iter()
-                .map(|message| opencode_identity_group(&message)),
-        );
+        let rows = parse_opencode_sqlite_for_streaming(db_path);
+        opencode_identity_groups.extend(rows.iter().map(opencode_identity_group));
+        opencode_sqlite_messages.extend(rows);
     }
     let opencode_authoritative = opencode_authoritative_sources(opencode_identity_groups);
 
     let mut opencode_selection = OpenCodeSelection::new(opencode_authoritative);
-    for db_path in &scan_result.opencode_dbs {
-        for mut message in sessions::opencode::parse_opencode_sqlite(db_path) {
-            apply_pricing_if_available(&mut message, pricing);
-            if let Some(message) = opencode_selection.select_sqlite(message) {
-                if passes_client(&message) && filter(&message) {
-                    sink(&message);
-                }
+    for mut message in opencode_sqlite_messages {
+        pricing_cache.apply_pricing_if_available(&mut message);
+        if let Some(message) = opencode_selection.select_sqlite(message) {
+            if passes_client(&message)
+                && policy.keeps_timestamp(message.timestamp)
+                && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&message.date))
+                && filter(&message)
+            {
+                sink(&message);
             }
         }
     }
@@ -4557,8 +5068,11 @@ where
         context.is_some_and(ResolvedLocalSourceContext::selection_ignores_report_filter);
     for path in scan_result.get(ClientId::OpenCode) {
         if let Some(mut message) = sessions::opencode::parse_opencode_file(path) {
-            apply_pricing_if_available(&mut message, pricing);
-            let will_emit = passes_client(&message) && filter(&message);
+            pricing_cache.apply_pricing_if_available(&mut message);
+            let will_emit = passes_client(&message)
+                && policy.keeps_timestamp(message.timestamp)
+                && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&message.date))
+                && filter(&message);
             if let Some(message) =
                 opencode_selection.select_json(message, selection_ignores_filter || will_emit)
             {
@@ -4569,7 +5083,11 @@ where
         }
     }
     for message in opencode_selection.finish() {
-        if passes_client(&message) && filter(&message) {
+        if passes_client(&message)
+            && policy.keeps_timestamp(message.timestamp)
+            && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&message.date))
+            && filter(&message)
+        {
             sink(&message);
         }
     }
@@ -4606,6 +5124,9 @@ where
                     // every file, exactly like the fresh parse below — see
                     // RET-CLAUDE-001.
                     for msg in cached.messages.iter() {
+                        if !passes_client(msg) {
+                            continue;
+                        }
                         let is_retained = msg
                             .dedup_key
                             .as_ref()
@@ -4614,17 +5135,24 @@ where
                             deferred_retained.push(msg.clone());
                             continue;
                         }
-                        let mut m = msg.clone();
-                        m.refresh_derived_fields();
-                        apply_pricing_if_available(&mut m, pricing);
-                        if !passes_client(&m) {
-                            continue;
-                        }
-                        let keep = m
+                        let keep = msg
                             .dedup_key
                             .as_ref()
                             .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
-                        if keep && filter(&m) {
+                        if !keep || !policy.keeps_timestamp(msg.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                        {
+                            continue;
+                        }
+                        let mut m = msg.clone();
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
                             sink(&m);
                         }
                     }
@@ -4670,6 +5198,9 @@ where
                         }
                     }
                     for mut m in msgs {
+                        if !passes_client(&m) {
+                            continue;
+                        }
                         let is_retained = m
                             .dedup_key
                             .as_ref()
@@ -4678,15 +5209,18 @@ where
                             deferred_retained.push(m);
                             continue;
                         }
-                        apply_pricing_if_available(&mut m, pricing);
-                        if !passes_client(&m) {
-                            continue;
-                        }
                         let keep = m
                             .dedup_key
                             .as_ref()
                             .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
-                        if keep && filter(&m) {
+                        if !keep || !policy.keeps_timestamp(m.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                            continue;
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
                             sink(&m);
                         }
                     }
@@ -4700,8 +5234,6 @@ where
     // siblings' retained history and raw checkpoints are preserved.
     source_cache.release_clean_namespace(claude_identity);
     for mut m in deferred_retained {
-        m.refresh_derived_fields();
-        apply_pricing_if_available(&mut m, pricing);
         if !passes_client(&m) {
             continue;
         }
@@ -4709,7 +5241,17 @@ where
             .dedup_key
             .as_ref()
             .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
-        if keep && filter(&m) {
+        if !keep || !policy.keeps_timestamp(m.timestamp) {
+            continue;
+        }
+        if policy.need_date {
+            date_cache.refresh_date(&mut m);
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
+        }
+        pricing_cache.apply_pricing_if_available(&mut m);
+        if filter(&m) {
             sink(&m);
         }
     }
@@ -4732,21 +5274,33 @@ where
                     let is_headless = is_headless_path(path, &headless_roots);
                     let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
                     for (index, msg) in cached.messages.iter().enumerate() {
-                        let mut m = msg.clone();
-                        if cached.fallback_timestamp_indices.contains(&index) {
-                            m.set_timestamp(fallback_timestamp);
-                        } else {
-                            m.refresh_derived_fields();
-                        }
-                        apply_pricing_if_available(&mut m, pricing);
-                        apply_headless_agent(&mut m, is_headless);
-                        if !passes_client(&m) {
+                        if !passes_client(msg) {
                             continue;
                         }
-                        let keep = m.dedup_key.as_ref().is_none_or(|key| {
+                        let keep = msg.dedup_key.as_ref().is_none_or(|key| {
                             key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
                         });
-                        if keep && filter(&m) {
+                        let effective_ts = if cached.fallback_timestamp_indices.contains(&index) {
+                            fallback_timestamp
+                        } else {
+                            msg.timestamp
+                        };
+                        if !keep || !policy.keeps_timestamp(effective_ts) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
+                        {
+                            continue;
+                        }
+                        let mut m = msg.clone();
+                        m.timestamp = effective_ts;
+                        if policy.need_date {
+                            date_cache.assign_date(&mut m, effective_ts);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        apply_headless_agent(&mut m, is_headless);
+                        if filter(&m) {
                             sink(&m);
                         }
                     }
@@ -4763,13 +5317,6 @@ where
             let is_headless = is_headless_path(path, &headless_roots);
             let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
             for (index, mut message) in raw.messages.into_iter().enumerate() {
-                if raw.fallback_timestamp_indices.contains(&index) {
-                    message.set_timestamp(fallback_timestamp);
-                } else {
-                    message.refresh_derived_fields();
-                }
-                apply_pricing_if_available(&mut message, pricing);
-                apply_headless_agent(&mut message, is_headless);
                 if !passes_client(&message) {
                     continue;
                 }
@@ -4777,7 +5324,25 @@ where
                     .dedup_key
                     .as_ref()
                     .is_none_or(|key| key.is_empty() || dedup_gate_passes(key, &mut codex_seen));
-                if keep && filter(&message) {
+                let effective_ts = if raw.fallback_timestamp_indices.contains(&index) {
+                    fallback_timestamp
+                } else {
+                    message.timestamp
+                };
+                if !keep || !policy.keeps_timestamp(effective_ts) {
+                    continue;
+                }
+                message.timestamp = effective_ts;
+                if policy.need_date {
+                    date_cache.assign_date(&mut message, effective_ts);
+                    if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date)
+                    {
+                        continue;
+                    }
+                }
+                pricing_cache.apply_pricing_if_available(&mut message);
+                apply_headless_agent(&mut message, is_headless);
+                if filter(&message) {
                     sink(&message);
                 }
             }
@@ -4793,19 +5358,19 @@ where
     // Cache miss → par-collect parse results, then sequential: writeback + emit.
     // Mirrors load_or_parse_source semantics from parse_all_messages_with_pricing_with_env_strategy.
     macro_rules! simple_lane {
-        // Default: fingerprint the source file itself.
+        // Default: check the source file itself via metadata-first fast path.
         ($client_id:expr, $parse_fn:expr) => {
             simple_lane!(
                 $client_id,
                 $parse_fn,
-                message_cache::SourceFingerprint::from_path_samples_only
+                message_cache::SourceFingerprint::check_path_samples_only
             )
         };
-        // Custom fingerprint fn — for sources whose cache validity depends on a
-        // sibling file (e.g. jcode's `.journal.jsonl`), so a sibling-only write
-        // still invalidates the cache instead of serving stale data.
-        ($client_id:expr, $parse_fn:expr, $fingerprint_fn:expr) => {
-            simple_lane!($client_id, $parse_fn, $fingerprint_fn, false)
+        // Custom fingerprint check fn — for sources whose cache validity depends
+        // on a sibling file (e.g. jcode's `.journal.jsonl`), so a sibling-only
+        // write still invalidates the cache instead of serving stale data.
+        ($client_id:expr, $parse_fn:expr, $check_fn:expr) => {
+            simple_lane!($client_id, $parse_fn, $check_fn, false)
         };
         // 4-arg (cost-guarded reprice): clients that embed an authoritative
         // per-message cost (e.g. MiMo Code — #742 Part 2) pass `true`, so a
@@ -4813,87 +5378,32 @@ where
         // missing cost (`<= 0.0`) is repriced. The cache still stores raw
         // (unpriced) messages, so the guard is applied on emit here — exactly
         // like the default unconditional path (which passes `false`).
-        ($client_id:expr, $parse_fn:expr, $fingerprint_fn:expr, $guard_cost:expr) => {
+        ($client_id:expr, $parse_fn:expr, $check_fn:expr, $guard_cost:expr) => {
             simple_lane!(
                 $client_id,
                 $parse_fn,
-                $fingerprint_fn,
+                $check_fn,
                 $guard_cost,
                 scan_result.get($client_id)
             )
         };
         // 5-arg: a source held in a dedicated `ScanResult` field rather than
         // the client's `files` lane (e.g. ZCode's single `zcode_db`).
-        ($client_id:expr, $parse_fn:expr, $fingerprint_fn:expr, $guard_cost:expr, $paths:expr) => {{
-            // Per-lane dedup set: persists across this client's files, never
-            // shared with other clients (see the note above the trae buffer).
-            let mut seen_keys: HashSet<String> = HashSet::new();
-            // Separate paths into cache-hit (emit immediately) vs cache-miss (par-parse).
-            let mut miss_paths: Vec<&PathBuf> = Vec::new();
-            for path in $paths {
-                source_cache
-                    .ensure_namespace_loaded(message_cache::CacheIdentity::for_client($client_id));
-                let fp = $fingerprint_fn(path);
-                let cache_hit = fp.as_ref().and_then(|fp| {
-                    source_cache
-                        .get(message_cache::CacheIdentity::for_client($client_id), path)
-                        .filter(|c| c.fingerprint == *fp && !c.messages.is_empty())
-                });
-                if let Some(cached) = cache_hit {
-                    for msg in cached.messages.iter() {
-                        let mut m = msg.clone();
-                        m.refresh_derived_fields();
-                        reprice_lane_message(&mut m, pricing, $guard_cost);
-                        if !passes_client(&m) {
-                            continue;
-                        }
-                        let keep = m
-                            .dedup_key
-                            .as_ref()
-                            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
-                        if keep && filter(&m) {
-                            sink(&m);
-                        }
-                    }
-                } else {
-                    miss_paths.push(path);
-                }
-            }
-            // Par-parse all cache-miss files, then sequential writeback + emit.
-            let parsed_misses: Vec<(&PathBuf, Vec<UnifiedMessage>)> = miss_paths
-                .par_iter()
-                .map(|path| (*path, $parse_fn(*path)))
-                .collect();
-            for (path, msgs) in parsed_misses {
-                if !msgs.is_empty() {
-                    if let Some(fp) = $fingerprint_fn(path) {
-                        let entry = message_cache::CachedSourceEntry::new(
-                            message_cache::CacheIdentity::for_client($client_id),
-                            path,
-                            fp,
-                            msgs.clone(),
-                            Vec::new(),
-                            None,
-                        );
-                        source_cache.insert(entry);
-                    }
-                }
-                for mut m in msgs {
-                    reprice_lane_message(&mut m, pricing, $guard_cost);
-                    if !passes_client(&m) {
-                        continue;
-                    }
-                    let keep = m
-                        .dedup_key
-                        .as_ref()
-                        .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
-                    if keep && filter(&m) {
-                        sink(&m);
-                    }
-                }
-            }
-            source_cache
-                .release_clean_namespace(message_cache::CacheIdentity::for_client($client_id));
+        ($client_id:expr, $parse_fn:expr, $check_fn:expr, $guard_cost:expr, $paths:expr) => {{
+            run_simple_lane(
+                $client_id,
+                $paths,
+                &mut source_cache,
+                &mut date_cache,
+                &mut pricing_cache,
+                policy,
+                $guard_cost,
+                $parse_fn,
+                $check_fn,
+                &passes_client,
+                filter,
+                sink,
+            );
         }};
     }
     // ---- Copilot OTEL + Desktop aggregate (whole-session OTEL authority) ----
@@ -4912,31 +5422,38 @@ where
          -> Vec<UnifiedMessage> {
             let mut raw_by_path: Vec<Option<Vec<UnifiedMessage>>> =
                 (0..paths.len()).map(|_| None).collect();
-            let mut miss_paths: Vec<(usize, &PathBuf)> = Vec::new();
+            let mut miss_paths: Vec<(usize, &PathBuf, Option<message_cache::SourceFingerprint>)> =
+                Vec::new();
 
             for (index, path) in paths.iter().enumerate() {
-                let fingerprint = message_cache::SourceFingerprint::from_path_samples_only(path);
-                let cache_hit = fingerprint.as_ref().and_then(|fingerprint| {
-                    source_cache.get(copilot_identity, path).filter(|cached| {
-                        cached.fingerprint == *fingerprint && !cached.messages.is_empty()
-                    })
-                });
-                if let Some(cached) = cache_hit {
-                    raw_by_path[index] = Some(cached.messages.clone());
-                } else {
-                    miss_paths.push((index, path));
+                match check_cache_entry(
+                    &source_cache,
+                    copilot_identity,
+                    path,
+                    true,
+                    message_cache::SourceFingerprint::check_path_samples_only,
+                ) {
+                    Ok(cached) => {
+                        raw_by_path[index] = Some(cached.messages.clone());
+                    }
+                    Err(fp) => {
+                        miss_paths.push((index, path, fp));
+                    }
                 }
             }
 
-            let parsed_misses: Vec<(usize, &PathBuf, Vec<UnifiedMessage>)> = miss_paths
+            let parsed_misses: Vec<(
+                usize,
+                &PathBuf,
+                Option<message_cache::SourceFingerprint>,
+                Vec<UnifiedMessage>,
+            )> = miss_paths
                 .par_iter()
-                .map(|(index, path)| (*index, *path, parse(path)))
+                .map(|(index, path, fp)| (*index, *path, fp.clone(), parse(path)))
                 .collect();
-            for (index, path, messages) in parsed_misses {
+            for (index, path, fingerprint, messages) in parsed_misses {
                 if !messages.is_empty() {
-                    if let Some(fingerprint) =
-                        message_cache::SourceFingerprint::from_path_samples_only(path)
-                    {
+                    if let Some(fingerprint) = fingerprint {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             copilot_identity,
                             path,
@@ -4960,35 +5477,31 @@ where
             .copilot_desktop_db
             .as_ref()
             .map(|db_path| {
-                let fingerprint =
-                    message_cache::SourceFingerprint::from_copilot_desktop_path(db_path);
-                if let Some(cached) = fingerprint.as_ref().and_then(|fingerprint| {
-                    source_cache
-                        .get(
-                            message_cache::CacheIdentity::for_client(ClientId::Copilot),
-                            db_path,
-                        )
-                        .filter(|cached| {
-                            cached.fingerprint == *fingerprint && !cached.messages.is_empty()
-                        })
-                }) {
-                    return cached.messages.clone();
-                }
-
-                let messages = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
-                if !messages.is_empty() {
-                    if let Some(fingerprint) = fingerprint {
-                        source_cache.insert(message_cache::CachedSourceEntry::new(
-                            message_cache::CacheIdentity::for_client(ClientId::Copilot),
-                            db_path,
-                            fingerprint,
-                            messages.clone(),
-                            Vec::new(),
-                            None,
-                        ));
+                match check_cache_entry(
+                    &source_cache,
+                    copilot_identity,
+                    db_path,
+                    true,
+                    message_cache::SourceFingerprint::check_copilot_desktop_path_samples_only,
+                ) {
+                    Ok(cached) => cached.messages.clone(),
+                    Err(fingerprint) => {
+                        let messages = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
+                        if !messages.is_empty() {
+                            if let Some(fingerprint) = fingerprint {
+                                source_cache.insert(message_cache::CachedSourceEntry::new(
+                                    copilot_identity,
+                                    db_path,
+                                    fingerprint,
+                                    messages.clone(),
+                                    Vec::new(),
+                                    None,
+                                ));
+                            }
+                        }
+                        messages
                     }
                 }
-                messages
             })
             .unwrap_or_default();
 
@@ -4996,8 +5509,6 @@ where
         for mut message in
             prefer_copilot_otel_messages(otel_messages, desktop_messages, state_messages)
         {
-            message.refresh_derived_fields();
-            reprice_lane_message(&mut message, pricing, false);
             if !passes_client(&message) {
                 continue;
             }
@@ -5005,7 +5516,17 @@ where
                 .dedup_key
                 .as_ref()
                 .is_none_or(|key| key.is_empty() || dedup_gate_passes(key, &mut seen_keys));
-            if keep && filter(&message) {
+            if !keep || !policy.keeps_timestamp(message.timestamp) {
+                continue;
+            }
+            if policy.need_date {
+                date_cache.refresh_date(&mut message);
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date) {
+                    continue;
+                }
+            }
+            pricing_cache.reprice_lane_message(&mut message, false);
+            if filter(&message) {
                 sink(&message);
             }
         }
@@ -5019,7 +5540,7 @@ where
     simple_lane!(
         ClientId::Droid,
         sessions::droid::parse_droid_file,
-        message_cache::SourceFingerprint::from_droid_path
+        message_cache::SourceFingerprint::check_droid_path_samples_only
     );
     simple_lane!(
         ClientId::OpenClaw,
@@ -5032,7 +5553,7 @@ where
     simple_lane!(
         ClientId::Kimi,
         parse_kimi_source,
-        message_cache::SourceFingerprint::from_kimi_path
+        message_cache::SourceFingerprint::check_kimi_path_samples_only
     );
     simple_lane!(ClientId::Junie, sessions::junie::parse_junie_file);
     simple_lane!(
@@ -5048,70 +5569,81 @@ where
     simple_lane!(ClientId::Reasonix, sessions::reasonix::parse_reasonix_file);
     simple_lane!(ClientId::Dsh, sessions::dsh::parse_dsh_file);
     simple_lane!(ClientId::Qwen, sessions::qwen::parse_qwen_file);
-    // roo family: fingerprint via from_roo_path so a history-only rewrite of the
-    // sibling api_conversation_history.json (which parse_roo_kilo_file reads for
-    // model/agent) invalidates the cached lane (#741).
+    // roo family: fingerprint via check_roo_path_samples_only so a history-only
+    // rewrite of the sibling api_conversation_history.json (which
+    // parse_roo_kilo_file reads for model/agent) invalidates the cached lane (#741).
     simple_lane!(
         ClientId::RooCode,
         sessions::roocode::parse_roocode_file,
-        message_cache::SourceFingerprint::from_roo_path
+        message_cache::SourceFingerprint::check_roo_path_samples_only
     );
     simple_lane!(
         ClientId::KiloCode,
         sessions::kilocode::parse_kilocode_file,
-        message_cache::SourceFingerprint::from_roo_path
+        message_cache::SourceFingerprint::check_roo_path_samples_only
     );
     simple_lane!(
         ClientId::Cline,
         sessions::cline::parse_cline_file,
-        message_cache::SourceFingerprint::from_roo_path
+        message_cache::SourceFingerprint::check_roo_path_samples_only
     );
     simple_lane!(
         ClientId::Jcode,
         sessions::jcode::parse_jcode_file,
-        message_cache::SourceFingerprint::from_jcode_path
+        message_cache::SourceFingerprint::check_jcode_path_samples_only
     );
     // ---- Grok legacy updates + unified log (batch precedence) ----
     // Cache each raw source independently, but do not emit cache hits early: the
     // global unified log can suppress legacy rows from any session file.
     {
+        let grok_identity = message_cache::CacheIdentity::for_client(ClientId::Grok);
         let grok_paths = scan_result.get(ClientId::Grok);
         if !grok_paths.is_empty() {
-            source_cache
-                .ensure_namespace_loaded(message_cache::CacheIdentity::for_client(ClientId::Grok));
+            source_cache.ensure_namespace_loaded(grok_identity);
         }
         let mut raw_by_path: Vec<Option<Vec<UnifiedMessage>>> =
             (0..grok_paths.len()).map(|_| None).collect();
-        let mut miss_paths: Vec<(usize, &PathBuf)> = Vec::new();
+        let mut miss_paths: Vec<(usize, &PathBuf, Option<message_cache::SourceFingerprint>)> =
+            Vec::new();
 
         for (index, path) in grok_paths.iter().enumerate() {
-            let fingerprint = message_cache::SourceFingerprint::from_grok_path(path);
-            let cache_hit = fingerprint.as_ref().and_then(|fingerprint| {
-                source_cache
-                    .get(
-                        message_cache::CacheIdentity::for_client(ClientId::Grok),
-                        path,
-                    )
-                    .filter(|cached| {
-                        cached.fingerprint == *fingerprint && !cached.messages.is_empty()
-                    })
-            });
-            if let Some(cached) = cache_hit {
-                raw_by_path[index] = Some(cached.messages.clone());
-            } else {
-                miss_paths.push((index, path));
+            match check_cache_entry(
+                &source_cache,
+                grok_identity,
+                path,
+                true,
+                message_cache::SourceFingerprint::check_grok_path_samples_only,
+            ) {
+                Ok(cached) => {
+                    raw_by_path[index] = Some(cached.messages.clone());
+                }
+                Err(fp) => {
+                    miss_paths.push((index, path, fp));
+                }
             }
         }
 
-        let parsed_misses: Vec<(usize, &PathBuf, Vec<UnifiedMessage>)> = miss_paths
+        let parsed_misses: Vec<(
+            usize,
+            &PathBuf,
+            Option<message_cache::SourceFingerprint>,
+            Vec<UnifiedMessage>,
+        )> = miss_paths
             .par_iter()
-            .map(|(index, path)| (*index, *path, sessions::grok::parse_grok_file(path)))
+            .map(|(index, path, fp)| {
+                (
+                    *index,
+                    *path,
+                    fp.clone(),
+                    sessions::grok::parse_grok_file(path),
+                )
+            })
             .collect();
-        for (index, path, messages) in parsed_misses {
+        for (index, path, fingerprint, messages) in parsed_misses {
             if !messages.is_empty() {
-                if let Some(fingerprint) = message_cache::SourceFingerprint::from_grok_path(path) {
+                if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::for_client(ClientId::Grok),
+                        grok_identity,
                         path,
                         fingerprint,
                         messages.clone(),
@@ -5130,8 +5662,6 @@ where
             .collect::<Vec<_>>();
         let mut seen_keys: HashSet<String> = HashSet::new();
         for mut message in sessions::grok::prefer_unified_log_messages(raw_messages) {
-            message.refresh_derived_fields();
-            reprice_lane_message(&mut message, pricing, false);
             if !passes_client(&message) {
                 continue;
             }
@@ -5139,13 +5669,23 @@ where
                 .dedup_key
                 .as_ref()
                 .is_none_or(|key| key.is_empty() || dedup_gate_passes(key, &mut seen_keys));
-            if keep && filter(&message) {
+            if !keep || !policy.keeps_timestamp(message.timestamp) {
+                continue;
+            }
+            if policy.need_date {
+                date_cache.refresh_date(&mut message);
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date) {
+                    continue;
+                }
+            }
+            pricing_cache.reprice_lane_message(&mut message, false);
+            if filter(&message) {
                 sink(&message);
             }
         }
     }
     source_cache.release_clean_namespace(message_cache::CacheIdentity::for_client(ClientId::Grok));
-    // micode is WAL-mode SQLite; fingerprint via from_sqlite_path so a `-wal`
+    // micode is WAL-mode SQLite; fingerprint via check_sqlite_path so a `-wal`
     // write invalidates the cache. MiMo Code records an authoritative per-message
     // cost (usage.cost), so this lane is cost-guarded (`true`): apply_pricing
     // only runs when the embedded cost is absent (`<= 0.0`), never overwriting a
@@ -5158,16 +5698,16 @@ where
     simple_lane!(
         ClientId::MiMoCode,
         sessions::micode::parse_micode_sqlite,
-        message_cache::SourceFingerprint::from_sqlite_path,
+        message_cache::SourceFingerprint::check_sqlite_path,
         true
     );
     simple_lane!(ClientId::Mux, sessions::mux::parse_mux_file);
     // ZCode's v2 usage database is WAL-mode SQLite held in `zcode_db`; fingerprint
-    // via from_sqlite_path so a `-wal`-only write invalidates the cache.
+    // via check_sqlite_path so a `-wal`-only write invalidates the cache.
     simple_lane!(
         ClientId::Zcode,
         sessions::zcode::parse_zcode_sqlite,
-        message_cache::SourceFingerprint::from_sqlite_path,
+        message_cache::SourceFingerprint::check_sqlite_path,
         false,
         scan_result.zcode_db.as_slice()
     );
@@ -5179,43 +5719,54 @@ where
     // written to the per-source cache, allowing a later execution removal to
     // restore the cached snapshot.
     {
+        let kiro_identity = message_cache::CacheIdentity::for_client(ClientId::Kiro);
         let kiro_paths = scan_result.get(ClientId::Kiro);
         if !kiro_paths.is_empty() {
-            source_cache
-                .ensure_namespace_loaded(message_cache::CacheIdentity::for_client(ClientId::Kiro));
+            source_cache.ensure_namespace_loaded(kiro_identity);
         }
         let mut raw_by_path: Vec<Option<Vec<UnifiedMessage>>> =
             (0..kiro_paths.len()).map(|_| None).collect();
-        let mut miss_paths: Vec<(usize, &PathBuf)> = Vec::new();
+        let mut miss_paths: Vec<(usize, &PathBuf, Option<message_cache::SourceFingerprint>)> =
+            Vec::new();
 
         for (index, path) in kiro_paths.iter().enumerate() {
-            let fingerprint = message_cache::SourceFingerprint::from_kiro_path(path);
-            let cache_hit = fingerprint.as_ref().and_then(|fingerprint| {
-                source_cache
-                    .get(
-                        message_cache::CacheIdentity::for_client(ClientId::Kiro),
-                        path,
-                    )
-                    .filter(|cached| {
-                        cached.fingerprint == *fingerprint && !cached.messages.is_empty()
-                    })
-            });
-            if let Some(cached) = cache_hit {
-                raw_by_path[index] = Some(cached.messages.clone());
-            } else {
-                miss_paths.push((index, path));
+            match check_cache_entry(
+                &source_cache,
+                kiro_identity,
+                path,
+                true,
+                message_cache::SourceFingerprint::check_kiro_path_samples_only,
+            ) {
+                Ok(cached) => {
+                    raw_by_path[index] = Some(cached.messages.clone());
+                }
+                Err(fp) => {
+                    miss_paths.push((index, path, fp));
+                }
             }
         }
 
-        let parsed_misses: Vec<(usize, &PathBuf, Vec<UnifiedMessage>)> = miss_paths
+        let parsed_misses: Vec<(
+            usize,
+            &PathBuf,
+            Option<message_cache::SourceFingerprint>,
+            Vec<UnifiedMessage>,
+        )> = miss_paths
             .par_iter()
-            .map(|(index, path)| (*index, *path, sessions::kiro::parse_kiro_file(path)))
+            .map(|(index, path, fp)| {
+                (
+                    *index,
+                    *path,
+                    fp.clone(),
+                    sessions::kiro::parse_kiro_file(path),
+                )
+            })
             .collect();
-        for (index, path, messages) in parsed_misses {
+        for (index, path, fingerprint, messages) in parsed_misses {
             if !messages.is_empty() {
-                if let Some(fingerprint) = message_cache::SourceFingerprint::from_kiro_path(path) {
+                if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::for_client(ClientId::Kiro),
+                        kiro_identity,
                         path,
                         fingerprint,
                         messages.clone(),
@@ -5226,10 +5777,7 @@ where
             } else {
                 // A changed source that now parses empty must not keep replaying
                 // a stale non-empty entry through a later same-fingerprint hit.
-                source_cache.remove(
-                    message_cache::CacheIdentity::for_client(ClientId::Kiro),
-                    path,
-                );
+                source_cache.remove(kiro_identity, path);
             }
             raw_by_path[index] = Some(messages);
         }
@@ -5241,11 +5789,16 @@ where
             .collect();
         let messages = sessions::kiro::merge_kiro_source_messages(raw_sources);
         for mut message in messages {
-            message.refresh_derived_fields();
-            reprice_lane_message(&mut message, pricing, false);
-            if !passes_client(&message) {
+            if !passes_client(&message) || !policy.keeps_timestamp(message.timestamp) {
                 continue;
             }
+            if policy.need_date {
+                date_cache.refresh_date(&mut message);
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date) {
+                    continue;
+                }
+            }
+            pricing_cache.reprice_lane_message(&mut message, false);
             if filter(&message) {
                 sink(&message);
             }
@@ -5258,57 +5811,72 @@ where
     // Uses load_or_parse_source_with_fingerprint_and_policy equivalent:
     // cacheable=false → remove stale cache entry (invalidate_cache).
     {
+        let gemini_identity = message_cache::CacheIdentity::for_client(ClientId::Gemini);
         // Per-lane dedup set (Gemini currently emits no dedup_key, so this is a
         // no-op today, but keeps the lane consistent and collision-proof).
         let mut seen_keys: HashSet<String> = HashSet::new();
-        let mut gemini_miss_paths: Vec<&PathBuf> = Vec::new();
+        let mut gemini_miss_paths: Vec<(&PathBuf, Option<message_cache::SourceFingerprint>)> =
+            Vec::new();
         for path in scan_result.get(ClientId::Gemini) {
-            source_cache.ensure_namespace_loaded(message_cache::CacheIdentity::for_client(
-                ClientId::Gemini,
-            ));
-            let fp = message_cache::SourceFingerprint::from_path_samples_only(path);
-            let cache_hit = fp.as_ref().and_then(|fp| {
-                source_cache
-                    .get(
-                        message_cache::CacheIdentity::for_client(ClientId::Gemini),
-                        path,
-                    )
-                    .filter(|c| c.fingerprint == *fp && !c.messages.is_empty())
-            });
-            if let Some(cached) = cache_hit {
-                for msg in cached.messages.iter() {
-                    let mut m = msg.clone();
-                    m.refresh_derived_fields();
-                    apply_pricing_if_available(&mut m, pricing);
-                    if !passes_client(&m) {
-                        continue;
-                    }
-                    let keep = m
-                        .dedup_key
-                        .as_ref()
-                        .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
-                    if keep && filter(&m) {
-                        sink(&m);
+            source_cache.ensure_namespace_loaded(gemini_identity);
+            match check_cache_entry(
+                &source_cache,
+                gemini_identity,
+                path,
+                true,
+                message_cache::SourceFingerprint::check_path_samples_only,
+            ) {
+                Ok(cached) => {
+                    for msg in cached.messages.iter() {
+                        if !passes_client(msg) {
+                            continue;
+                        }
+                        let keep = msg
+                            .dedup_key
+                            .as_ref()
+                            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
+                        if !keep || !policy.keeps_timestamp(msg.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                        {
+                            continue;
+                        }
+                        let mut m = msg.clone();
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
+                            sink(&m);
+                        }
                     }
                 }
-            } else {
-                gemini_miss_paths.push(path);
+                Err(fp) => {
+                    gemini_miss_paths.push((path, fp));
+                }
             }
         }
-        let gemini_parsed: Vec<(&PathBuf, sessions::gemini::GeminiParseResult)> = gemini_miss_paths
+        let gemini_parsed: Vec<(
+            &PathBuf,
+            Option<message_cache::SourceFingerprint>,
+            sessions::gemini::GeminiParseResult,
+        )> = gemini_miss_paths
             .par_iter()
-            .map(|path| {
+            .map(|(path, fp)| {
                 (
                     *path,
+                    fp.clone(),
                     sessions::gemini::parse_gemini_file_with_cache_status(path),
                 )
             })
             .collect();
-        for (path, parsed) in gemini_parsed {
+        for (path, fp, parsed) in gemini_parsed {
             if parsed.cacheable && !parsed.messages.is_empty() {
-                if let Some(fp) = message_cache::SourceFingerprint::from_path_samples_only(path) {
+                if let Some(fp) = fp {
                     let entry = message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::for_client(ClientId::Gemini),
+                        gemini_identity,
                         path,
                         fp,
                         parsed.messages.clone(),
@@ -5318,13 +5886,9 @@ where
                     source_cache.insert(entry);
                 }
             } else if !parsed.cacheable {
-                source_cache.remove(
-                    message_cache::CacheIdentity::for_client(ClientId::Gemini),
-                    path,
-                );
+                source_cache.remove(gemini_identity, path);
             }
             for mut m in parsed.messages {
-                apply_pricing_if_available(&mut m, pricing);
                 if !passes_client(&m) {
                     continue;
                 }
@@ -5332,7 +5896,14 @@ where
                     .dedup_key
                     .as_ref()
                     .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
-                if keep && filter(&m) {
+                if !keep || !policy.keeps_timestamp(m.timestamp) {
+                    continue;
+                }
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                    continue;
+                }
+                pricing_cache.apply_pricing_if_available(&mut m);
+                if filter(&m) {
                     sink(&m);
                 }
             }
@@ -5345,8 +5916,14 @@ where
     // ---- Kilo SQLite ----
     if let Some(db_path) = &scan_result.kilo_db {
         for mut m in sessions::kilo::parse_kilo_sqlite(db_path) {
-            apply_pricing_if_available(&mut m, pricing);
-            if passes_client(&m) && filter(&m) {
+            if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+                continue;
+            }
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
+            pricing_cache.apply_pricing_if_available(&mut m);
+            if filter(&m) {
                 sink(&m);
             }
         }
@@ -5356,7 +5933,7 @@ where
     {
         let mut hermes_seen: HashSet<String> = HashSet::new();
         for db_path in scan_result.hermes_db_paths() {
-            for m in parse_hermes_sqlite_with_pricing(&db_path, pricing) {
+            for mut m in sessions::hermes::parse_hermes_sqlite(&db_path) {
                 if !passes_client(&m) {
                     continue;
                 }
@@ -5364,7 +5941,16 @@ where
                     .dedup_key
                     .as_ref()
                     .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut hermes_seen));
-                if keep && filter(&m) {
+                if !keep || !policy.keeps_timestamp(m.timestamp) {
+                    continue;
+                }
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                    continue;
+                }
+                if m.cost <= 0.0 {
+                    pricing_cache.apply_pricing_if_available(&mut m);
+                }
+                if filter(&m) {
                     sink(&m);
                 }
             }
@@ -5374,7 +5960,11 @@ where
     // ---- Antigravity family: IDE cache -> CLI -> extension, rule (b) ----
     // IDE first: an earlier source's copy is the one that survives.
     for_each_antigravity_family_message(&scan_result, pricing, |_, m| {
-        if passes_client(&m) && filter(&m) {
+        if passes_client(&m)
+            && policy.keeps_timestamp(m.timestamp)
+            && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&m.date))
+            && filter(&m)
+        {
             sink(&m);
         }
     });
@@ -5386,7 +5976,6 @@ where
         let mut gjc_seen: HashSet<String> = HashSet::new();
         for path in scan_result.get(ClientId::Gjc) {
             for mut m in sessions::gjc::parse_gjc_file(path) {
-                apply_pricing_if_available(&mut m, pricing);
                 if !passes_client(&m) {
                     continue;
                 }
@@ -5394,7 +5983,14 @@ where
                     .dedup_key
                     .as_ref()
                     .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut gjc_seen));
-                if keep && filter(&m) {
+                if !keep || !policy.keeps_timestamp(m.timestamp) {
+                    continue;
+                }
+                if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                    continue;
+                }
+                pricing_cache.apply_pricing_if_available(&mut m);
+                if filter(&m) {
                     sink(&m);
                 }
             }
@@ -5404,8 +6000,14 @@ where
     // ---- Goose SQLite ----
     if let Some(db_path) = &scan_result.goose_db {
         for mut m in sessions::goose::parse_goose_sqlite(db_path) {
-            apply_pricing_if_available(&mut m, pricing);
-            if passes_client(&m) && filter(&m) {
+            if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+                continue;
+            }
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
+            pricing_cache.apply_pricing_if_available(&mut m);
+            if filter(&m) {
                 sink(&m);
             }
         }
@@ -5413,44 +6015,61 @@ where
 
     // ---- Zed SQLite (cache-aware reference-iterate) ----
     for db_path in scan_result.zed_db_paths() {
-        source_cache
-            .ensure_namespace_loaded(message_cache::CacheIdentity::for_client(ClientId::Zed));
-        let fp = message_cache::SourceFingerprint::from_sqlite_path(&db_path);
-        let cache_hit = fp.as_ref().and_then(|fp| {
-            source_cache
-                .get(
-                    message_cache::CacheIdentity::for_client(ClientId::Zed),
-                    &db_path,
-                )
-                .filter(|c| &c.fingerprint == fp)
-        });
-        if let Some(cached) = cache_hit {
-            for msg in cached.messages.iter() {
-                let mut m = msg.clone();
-                m.refresh_derived_fields();
-                apply_pricing_if_available(&mut m, pricing);
-                if passes_client(&m) && filter(&m) {
-                    sink(&m);
+        let zed_identity = message_cache::CacheIdentity::for_client(ClientId::Zed);
+        source_cache.ensure_namespace_loaded(zed_identity);
+        match check_cache_entry(
+            &source_cache,
+            zed_identity,
+            &db_path,
+            false,
+            message_cache::SourceFingerprint::check_sqlite_path,
+        ) {
+            Ok(cached) => {
+                for msg in cached.messages.iter() {
+                    if !passes_client(msg) || !policy.keeps_timestamp(msg.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active()
+                        && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                    {
+                        continue;
+                    }
+                    let mut m = msg.clone();
+                    if policy.need_date {
+                        date_cache.refresh_date(&mut m);
+                    }
+                    pricing_cache.apply_pricing_if_available(&mut m);
+                    if filter(&m) {
+                        sink(&m);
+                    }
                 }
             }
-        } else {
-            let messages = sessions::zed::parse_zed_sqlite(&db_path);
-            if !messages.is_empty() {
-                if let Some(fingerprint) = fp {
-                    source_cache.insert(message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::for_client(ClientId::Zed),
-                        &db_path,
-                        fingerprint,
-                        messages.clone(),
-                        Vec::new(),
-                        None,
-                    ));
+            Err(fp) => {
+                let messages = sessions::zed::parse_zed_sqlite(&db_path);
+                if !messages.is_empty() {
+                    if let Some(fingerprint) = fp {
+                        source_cache.insert(message_cache::CachedSourceEntry::new(
+                            zed_identity,
+                            &db_path,
+                            fingerprint,
+                            messages.clone(),
+                            Vec::new(),
+                            None,
+                        ));
+                    }
                 }
-            }
-            for mut message in messages {
-                apply_pricing_if_available(&mut message, pricing);
-                if passes_client(&message) && filter(&message) {
-                    sink(&message);
+                for mut message in messages {
+                    if !passes_client(&message) || !policy.keeps_timestamp(message.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date)
+                    {
+                        continue;
+                    }
+                    pricing_cache.apply_pricing_if_available(&mut message);
+                    if filter(&message) {
+                        sink(&message);
+                    }
                 }
             }
         }
@@ -5461,8 +6080,14 @@ where
     // ---- Kiro SQLite ----
     if let Some(db_path) = &scan_result.kiro_db {
         for mut m in sessions::kiro::parse_kiro_sqlite(db_path) {
-            apply_pricing_if_available(&mut m, pricing);
-            if passes_client(&m) && filter(&m) {
+            if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+                continue;
+            }
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
+            pricing_cache.apply_pricing_if_available(&mut m);
+            if filter(&m) {
                 sink(&m);
             }
         }
@@ -5471,9 +6096,15 @@ where
     // ---- Crush SQLite ----
     for source in &scan_result.crush_dbs {
         for mut m in sessions::crush::parse_crush_sqlite(&source.db_path) {
+            if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+                continue;
+            }
+            if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+                continue;
+            }
             m.set_workspace(source.workspace_key.clone(), source.workspace_label.clone());
-            apply_pricing_if_available(&mut m, pricing);
-            if passes_client(&m) && filter(&m) {
+            pricing_cache.apply_pricing_if_available(&mut m);
+            if filter(&m) {
                 sink(&m);
             }
         }
@@ -5516,48 +6147,69 @@ where
         .as_ref()
         .filter(|_| include_synthetic)
     {
-        source_cache.ensure_namespace_loaded(message_cache::CacheIdentity::synthetic());
-        let fp = message_cache::SourceFingerprint::from_sqlite_path(db_path);
-        let cache_hit = fp.as_ref().and_then(|fp| {
-            source_cache
-                .get(message_cache::CacheIdentity::synthetic(), db_path)
-                .filter(|c| &c.fingerprint == fp)
-        });
-        if let Some(cached) = cache_hit {
-            for msg in cached.messages.iter() {
-                let mut m = msg.clone();
-                m.refresh_derived_fields();
-                apply_pricing_if_available(&mut m, pricing);
-                sessions::synthetic::normalize_synthetic_gateway_fields(
-                    &mut m.model_id,
-                    &mut m.provider_id,
-                );
-                if passes_client(&m) && filter(&m) {
-                    sink(&m);
+        let synthetic_identity = message_cache::CacheIdentity::synthetic();
+        source_cache.ensure_namespace_loaded(synthetic_identity);
+        match check_cache_entry(
+            &source_cache,
+            synthetic_identity,
+            db_path,
+            false,
+            message_cache::SourceFingerprint::check_sqlite_path,
+        ) {
+            Ok(cached) => {
+                for msg in cached.messages.iter() {
+                    if !policy.keeps_timestamp(msg.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active()
+                        && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                    {
+                        continue;
+                    }
+                    let mut m = msg.clone();
+                    if policy.need_date {
+                        date_cache.refresh_date(&mut m);
+                    }
+                    pricing_cache.apply_pricing_if_available(&mut m);
+                    sessions::synthetic::normalize_synthetic_gateway_fields(
+                        &mut m.model_id,
+                        &mut m.provider_id,
+                    );
+                    if passes_client(&m) && filter(&m) {
+                        sink(&m);
+                    }
                 }
             }
-        } else {
-            let messages = sessions::synthetic::parse_octofriend_sqlite(db_path);
-            if !messages.is_empty() {
-                if let Some(fingerprint) = fp {
-                    source_cache.insert(message_cache::CachedSourceEntry::new(
-                        message_cache::CacheIdentity::synthetic(),
-                        db_path,
-                        fingerprint,
-                        messages.clone(),
-                        Vec::new(),
-                        None,
-                    ));
+            Err(fp) => {
+                let messages = sessions::synthetic::parse_octofriend_sqlite(db_path);
+                if !messages.is_empty() {
+                    if let Some(fingerprint) = fp {
+                        source_cache.insert(message_cache::CachedSourceEntry::new(
+                            synthetic_identity,
+                            db_path,
+                            fingerprint,
+                            messages.clone(),
+                            Vec::new(),
+                            None,
+                        ));
+                    }
                 }
-            }
-            for mut message in messages {
-                apply_pricing_if_available(&mut message, pricing);
-                sessions::synthetic::normalize_synthetic_gateway_fields(
-                    &mut message.model_id,
-                    &mut message.provider_id,
-                );
-                if passes_client(&message) && filter(&message) {
-                    sink(&message);
+                for mut message in messages {
+                    if !policy.keeps_timestamp(message.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active() && !policy.date_bounds.matches(&message.date)
+                    {
+                        continue;
+                    }
+                    pricing_cache.apply_pricing_if_available(&mut message);
+                    sessions::synthetic::normalize_synthetic_gateway_fields(
+                        &mut message.model_id,
+                        &mut message.provider_id,
+                    );
+                    if passes_client(&message) && filter(&message) {
+                        sink(&message);
+                    }
                 }
             }
         }
@@ -5567,8 +6219,14 @@ where
 
     // ---- Flush trae keep-latest (after all other lanes) ----
     for mut m in trae_latest.into_values() {
-        apply_pricing_if_available(&mut m, pricing);
-        if passes_client(&m) && filter(&m) {
+        if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+            continue;
+        }
+        if policy.date_bounds.is_active() && !policy.date_bounds.matches(&m.date) {
+            continue;
+        }
+        pricing_cache.apply_pricing_if_available(&mut m);
+        if filter(&m) {
             sink(&m);
         }
     }
@@ -5701,23 +6359,30 @@ async fn generate_graph_with_loaded_pricing_inner(
         day_agg.feed_pre_deduped(message);
         sess_agg.feed(message);
     };
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
     if let Some(context) = context {
-        scan_messages_streaming_with_context(
+        scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
             pricing,
             None,
+            policy,
             &msg_filter,
             &mut fold,
         )
         .map_err(|error| error.to_string())?;
     } else {
-        scan_messages_streaming(
+        scan_messages_streaming_with_policy(
             &home_dir,
             &clients,
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            policy,
             &msg_filter,
             &mut fold,
         );
@@ -5784,12 +6449,18 @@ pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetri
         true
     };
     let mut sess_agg = sessionize::SessionizeAccumulator::new();
-    scan_messages_streaming(
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        since_s.as_deref(),
+        until_s.as_deref(),
+    );
+    scan_messages_streaming_with_policy(
         &home_dir,
         &clients,
         None,
         options.use_env_roots,
         &options.scanner_settings,
+        policy,
         &msg_filter,
         &mut |m: &UnifiedMessage| {
             sess_agg.feed(m);
@@ -5940,6 +6611,22 @@ fn pricing_multiplier(message: &UnifiedMessage) -> f64 {
     }
 }
 
+fn apply_cost_estimate(message: &mut UnifiedMessage, estimate: pricing::lookup::CostEstimate) {
+    let calculated_cost = estimate.cost * pricing_multiplier(message);
+
+    match estimate.coverage {
+        pricing::lookup::EstimateCoverage::Complete => {
+            message.cost = calculated_cost;
+            message.mark_estimated_cost();
+        }
+        pricing::lookup::EstimateCoverage::Partial => {
+            message.cost = calculated_cost;
+            message.mark_partially_estimated_cost();
+        }
+        pricing::lookup::EstimateCoverage::None => {}
+    }
+}
+
 fn apply_pricing_if_available(
     message: &mut UnifiedMessage,
     pricing: Option<&pricing::PricingService>,
@@ -5959,37 +6646,7 @@ fn apply_pricing_if_available(
     ) else {
         return;
     };
-    let calculated_cost = estimate.cost * pricing_multiplier(message);
-
-    match estimate.coverage {
-        pricing::lookup::EstimateCoverage::Complete => {
-            message.cost = calculated_cost;
-            message.mark_estimated_cost();
-        }
-        pricing::lookup::EstimateCoverage::Partial => {
-            message.cost = calculated_cost;
-            message.mark_partially_estimated_cost();
-        }
-        pricing::lookup::EstimateCoverage::None => {}
-    }
-}
-
-/// Reprice a streaming-lane message, respecting an authoritative embedded cost.
-///
-/// Clients that record a real per-message cost of their own (e.g. MiMo Code,
-/// which stores `usage.cost`) pass `guard_authoritative_cost = true`: the
-/// message is repriced only when its embedded cost is absent (`<= 0.0`), so a
-/// recomputed `tokens * rate` never clobbers the authoritative value if the
-/// model later resolves to a price. Every other lane passes `false` and
-/// reprices unconditionally (unchanged behaviour). `#742` Part 2.
-fn reprice_lane_message(
-    message: &mut UnifiedMessage,
-    pricing: Option<&pricing::PricingService>,
-    guard_authoritative_cost: bool,
-) {
-    if !guard_authoritative_cost || message.cost <= 0.0 {
-        apply_pricing_if_available(message, pricing);
-    }
+    apply_cost_estimate(message, estimate);
 }
 
 fn parse_hermes_sqlite_with_pricing(
@@ -6030,12 +6687,11 @@ async fn load_pricing_for_local_parse_with_context(
     if cache_only {
         return context
             .map(|context| {
-                pricing::PricingService::load_cached_any_age_from_config_dir(
+                pricing::PricingService::load_cached_any_age_from_config_dir_memoized(
                     context.pricing_config_dir(),
                 )
             })
-            .unwrap_or_else(pricing::PricingService::load_cached_any_age)
-            .map(Arc::new);
+            .unwrap_or_else(pricing::PricingService::load_cached_any_age_memoized);
     }
 
     // Interactive/local views should pick up newly released model pricing as soon
@@ -7541,7 +8197,7 @@ mod tests {
         parse_all_messages_with_pricing_with_env_strategy, parse_local_clients,
         parse_local_clients_with_source_context, parse_local_unified_messages, parsed_to_unified,
         pricing, prune_scan_result_by_mtime, register_usage_data_invalidation_hook,
-        reprice_lane_message, resolve_graph_pricing, retain_for_requested_clients,
+        resolve_graph_pricing, retain_for_requested_clients, ScanPricingCache,
         scan_messages_streaming, scanner, select_local_parse_pricing, sessions, set_model_aliases,
         snapshot_grouping_aliases, unified_to_parsed, AgentAccumulator, ClientId, CostCoverage,
         CostSource, GraphPricingMode, GroupBy, LocalParseOptions, ModelAliasMap, OpenCodeSelection,
@@ -8376,6 +9032,277 @@ mod tests {
             "control sees both"
         );
         assert_eq!(claude_window_output(&excluded).await, 100, "warm cache");
+    }
+
+    #[test]
+    fn local_date_cache_matches_chrono_across_midnight_offsets_and_dst_transitions() {
+        use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone};
+
+        #[derive(Clone, Copy)]
+        struct TestDstTimeZone {
+            /// UTC timestamp where offset switches from `before_secs` to `after_secs`.
+            switch_utc_secs: i64,
+            before_secs: i32,
+            after_secs: i32,
+        }
+
+        impl TimeZone for TestDstTimeZone {
+            type Offset = FixedOffset;
+
+            fn from_offset(offset: &Self::Offset) -> Self {
+                Self {
+                    switch_utc_secs: i64::MAX,
+                    before_secs: offset.local_minus_utc(),
+                    after_secs: offset.local_minus_utc(),
+                }
+            }
+
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<Self::Offset> {
+                unimplemented!("not used by timestamp_millis_opt")
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                _local: &NaiveDateTime,
+            ) -> MappedLocalTime<Self::Offset> {
+                unimplemented!("not used by timestamp_millis_opt")
+            }
+
+            fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+                let ts = utc.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+                let secs = if ts < self.switch_utc_secs {
+                    self.before_secs
+                } else {
+                    self.after_secs
+                };
+                FixedOffset::east_opt(secs).unwrap()
+            }
+
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+                let ts = utc.and_utc().timestamp();
+                let secs = if ts < self.switch_utc_secs {
+                    self.before_secs
+                } else {
+                    self.after_secs
+                };
+                FixedOffset::east_opt(secs).unwrap()
+            }
+        }
+
+        // 1. Spring-forward (23h day: 2026-03-08 02:00 EST -> 03:00 EDT, switch at 07:00 UTC)
+        let spring_switch = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(7, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        // 2. Fall-back (25h day: 2026-11-01 02:00 EDT -> 01:00 EST, switch at 06:00 UTC)
+        let fall_switch = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(6, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        // 3. Midnight DST (offset jumps right at 00:00 local)
+        let midnight_switch = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(3, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
+        let cases = [
+            (
+                "spring-forward",
+                TestDstTimeZone {
+                    switch_utc_secs: spring_switch,
+                    before_secs: -5 * 3600,
+                    after_secs: -4 * 3600,
+                },
+                spring_switch - 2 * 86_400,
+                spring_switch + 2 * 86_400,
+            ),
+            (
+                "fall-back",
+                TestDstTimeZone {
+                    switch_utc_secs: fall_switch,
+                    before_secs: -4 * 3600,
+                    after_secs: -5 * 3600,
+                },
+                fall_switch - 2 * 86_400,
+                fall_switch + 2 * 86_400,
+            ),
+            (
+                "midnight-dst",
+                TestDstTimeZone {
+                    switch_utc_secs: midnight_switch,
+                    before_secs: -3 * 3600,
+                    after_secs: -2 * 3600,
+                },
+                midnight_switch - 2 * 86_400,
+                midnight_switch + 2 * 86_400,
+            ),
+            (
+                "half-hour-constant",
+                TestDstTimeZone {
+                    switch_utc_secs: i64::MAX,
+                    before_secs: 5 * 3600 + 1800,
+                    after_secs: 5 * 3600 + 1800,
+                },
+                spring_switch - 2 * 86_400,
+                spring_switch + 2 * 86_400,
+            ),
+        ];
+
+        for (name, tz, start_s, end_s) in cases {
+            let mut cache = super::LocalDateCache::new(tz);
+            let mut ts = start_s * 1_000;
+            let limit = end_s * 1_000;
+            while ts <= limit {
+                for probe in [ts - 1, ts, ts + 1] {
+                    let expected = match tz.timestamp_millis_opt(probe) {
+                        chrono::LocalResult::Single(dt) => dt.format("%Y-%m-%d").to_string(),
+                        _ => String::new(),
+                    };
+                    assert_eq!(
+                        cache.date_for(probe),
+                        expected,
+                        "{name} mismatch at ts={probe}"
+                    );
+                }
+                ts += 15 * 60 * 1_000;
+            }
+            if name == "half-hour-constant" {
+                // 5-day window across constant +05:30 offset formats at most 6 distinct days
+                // for ~1,150 probes.
+                assert!(
+                    cache.format_calls <= 6,
+                    "constant-offset days must be cached, got {} format calls",
+                    cache.format_calls
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn get_window_usage_preserves_cross_window_duplicate_dedup_key_and_skips_date_formatting(
+    ) {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        let claude_dir = source_home.path().join(".claude/projects/window-dedup");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        // File A (sorts before B) carries dedup key `msg_dup:req_dup` BEFORE the requested window.
+        let before_line = r#"{"type":"assistant","timestamp":"2026-10-01T08:00:00.000Z","requestId":"req_dup","message":{"id":"msg_dup","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        std::fs::write(claude_dir.join("a-before.jsonl"), format!("{before_line}\n")).unwrap();
+
+        // File B carries the same `msg_dup:req_dup` INSIDE the requested window plus one unique message.
+        let dup_inside = r#"{"type":"assistant","timestamp":"2026-10-01T12:00:00.000Z","requestId":"req_dup","message":{"id":"msg_dup","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":500}}}"#;
+        let unique_inside = r#"{"type":"assistant","timestamp":"2026-10-01T12:30:00.000Z","requestId":"req_unique","message":{"id":"msg_unique","model":"claude-sonnet-4-5","usage":{"input_tokens":20,"output_tokens":7}}}"#;
+        std::fs::write(
+            claude_dir.join("b-inside.jsonl"),
+            format!("{dup_inside}\n{unique_inside}\n"),
+        )
+        .unwrap();
+
+        let from_ms = chrono::DateTime::parse_from_rfc3339("2026-10-01T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let until_ms = chrono::DateTime::parse_from_rfc3339("2026-10-01T14:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let options = ReportOptions {
+            home_dir: Some(source_home.path().to_string_lossy().into_owned()),
+            clients: Some(vec!["claude".to_string()]),
+            use_env_roots: false,
+            ..Default::default()
+        };
+
+        let cold = get_window_usage(options.clone(), from_ms, until_ms)
+            .await
+            .unwrap();
+        assert_eq!(
+            cold.messages.len(),
+            1,
+            "cold scan must suppress cross-window duplicate dedup_key"
+        );
+        assert_eq!(cold.messages[0].output, 7);
+
+        super::STREAMING_LOCAL_DATE_FORMAT_CALLS.with(|c| c.set(0));
+        let warm = get_window_usage(options, from_ms, until_ms).await.unwrap();
+        assert_eq!(
+            warm.messages.len(),
+            1,
+            "warm scan must suppress cross-window duplicate dedup_key"
+        );
+        assert_eq!(warm.messages[0].output, 7);
+        assert_eq!(
+            super::STREAMING_LOCAL_DATE_FORMAT_CALLS.with(|c| c.get()),
+            0,
+            "get_window_usage must skip local date formatting on warm cache hits"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn streaming_scan_calls_parse_opencode_sqlite_once_per_db() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+        ]);
+        let opencode_dir = source_home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        let db_path = opencode_dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, directory) VALUES ('sess-1', '/tmp/proj')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, data) VALUES (
+                'msg-1',
+                'sess-1',
+                1750000000000,
+                '{\"role\":\"assistant\",\"modelID\":\"gpt-5\",\"providerID\":\"openai\",\"cost\":0.01,\"tokens\":{\"input\":100,\"output\":25,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1750000000000}}'
+            )",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        super::OPENCODE_SQLITE_STREAMING_PARSE_CALLS.with(|c| c.set(0));
+        let mut emitted = Vec::new();
+        scan_messages_streaming(
+            source_home.path().to_str().unwrap(),
+            &["opencode".to_string()],
+            None,
+            false,
+            &scanner::ScannerSettings::default(),
+            &|_| true,
+            &mut |msg| emitted.push(msg.clone()),
+        );
+        assert_eq!(
+            super::OPENCODE_SQLITE_STREAMING_PARSE_CALLS.with(|c| c.get()),
+            1,
+            "streaming scan must parse each OpenCode SQLite database exactly once"
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].tokens.input, 100);
+        assert_eq!(emitted[0].tokens.output, 25);
     }
 
     fn collect_streamed_claude_fixture(source_home: &Path) -> Vec<UnifiedMessage> {
@@ -21896,9 +22823,11 @@ mod tests {
             )
         };
 
+        let mut pricing_cache = ScanPricingCache::new(Some(&pricing));
+
         // guard=true + embedded cost present -> authoritative cost survives.
         let mut guarded = make(0.05);
-        reprice_lane_message(&mut guarded, Some(&pricing), true);
+        pricing_cache.reprice_lane_message(&mut guarded, true);
         assert!(
             (guarded.cost - 0.05).abs() < 1e-9,
             "cost-guarded reprice must keep the embedded 0.05, got {}",
@@ -21907,7 +22836,7 @@ mod tests {
 
         // guard=false (old behavior) -> unconditionally overwritten by the recompute.
         let mut unguarded = make(0.05);
-        reprice_lane_message(&mut unguarded, Some(&pricing), false);
+        pricing_cache.reprice_lane_message(&mut unguarded, false);
         assert!(
             (unguarded.cost - recomputed).abs() < 1e-9,
             "unguarded reprice overwrites the embedded cost with {recomputed}, got {}",
@@ -21916,7 +22845,7 @@ mod tests {
 
         // guard=true + embedded cost absent (<= 0.0) -> still repriced (fallback).
         let mut absent = make(0.0);
-        reprice_lane_message(&mut absent, Some(&pricing), true);
+        pricing_cache.reprice_lane_message(&mut absent, true);
         assert!(
             (absent.cost - recomputed).abs() < 1e-9,
             "a missing embedded cost must still be priced, got {}",
