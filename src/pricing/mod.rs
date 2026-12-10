@@ -7,15 +7,18 @@ pub mod openrouter;
 
 use custom::CustomPricing;
 use lookup::{
-    compute_cost_and_coverage_for_lookup_result, CostEstimate, LookupResult, PricingLookup,
+    compute_cost_and_coverage_for_cached, lookup_cache_key_for_hint, CachedResult, CostEstimate,
+    LookupResult, PricingLookup, MAX_LOOKUP_CACHE_ENTRIES,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock as StdRwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 use crate::TokenBreakdown;
@@ -185,6 +188,123 @@ struct CachedService {
 
 static PRICING_SERVICE: RwLock<Option<CachedService>> = RwLock::const_new(None);
 
+const CACHE_ONLY_PRICING_MEMO_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PricingFileStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+fn stat_pricing_file(path: &Path) -> Option<PricingFileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or(Duration::ZERO);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(PricingFileStamp {
+            len: meta.len(),
+            mtime_secs: modified.as_secs(),
+            mtime_nanos: modified.subsec_nanos(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime_secs: meta.ctime(),
+            ctime_nanos: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PricingFileStamp {
+            len: meta.len(),
+            mtime_secs: modified.as_secs(),
+            mtime_nanos: modified.subsec_nanos(),
+        })
+    }
+}
+
+/// Process-local memo for local `cache_only` pricing loads (`PricingService::load_cached_any_age*`).
+/// Deliberately separate from `RemotePricingSnapshot::from_cache_root`, which reads
+/// caller-supplied remote cache roots directly and never shares state with this memo.
+struct CacheOnlyPricingMemoEntry {
+    stamps: Vec<Option<PricingFileStamp>>,
+    service: Arc<PricingService>,
+}
+
+static CACHE_ONLY_PRICING_MEMO: OnceLock<Mutex<HashMap<Vec<PathBuf>, CacheOnlyPricingMemoEntry>>> =
+    OnceLock::new();
+
+fn cache_only_pricing_memo() -> &'static Mutex<HashMap<Vec<PathBuf>, CacheOnlyPricingMemoEntry>> {
+    CACHE_ONLY_PRICING_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static CACHE_ONLY_PRICING_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn default_cache_candidate_paths(filename: &str) -> Vec<PathBuf> {
+    let mut paths = vec![cache::get_cache_path(filename)];
+    if !crate::paths::is_config_dir_overridden() {
+        if let Some(dir) = crate::paths::legacy_dirs_cache_dir() {
+            paths.push(dir.join(filename));
+        }
+        if let Some(dir) = crate::paths::legacy_dot_cache_tokscale_dir() {
+            paths.push(dir.join(filename));
+        }
+    }
+    paths
+}
+
+fn load_cache_only_memoized_with_paths<F>(paths: Vec<PathBuf>, loader: F) -> Option<Arc<PricingService>>
+where
+    F: FnOnce() -> Option<PricingService>,
+{
+    let pre_stamps: Vec<Option<PricingFileStamp>> =
+        paths.iter().map(|path| stat_pricing_file(path)).collect();
+    if let Ok(memo) = cache_only_pricing_memo().lock() {
+        if let Some(entry) = memo.get(&paths) {
+            if entry.stamps == pre_stamps {
+                return Some(Arc::clone(&entry.service));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    CACHE_ONLY_PRICING_LOADS.with(|c| c.set(c.get() + 1));
+
+    let service = Arc::new(loader()?);
+    let post_stamps: Vec<Option<PricingFileStamp>> =
+        paths.iter().map(|path| stat_pricing_file(path)).collect();
+    if post_stamps == pre_stamps {
+        if let Ok(mut memo) = cache_only_pricing_memo().lock() {
+            if !memo.contains_key(&paths) && memo.len() >= CACHE_ONLY_PRICING_MEMO_MAX_ENTRIES {
+                memo.clear();
+            }
+            memo.insert(
+                paths,
+                CacheOnlyPricingMemoEntry {
+                    stamps: post_stamps,
+                    service: Arc::clone(&service),
+                },
+            );
+        }
+    }
+    Some(service)
+}
+
 /// How long an in-memory pricing snapshot is reused before a refresh is
 /// attempted. Aligned with the on-disk LiteLLM cache TTL (1h, see
 /// `cache::CACHE_TTL_SECS`) so a refresh past this point re-reads the file
@@ -207,6 +327,12 @@ const EXCLUDED_LITELLM_PREFIXES: &[&str] = &["github_copilot/"];
 pub struct PricingService {
     custom: CustomPricing,
     lookup: PricingLookup,
+    /// Service-owned lookup cache used only when `self.custom` is non-empty,
+    /// so custom-pricing deployments still cache resolved rates without ever
+    /// mixing custom results into `PricingLookup::lookup_cache`.
+    custom_lookup_cache: StdRwLock<HashMap<String, Option<Arc<CachedResult>>>>,
+    #[cfg(test)]
+    custom_lookup_resolves: AtomicUsize,
 }
 
 impl PricingService {
@@ -222,6 +348,7 @@ impl PricingService {
         litellm_data: HashMap<String, ModelPricing>,
         openrouter_data: HashMap<String, ModelPricing>,
     ) -> Self {
+        let custom_cache_cap = if custom.is_empty() { 0 } else { 64 };
         Self {
             custom,
             lookup: PricingLookup::new_with_sakana(
@@ -230,6 +357,9 @@ impl PricingService {
                 Self::build_cursor_overrides(),
                 Self::build_sakana_overrides(),
             ),
+            custom_lookup_cache: StdRwLock::new(HashMap::with_capacity(custom_cache_cap)),
+            #[cfg(test)]
+            custom_lookup_resolves: AtomicUsize::new(0),
         }
     }
 
@@ -399,6 +529,13 @@ impl PricingService {
         )
     }
 
+    pub(crate) fn load_cached_any_age_memoized() -> Option<Arc<Self>> {
+        let mut paths = default_cache_candidate_paths("pricing-litellm.json");
+        paths.extend(default_cache_candidate_paths("pricing-openrouter.json"));
+        paths.push(CustomPricing::default_path());
+        load_cache_only_memoized_with_paths(paths, Self::load_cached_any_age)
+    }
+
     pub(crate) fn load_cached_any_age_from_config_dir(config_dir: &Path) -> Option<Self> {
         let cache_dir = config_dir.join("cache");
         Self::from_cached_datasets_with_custom(
@@ -406,6 +543,20 @@ impl PricingService {
             litellm::load_cached_any_age_from_dir(&cache_dir),
             openrouter::load_cached_any_age_from_dir(&cache_dir),
         )
+    }
+
+    pub(crate) fn load_cached_any_age_from_config_dir_memoized(
+        config_dir: &Path,
+    ) -> Option<Arc<Self>> {
+        let cache_dir = config_dir.join("cache");
+        let paths = vec![
+            cache_dir.join("pricing-litellm.json"),
+            cache_dir.join("pricing-openrouter.json"),
+            config_dir.join("custom-pricing.json"),
+        ];
+        load_cache_only_memoized_with_paths(paths, || {
+            Self::load_cached_any_age_from_config_dir(config_dir)
+        })
     }
 
     pub async fn get_or_init() -> Result<Arc<PricingService>, String> {
@@ -518,20 +669,59 @@ impl PricingService {
         self.calculate_cost_with_provider(model_id, None, &usage)
     }
 
+    /// Resolve and cache the pricing row for `(model_id, provider_id)`,
+    /// including when `self.custom` is non-empty.
+    pub(crate) fn resolve_cached_entry(
+        &self,
+        model_id: &str,
+        provider_id: Option<&str>,
+    ) -> Option<Arc<CachedResult>> {
+        if self.custom.is_empty() {
+            return self.lookup.lookup_entry(model_id, provider_id);
+        }
+
+        let resolve = || {
+            #[cfg(test)]
+            self.custom_lookup_resolves.fetch_add(1, Ordering::SeqCst);
+            self.lookup_with_source_and_provider(model_id, None, provider_id)
+                .map(|result| Arc::new(CachedResult::new(result)))
+        };
+
+        let Some(cache_key) = lookup_cache_key_for_hint(model_id, provider_id) else {
+            return resolve();
+        };
+
+        if let Some(cached) = self
+            .custom_lookup_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
+        {
+            return cached;
+        }
+
+        let entry = resolve();
+        if let Ok(mut cache) = self.custom_lookup_cache.write() {
+            if cache.len() >= MAX_LOOKUP_CACHE_ENTRIES {
+                let evict_count = cache.len() / 4;
+                let keys_to_remove: Vec<String> = cache.keys().take(evict_count).cloned().collect();
+                for key in keys_to_remove {
+                    cache.remove(&key);
+                }
+            }
+            cache.insert(cache_key, entry.clone());
+        }
+        entry
+    }
+
     pub(crate) fn estimate_cost_with_provider(
         &self,
         model_id: &str,
         provider_id: Option<&str>,
         usage: &TokenBreakdown,
     ) -> Option<CostEstimate> {
-        if self.custom.is_empty() {
-            return self
-                .lookup
-                .estimate_cost_with_provider(model_id, provider_id, usage);
-        }
-
-        let result = self.lookup_with_source_and_provider(model_id, None, provider_id)?;
-        Some(compute_cost_and_coverage_for_lookup_result(&result, usage))
+        let entry = self.resolve_cached_entry(model_id, provider_id)?;
+        Some(compute_cost_and_coverage_for_cached(&entry, usage))
     }
 
     pub fn calculate_cost_with_provider(
@@ -1614,5 +1804,109 @@ mod tests {
         let cost = service.calculate_cost("gpt-5.5", 271_999, 3, 2, 0, 4);
         let expected = 271_999.0 * 1e-5 + 7.0 * 4.5e-5 + 2.0 * 1e-6;
         assert!((cost - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn custom_pricing_uses_service_lookup_cache_and_matches_uncached_resolution() {
+        let mut custom = HashMap::new();
+        custom.insert("my-custom-model".into(), model_pricing(0.000002, 0.000008));
+        let mut litellm = HashMap::new();
+        litellm.insert("gpt-5.5".into(), model_pricing(0.000005, 0.000015));
+        let service = custom_service(custom, litellm, HashMap::new());
+        let usage = TokenBreakdown {
+            input: 1_000,
+            output: 500,
+            ..Default::default()
+        };
+
+        service.custom_lookup_resolves.store(0, Ordering::SeqCst);
+        for _ in 0..5 {
+            let custom_est = service
+                .estimate_cost_with_provider("my-custom-model", Some("openai"), &usage)
+                .unwrap();
+            let direct_custom = lookup::compute_cost_and_coverage_for_lookup_result(
+                &service
+                    .lookup_with_source_and_provider("my-custom-model", None, Some("openai"))
+                    .unwrap(),
+                &usage,
+            );
+            assert_eq!(custom_est, direct_custom);
+
+            let upstream_est = service
+                .estimate_cost_with_provider("gpt-5.5", Some("openai"), &usage)
+                .unwrap();
+            let direct_upstream = lookup::compute_cost_and_coverage_for_lookup_result(
+                &service
+                    .lookup_with_source_and_provider("gpt-5.5", None, Some("openai"))
+                    .unwrap(),
+                &usage,
+            );
+            assert_eq!(upstream_est, direct_upstream);
+
+            assert!(service
+                .estimate_cost_with_provider("definitely-unpriced-xyz", Some("openai"), &usage)
+                .is_none());
+        }
+        assert_eq!(
+            service.custom_lookup_resolves.load(Ordering::SeqCst),
+            3,
+            "each distinct (model, provider) including None misses resolves once and hits cache thereafter"
+        );
+        // Built-in PricingLookup still never serves custom models directly.
+        assert!(service.lookup.lookup("my-custom-model").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cache_only_pricing_memo_reuses_unchanged_files_reloads_on_change_and_stays_isolated_from_remote(
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let litellm_path = cache_dir.join("pricing-litellm.json");
+        let custom_path = dir.path().join("custom-pricing.json");
+        fs::write(
+            &litellm_path,
+            format!(
+                r#"{{"timestamp":{now},"data":{{"gpt-5.5":{{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        CACHE_ONLY_PRICING_LOADS.with(|c| c.set(0));
+        let first = PricingService::load_cached_any_age_from_config_dir_memoized(dir.path())
+            .expect("first load");
+        let second = PricingService::load_cached_any_age_from_config_dir_memoized(dir.path())
+            .expect("memoized hit");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(CACHE_ONLY_PRICING_LOADS.with(|c| c.get()), 1);
+
+        // Adding custom-pricing.json invalidates the memo immediately.
+        fs::write(
+            &custom_path,
+            r#"{"models":{"custom-only":{"input_cost_per_million_tokens":4.0,"output_cost_per_million_tokens":8.0}}}"#,
+        )
+        .unwrap();
+        let third = PricingService::load_cached_any_age_from_config_dir_memoized(dir.path())
+            .expect("reloaded after custom-pricing.json creation");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(CACHE_ONLY_PRICING_LOADS.with(|c| c.get()), 2);
+        assert!(third.calculate_cost("custom-only", 1_000_000, 0, 0, 0, 0) > 3.9);
+
+        // RemotePricingSnapshot::from_cache_root stays completely isolated from the local memo
+        // and never absorbs custom-pricing.json.
+        let remote = RemotePricingSnapshot::from_cache_root(&cache_dir);
+        assert_eq!(CACHE_ONLY_PRICING_LOADS.with(|c| c.get()), 2);
+        let remote_svc = remote.service().expect("remote snapshot loaded");
+        assert_eq!(
+            remote_svc.calculate_cost("custom-only", 1_000_000, 0, 0, 0, 0),
+            0.0,
+            "RemotePricingSnapshot must never inherit local custom-pricing.json"
+        );
     }
 }
