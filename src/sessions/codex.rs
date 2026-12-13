@@ -16,10 +16,32 @@ use super::utils::{
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
+use std::fmt;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Shrink reusable per-file JSONL line buffers after processing any line larger
+/// than 1 MiB so one giant tool output does not pin multi-megabyte capacity for
+/// the rest of the file.
+const LINE_BUFFER_SHRINK_THRESHOLD: usize = 1024 * 1024;
+const LINE_BUFFER_RETAINED_CAP: usize = 64 * 1024;
+
+fn shrink_string_if_oversized(buf: &mut String) {
+    if buf.capacity() > LINE_BUFFER_SHRINK_THRESHOLD {
+        buf.clear();
+        buf.shrink_to(LINE_BUFFER_RETAINED_CAP);
+    }
+}
+
+fn shrink_vec_if_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > LINE_BUFFER_SHRINK_THRESHOLD {
+        buf.clear();
+        buf.shrink_to(LINE_BUFFER_RETAINED_CAP);
+    }
+}
 
 /// Decoded-size ceiling for one `.jsonl.zst` rollout (upstream #1423, raised
 /// to 1 GiB by #1453); see `parse_codex_archive` for what counts past it.
@@ -104,12 +126,607 @@ fn deserialize_lenient_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Er
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_u64().map(|u| u as i64))
-            .or_else(|| v.as_f64().map(|f| f as i64))
-    }))
+    struct LenientI64Visitor;
+
+    impl<'de> Visitor<'de> for LenientI64Visitor {
+        type Value = Option<i64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v as i64))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v as i64))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(LenientI64Visitor)
+}
+
+/// Zero-DOM lenient string deserializer: accepts any JSON value and returns
+/// `Some(String)` only for JSON strings, ignoring every other type without error.
+struct LenientOptString(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientOptString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientOptString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v.to_string())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Zero-DOM replacement for `CodexPayload::item: Option<Value>` on the hot
+/// parsing path. Accepts any JSON value without failing line deserialization,
+/// extracting concatenated `content[*].text` only when `item.type == "UserMessage"`
+/// and skipping all other item payloads (tool outputs, reasoning, diffs) with
+/// `IgnoredAny`.
+#[derive(Debug, Default)]
+struct CodexItemSummary {
+    user_message_text: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CodexItemSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum ItemField {
+            Type,
+            Content,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for ItemField {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct F;
+                impl<'de> Visitor<'de> for F {
+                    type Value = ItemField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("item field name")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => ItemField::Type,
+                            "content" => ItemField::Content,
+                            _ => ItemField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(F)
+            }
+        }
+
+        struct ContentPartText(Option<String>);
+        impl<'de> Deserialize<'de> for ContentPartText {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                enum PartField {
+                    Text,
+                    Other,
+                }
+                impl<'de> Deserialize<'de> for PartField {
+                    fn deserialize<D3: serde::Deserializer<'de>>(d: D3) -> Result<Self, D3::Error> {
+                        struct PF;
+                        impl<'de> Visitor<'de> for PF {
+                            type Value = PartField;
+                            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                f.write_str("content part field")
+                            }
+                            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                                Ok(if v == "text" {
+                                    PartField::Text
+                                } else {
+                                    PartField::Other
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(PF)
+                    }
+                }
+                struct PV;
+                impl<'de> Visitor<'de> for PV {
+                    type Value = ContentPartText;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut text = None;
+                        while let Some(field) = map.next_key::<PartField>()? {
+                            match field {
+                                PartField::Text => {
+                                    text = map.next_value::<LenientOptString>()?.0;
+                                }
+                                PartField::Other => {
+                                    let _ = map.next_value::<IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(ContentPartText(text))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ContentPartText(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(ContentPartText(None))
+                    }
+                }
+                d.deserialize_any(PV)
+            }
+        }
+
+        struct ContentArrayText(Option<String>);
+        impl<'de> Deserialize<'de> for ContentArrayText {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct CV;
+                impl<'de> Visitor<'de> for CV {
+                    type Value = ContentArrayText;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut combined = String::new();
+                        while let Some(part) = seq.next_element::<ContentPartText>()? {
+                            if let Some(t) = part.0 {
+                                combined.push_str(&t);
+                            }
+                        }
+                        Ok(ContentArrayText(Some(combined)))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ContentArrayText(None))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(ContentArrayText(None))
+                    }
+                }
+                d.deserialize_any(CV)
+            }
+        }
+
+        struct IV;
+        impl<'de> Visitor<'de> for IV {
+            type Value = CodexItemSummary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut is_user_message: Option<bool> = None;
+                let mut content_text: Option<String> = None;
+                while let Some(field) = map.next_key::<ItemField>()? {
+                    match field {
+                        ItemField::Type => {
+                            let ty = map.next_value::<LenientOptString>()?.0;
+                            is_user_message = Some(ty.as_deref() == Some("UserMessage"));
+                        }
+                        ItemField::Content => {
+                            if is_user_message == Some(false) {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            } else {
+                                content_text = map.next_value::<ContentArrayText>()?.0;
+                            }
+                        }
+                        ItemField::Other => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                if is_user_message == Some(true) {
+                    Ok(CodexItemSummary {
+                        user_message_text: Some(content_text.unwrap_or_default()),
+                    })
+                } else {
+                    Ok(CodexItemSummary::default())
+                }
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexItemSummary::default())
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CodexItemSummary::default())
+            }
+        }
+        deserializer.deserialize_any(IV)
+    }
+}
+
+/// Zero-DOM replacement for `CodexPayload::source: Option<Value>` on the hot
+/// parsing path. Extracts only `"exec"` or `subagent.thread_spawn.parent_thread_id`.
+#[derive(Debug, Default)]
+struct CodexSourceSummary {
+    is_exec: bool,
+    parent_thread_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CodexSourceSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ThreadSpawnSummary(Option<String>);
+        impl<'de> Deserialize<'de> for ThreadSpawnSummary {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct TV;
+                impl<'de> Visitor<'de> for TV {
+                    type Value = ThreadSpawnSummary;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut parent_id = None;
+                        while let Some(key) = map.next_key::<String>()? {
+                            if key == "parent_thread_id" {
+                                parent_id = map
+                                    .next_value::<LenientOptString>()?
+                                    .0
+                                    .filter(|id| !id.is_empty());
+                            } else {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok(ThreadSpawnSummary(parent_id))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(ThreadSpawnSummary(None))
+                    }
+                }
+                d.deserialize_any(TV)
+            }
+        }
+
+        struct SubagentSummary(Option<String>);
+        impl<'de> Deserialize<'de> for SubagentSummary {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct SV;
+                impl<'de> Visitor<'de> for SV {
+                    type Value = SubagentSummary;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut parent_id = None;
+                        while let Some(key) = map.next_key::<String>()? {
+                            if key == "thread_spawn" {
+                                parent_id = map.next_value::<ThreadSpawnSummary>()?.0;
+                            } else {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok(SubagentSummary(parent_id))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(SubagentSummary(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(SubagentSummary(None))
+                    }
+                }
+                d.deserialize_any(SV)
+            }
+        }
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CodexSourceSummary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary {
+                    is_exec: v == "exec",
+                    parent_thread_id: None,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut parent_thread_id = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "subagent" {
+                        parent_thread_id = map.next_value::<SubagentSummary>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(CodexSourceSummary {
+                    is_exec: false,
+                    parent_thread_id,
+                })
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexSourceSummary::default())
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CodexSourceSummary::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Internal zero-DOM mirror of [`CodexEntry`] used by `parse_codex_reader`.
+/// Keeps the public [`CodexEntry`] / [`CodexPayload`] struct fields intact while
+/// eliminating `serde_json::Value` DOM allocations for `item`, `source`, and
+/// non-headless lines (such as `response_item` tool outputs).
+#[derive(Deserialize)]
+struct CodexLineEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    timestamp: Option<String>,
+    payload: Option<CodexLinePayload>,
+    // Zero-sized top-level presence markers for the headless fallback keys
+    // checked by `extract_model_from_value` and `extract_headless_usage`.
+    // When `CodexLineEntry` succeeds and all six are `None`, neither the
+    // headless Value parse nor the trailing JSON-validity probe can change
+    // state or output.
+    #[serde(default)]
+    usage: Option<IgnoredAny>,
+    #[serde(default)]
+    model: Option<IgnoredAny>,
+    #[serde(default)]
+    model_name: Option<IgnoredAny>,
+    #[serde(default)]
+    data: Option<IgnoredAny>,
+    #[serde(default)]
+    result: Option<IgnoredAny>,
+    #[serde(default)]
+    response: Option<IgnoredAny>,
+}
+
+impl CodexLineEntry {
+    fn has_headless_top_level_key(&self) -> bool {
+        self.usage.is_some()
+            || self.model.is_some()
+            || self.model_name.is_some()
+            || self.data.is_some()
+            || self.result.is_some()
+            || self.response.is_some()
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexLinePayload {
+    id: Option<String>,
+    forked_from_id: Option<String>,
+    #[serde(rename = "type")]
+    payload_type: Option<String>,
+    model: Option<String>,
+    model_name: Option<String>,
+    model_info: Option<CodexModelInfo>,
+    info: Option<CodexInfo>,
+    turn_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_i64")]
+    started_at: Option<i64>,
+    source: Option<CodexSourceSummary>,
+    thread_source: Option<String>,
+    cwd: Option<String>,
+    model_provider: Option<String>,
+    agent_nickname: Option<String>,
+    message: Option<String>,
+    item: Option<CodexItemSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -353,6 +970,8 @@ fn parse_codex_reader<R: BufRead>(
     let mut unresolved_model_events = false;
 
     loop {
+        shrink_string_if_oversized(&mut line);
+        shrink_vec_if_oversized(&mut buffer);
         line.clear();
         let bytes_read = match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -370,11 +989,15 @@ fn parse_codex_reader<R: BufRead>(
         }
 
         let mut handled = false;
+        let mut entry_valid_json = false;
+        let mut entry_has_headless_key = false;
         buffer.clear();
         buffer.extend_from_slice(trimmed.as_bytes());
-        if let Ok(entry) = simd_json::from_slice::<CodexEntry>(&mut buffer) {
+        if let Ok(entry) = simd_json::from_slice::<CodexLineEntry>(&mut buffer) {
+            entry_valid_json = true;
+            entry_has_headless_key = entry.has_headless_top_level_key();
             if let Some(payload) = entry.payload {
-                let payload_model = extract_model(&payload);
+                let payload_model = extract_model_from_line_payload(&payload);
                 let is_token_count = entry.entry_type == "event_msg"
                     && payload.payload_type.as_deref() == Some("token_count");
                 let info_model = if is_token_count {
@@ -460,7 +1083,7 @@ fn parse_codex_reader<R: BufRead>(
                 }
 
                 if entry.entry_type == "session_meta" {
-                    if codex_source_is_exec(payload.source.as_ref()) {
+                    if payload.source.as_ref().is_some_and(|s| s.is_exec) {
                         state.session_is_headless = true;
                     }
                     if let Some(ref id) = payload.id {
@@ -470,7 +1093,12 @@ fn parse_codex_reader<R: BufRead>(
                         .forked_from_id
                         .as_deref()
                         .filter(|id| !id.is_empty())
-                        .or_else(|| forked_from_id_from_source(payload.source.as_ref()));
+                        .or_else(|| {
+                            payload
+                                .source
+                                .as_ref()
+                                .and_then(|s| s.parent_thread_id.as_deref())
+                        });
                     if let Some(forked_from_id) = forked_from_id {
                         let repeated_active_child_meta = !state
                             .forked_child_waiting_for_turn_context
@@ -568,9 +1196,12 @@ fn parse_codex_reader<R: BufRead>(
                 if entry.entry_type == "event_msg"
                     && payload.payload_type.as_deref() == Some("item_completed")
                 {
-                    if let Some(text) = payload.item.as_ref().and_then(codex_user_message_item_text)
+                    if let Some(text) = payload
+                        .item
+                        .as_ref()
+                        .and_then(|item| item.user_message_text.as_deref())
                     {
-                        if codex_message_is_human_turn(Some(&text)) {
+                        if codex_message_is_human_turn(Some(text)) {
                             state.pending_turn_start = true;
                         }
                     }
@@ -765,15 +1396,68 @@ fn parse_codex_reader<R: BufRead>(
             continue;
         }
 
-        if state.forked_child_waiting_for_turn_context {
-            let mut json_probe = trimmed.as_bytes().to_vec();
-            if simd_json::from_slice::<Value>(&mut json_probe).is_ok() {
+        // Fast path: `CodexLineEntry` already validated JSON syntax and proved
+        // no top-level headless key (`usage`, `model`, `model_name`, `data`,
+        // `result`, `response`) exists on this object (e.g. `response_item` or
+        // `event_msg` tool outputs). Skip both headless `Value` DOM parsing and
+        // the trailing JSON-validity probe.
+        if entry_valid_json && !entry_has_headless_key {
+            if state.forked_child_waiting_for_turn_context {
                 continue;
             }
+            if !pending_model_messages.is_empty() {
+                if let Some(model) = state.current_model.clone() {
+                    flush_pending_model_messages(
+                        &mut pending_model_messages,
+                        &mut messages,
+                        &mut fallback_timestamp_indices,
+                        &model,
+                    );
+                } else {
+                    flush_pending_model_messages_as_unknown(
+                        &mut pending_model_messages,
+                        &mut messages,
+                        &mut fallback_timestamp_indices,
+                        &mut unresolved_model_events,
+                    );
+                }
+            }
+            continue;
         }
 
-        let headless_message = parse_codex_headless_line(
+        if state.forked_child_waiting_for_turn_context {
+            if entry_valid_json {
+                continue;
+            }
+            buffer.clear();
+            buffer.extend_from_slice(trimmed.as_bytes());
+            if simd_json::from_slice::<Value>(&mut buffer).is_ok() {
+                continue;
+            }
+            if !pending_model_messages.is_empty() {
+                if let Some(model) = state.current_model.clone() {
+                    flush_pending_model_messages(
+                        &mut pending_model_messages,
+                        &mut messages,
+                        &mut fallback_timestamp_indices,
+                        &model,
+                    );
+                } else {
+                    flush_pending_model_messages_as_unknown(
+                        &mut pending_model_messages,
+                        &mut messages,
+                        &mut fallback_timestamp_indices,
+                        &mut unresolved_model_events,
+                    );
+                }
+            }
+            parse_succeeded = false;
+            continue;
+        }
+
+        let (valid_json, headless_message) = parse_codex_headless_line_with_status(
             trimmed,
+            &mut buffer,
             session_id,
             &mut state.current_model,
             fallback_timestamp,
@@ -811,10 +1495,8 @@ fn parse_codex_reader<R: BufRead>(
             continue;
         }
 
-        let mut json_probe = trimmed.as_bytes().to_vec();
-        if simd_json::from_slice::<Value>(&mut json_probe).is_err() {
+        if !valid_json && !entry_valid_json {
             parse_succeeded = false;
-            continue;
         }
     }
 
@@ -833,19 +1515,6 @@ fn parse_codex_reader<R: BufRead>(
         unresolved_model_events,
         state,
     }
-}
-
-fn codex_source_is_exec(source: Option<&Value>) -> bool {
-    source.and_then(Value::as_str) == Some("exec")
-}
-
-fn forked_from_id_from_source(source: Option<&Value>) -> Option<&str> {
-    source?
-        .get("subagent")?
-        .get("thread_spawn")?
-        .get("parent_thread_id")?
-        .as_str()
-        .filter(|id| !id.is_empty())
 }
 
 fn forked_child_turn_starts_own_session(state: &CodexParseState, turn_id: Option<&str>) -> bool {
@@ -1234,7 +1903,7 @@ impl<R: Read> Read for DecodeErrorFlag<R> {
     }
 }
 
-fn extract_model(payload: &CodexPayload) -> Option<String> {
+fn extract_model_from_line_payload(payload: &CodexLinePayload) -> Option<String> {
     payload
         .model_info
         .as_ref()
@@ -1260,23 +1929,30 @@ struct CodexHeadlessUsage {
     timestamp_ms: Option<i64>,
 }
 
-fn parse_codex_headless_line(
+#[allow(clippy::too_many_arguments)]
+fn parse_codex_headless_line_with_status(
     line: &str,
+    buffer: &mut Vec<u8>,
     session_id: &str,
     current_model: &mut Option<String>,
     fallback_timestamp: i64,
     session_provider: Option<&str>,
     session_agent: &Option<String>,
     session_is_headless: bool,
-) -> Option<(UnifiedMessage, bool)> {
-    let mut bytes = line.as_bytes().to_vec();
-    let value: Value = simd_json::from_slice(&mut bytes).ok()?;
+) -> (bool, Option<(UnifiedMessage, bool)>) {
+    buffer.clear();
+    buffer.extend_from_slice(line.as_bytes());
+    let Ok(value) = simd_json::from_slice::<Value>(buffer) else {
+        return (false, None);
+    };
 
     if let Some(model) = extract_model_from_value(&value) {
         *current_model = Some(model);
     }
 
-    let usage = extract_headless_usage(&value)?;
+    let Some(usage) = extract_headless_usage(&value) else {
+        return (true, None);
+    };
     let model = usage
         .model
         .or_else(|| current_model.clone())
@@ -1284,7 +1960,7 @@ fn parse_codex_headless_line(
     let timestamp = usage.timestamp_ms.unwrap_or(fallback_timestamp);
 
     if usage.input == 0 && usage.output == 0 && usage.cached == 0 {
-        return None;
+        return (true, None);
     }
 
     let provider = session_provider
@@ -1296,26 +1972,29 @@ fn parse_codex_headless_line(
         session_agent.clone()
     };
 
-    Some((
-        UnifiedMessage::new_with_agent(
-            "codex",
-            model,
-            provider,
-            session_id.to_string(),
-            timestamp,
-            TokenBreakdown {
-                input: usage.input.max(0),
-                output: usage.output.max(0),
-                cache_read: usage.cached.max(0),
-                cache_write: 0,
-                reasoning: 0,
-                cache_write_1h: 0,
-            },
-            0.0,
-            agent,
-        ),
-        usage.timestamp_ms.is_none(),
-    ))
+    (
+        true,
+        Some((
+            UnifiedMessage::new_with_agent(
+                "codex",
+                model,
+                provider,
+                session_id.to_string(),
+                timestamp,
+                TokenBreakdown {
+                    input: usage.input.max(0),
+                    output: usage.output.max(0),
+                    cache_read: usage.cached.max(0),
+                    cache_write: 0,
+                    reasoning: 0,
+                    cache_write_1h: 0,
+                },
+                0.0,
+                agent,
+            ),
+            usage.timestamp_ms.is_none(),
+        )),
+    )
 }
 
 fn extract_headless_usage(value: &Value) -> Option<CodexHeadlessUsage> {
@@ -1395,34 +2074,6 @@ const CODEX_SYSTEM_INJECTED_PREFIXES: [&str; 4] = [
     "<user_instructions>",
     "<task-notification>",
 ];
-
-/// Text of an `item_completed` payload's `item`, when that item is the human
-/// input Codex 0.145+ emits in place of a `user_message` event. `None` for
-/// every other item type, which is what keeps assistant messages, tool calls
-/// and reasoning items from being mistaken for a turn.
-///
-/// A `UserMessage` with no readable text yields `Some("")`, not `None`: an
-/// image-only prompt is still one human turn, and
-/// [`codex_message_is_human_turn`] maps `None` to "not a turn". Anything
-/// unexpected in `content` — absent, not an array, elements that are not
-/// objects or carry no `text` — contributes nothing and is never an error, so
-/// a shape we have not seen can only lose text, never reject the line.
-fn codex_user_message_item_text(item: &Value) -> Option<String> {
-    if item.get("type").and_then(Value::as_str) != Some("UserMessage") {
-        return None;
-    }
-    let text = item
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<String>()
-        })
-        .unwrap_or_default();
-    Some(text)
-}
 
 /// Returns true when a Codex human-input body represents real human input
 /// rather than system-injected context. Codex stores the body as a plain string
@@ -3604,5 +4255,69 @@ mod tests {
             2
         );
         assert_failed(parse_codex_file_incremental(&path, 1, state()));
+    }
+
+    #[test]
+    fn test_codex_zero_dom_fast_path_unicode_oversized_item_order_and_malformed() {
+        let mut oversized_buf = String::with_capacity(LINE_BUFFER_SHRINK_THRESHOLD + 64);
+        oversized_buf.push('x');
+        shrink_string_if_oversized(&mut oversized_buf);
+        assert!(oversized_buf.capacity() <= LINE_BUFFER_RETAINED_CAP);
+
+        let mut oversized_vec = Vec::with_capacity(LINE_BUFFER_SHRINK_THRESHOLD + 64);
+        oversized_vec.push(b'x');
+        shrink_vec_if_oversized(&mut oversized_vec);
+        assert!(oversized_vec.capacity() <= LINE_BUFFER_RETAINED_CAP);
+
+        let big_blob = "a".repeat(LINE_BUFFER_SHRINK_THRESHOLD + 4096);
+        let content = format!(
+            concat!(
+                // Unicode-escaped headless keys on a line that also carries `"type"`
+                r#"{{"type":"turn.completed","\u006dodel":"gpt-4o-mini","\u0075sage":{{"input_tokens":120,"cached_input_tokens":20,"output_tokens":30}}}}"#, "\n",
+                // Typeless headless usage line
+                r#"{{"model":"gpt-4o-mini","usage":{{"input_tokens":60,"output_tokens":15}}}}"#, "\n",
+                // Oversized > 1 MiB response_item with no headless keys (fast path)
+                r#"{{"type":"response_item","timestamp":"2026-10-01T10:00:00.000Z","payload":{{"type":"function_call_output","output":"{big}"}}}}"#, "\n",
+                // Oversized > 1 MiB non-UserMessage item_completed (skipped via IgnoredAny)
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:01.000Z","payload":{{"type":"item_completed","item":{{"type":"CommandExecution","output":"{big}"}}}}}}"#, "\n",
+                // item_completed UserMessage with `content` BEFORE `type`
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:02.000Z","payload":{{"type":"item_completed","item":{{"content":[{{"text":"hello "}},{{"text":"world"}}],"type":"UserMessage"}}}}}}"#, "\n",
+                // token_count after content-before-type UserMessage -> is_turn_start == true
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:03.000Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}}}}}"#, "\n",
+                // Non-object item and image-only UserMessage (no content)
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:04.000Z","payload":{{"type":"item_completed","item":42}}}}"#, "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:05.000Z","payload":{{"type":"item_completed","item":{{"type":"UserMessage"}}}}}}"#, "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-01T10:00:06.000Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":150,"cached_input_tokens":10,"output_tokens":30,"reasoning_output_tokens":0,"total_tokens":180}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}}}}}}"#, "\n"
+            ),
+            big = big_blob
+        );
+        let file = create_test_file(&content);
+        let parsed = parse_codex_file_incremental(file.path(), 0, CodexParseState::default());
+        assert!(parsed.parse_succeeded);
+        assert_eq!(parsed.messages.len(), 4);
+        // 1. Unicode-escaped headless line
+        assert_eq!(parsed.messages[0].model_id, "gpt-4o-mini");
+        assert_eq!(parsed.messages[0].tokens.input, 100);
+        assert_eq!(parsed.messages[0].tokens.cache_read, 20);
+        assert_eq!(parsed.messages[0].tokens.output, 30);
+        // 2. Typeless headless line
+        assert_eq!(parsed.messages[1].tokens.input, 60);
+        assert_eq!(parsed.messages[1].tokens.output, 15);
+        // 3. token_count after content-before-type UserMessage
+        assert!(parsed.messages[2].is_turn_start);
+        assert_eq!(parsed.messages[2].tokens.input, 90);
+        assert_eq!(parsed.messages[2].tokens.output, 20);
+        // 4. token_count after image-only UserMessage
+        assert!(parsed.messages[3].is_turn_start);
+        assert_eq!(parsed.messages[3].tokens.input, 50);
+        assert_eq!(parsed.messages[3].tokens.output, 10);
+
+        // Trailing malformed JSON must still mark parse_succeeded == false
+        let bad = format!("{content}{{not-valid-json\n");
+        let bad_file = create_test_file(&bad);
+        let bad_parsed =
+            parse_codex_file_incremental(bad_file.path(), 0, CodexParseState::default());
+        assert!(!bad_parsed.parse_succeeded);
+        assert_eq!(bad_parsed.messages.len(), 4);
     }
 }
