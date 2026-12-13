@@ -46,10 +46,12 @@
 
 use super::utils::open_readonly_sqlite;
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::message_cache::{FingerprintStatus, SourceFingerprint};
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -63,7 +65,83 @@ pub fn parse_antigravity_extension_file(path: &Path) -> Vec<UnifiedMessage> {
     parse_antigravity_db_file(path, "antigravity-extension")
 }
 
+/// Parsed result of one conversation database, kept for as long as the
+/// database and its `-wal` keep the same fingerprint.
+struct ParsedDb {
+    fingerprint: SourceFingerprint,
+    messages: Vec<UnifiedMessage>,
+}
+
+type ParsedDbMemo = HashMap<(PathBuf, &'static str), ParsedDb>;
+
+/// Every scan used to open every conversation database again. Opening a
+/// WAL-mode SQLite file creates its `-shm` (and the OS writes it out), so a
+/// machine with ~1,300 finished agy conversations wrote ~230 MB per 5 minutes
+/// just to re-read databases that had not changed. The memo skips the open
+/// while the fingerprint (size, mtime and samples of the db and its `-wal`)
+/// is unchanged; checking it only stats and samples the files.
+fn parsed_db_memo() -> &'static Mutex<ParsedDbMemo> {
+    static MEMO: OnceLock<Mutex<ParsedDbMemo>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
+    let key = (path.to_path_buf(), client);
+    let cached = parsed_db_memo()
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&key).map(|entry| entry.fingerprint.clone()));
+    match SourceFingerprint::check_sqlite_path(path, cached.as_ref()) {
+        Some(FingerprintStatus::Unchanged) => {
+            if let Some(messages) = parsed_db_memo()
+                .lock()
+                .ok()
+                .and_then(|memo| memo.get(&key).map(|entry| entry.messages.clone()))
+            {
+                return messages;
+            }
+            parse_antigravity_db_file_uncached(path, client)
+        }
+        Some(FingerprintStatus::Changed(fingerprint)) => {
+            let messages = parse_antigravity_db_file_uncached(path, client);
+            if let Ok(mut memo) = parsed_db_memo().lock() {
+                memo.insert(
+                    key,
+                    ParsedDb {
+                        fingerprint,
+                        messages: messages.clone(),
+                    },
+                );
+            }
+            messages
+        }
+        // The database (or a sidecar) could not be read: parse without caching
+        // and drop any stale entry so a later readable state reparses.
+        None => {
+            if let Ok(mut memo) = parsed_db_memo().lock() {
+                memo.remove(&key);
+            }
+            parse_antigravity_db_file_uncached(path, client)
+        }
+    }
+}
+
+/// Uncached parses per path, so parallel tests can count their own opens.
+#[cfg(test)]
+fn uncached_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_antigravity_db_file_uncached(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
+    #[cfg(test)]
+    {
+        *uncached_parse_counts()
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
     let Some(conn) = open_readonly_sqlite(path) else {
         return Vec::new();
     };
@@ -730,6 +808,107 @@ mod tests {
         assert_eq!(msg.tokens.output, i64::MAX);
         assert_eq!(msg.tokens.input, i64::MAX); // clamped, not negative
         assert!(msg.tokens.input >= 0 && msg.tokens.output >= 0);
+    }
+
+    fn uncached_parses_of(path: &Path) -> usize {
+        uncached_parse_counts()
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn write_minimal_conversation_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gen_metadata (idx integer, data blob, size integer);
+             CREATE TABLE trajectory_metadata_blob (id text, data blob);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+            params![build_gen_metadata()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+            params![build_trajectory_meta()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unchanged_database_is_not_reopened_on_the_next_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-unchanged.db");
+        write_minimal_conversation_db(&path);
+
+        let first = parse_antigravity_cli_file(&path);
+        let second = parse_antigravity_cli_file(&path);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            uncached_parses_of(&path),
+            1,
+            "second scan must reuse the memo"
+        );
+
+        // A real change to the database invalidates the memo.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        }
+        let _ = parse_antigravity_cli_file(&path);
+        assert_eq!(
+            uncached_parses_of(&path),
+            2,
+            "a changed database must be reparsed"
+        );
+        let _ = parse_antigravity_cli_file(&path);
+        assert_eq!(uncached_parses_of(&path), 2);
+    }
+
+    #[test]
+    fn wal_only_write_invalidates_the_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-wal.db");
+        write_minimal_conversation_db(&path);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+
+        let _ = parse_antigravity_cli_file(&path);
+        let before = uncached_parses_of(&path);
+        // The writer stays open, so this row lives only in `-wal`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        writer
+            .execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        let _ = parse_antigravity_cli_file(&path);
+        assert_eq!(
+            uncached_parses_of(&path),
+            before + 1,
+            "a -wal-only write must be reparsed"
+        );
+    }
+
+    #[test]
+    fn cli_and_extension_memos_do_not_share_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-client.db");
+        write_minimal_conversation_db(&path);
+        let cli = parse_antigravity_cli_file(&path);
+        let ext = parse_antigravity_extension_file(&path);
+        assert_eq!(cli[0].client, "antigravity-cli");
+        assert_eq!(ext[0].client, "antigravity-extension");
     }
 
     #[test]
