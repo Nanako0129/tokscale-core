@@ -1790,9 +1790,58 @@ impl SourceMessageCache {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
             return;
         }
-        self.read_namespace(&shard_root, identity, MAX_CACHE_SHARD_BYTES);
+        self.read_namespace_with_mode(
+            &shard_root,
+            identity,
+            MAX_CACHE_SHARD_BYTES,
+            ClaudeCheckpointLoad::Skip,
+        );
         drop(lock_file);
         self.prune_missing_files_in(Some(identity.namespace));
+    }
+
+    /// Loads and decodes a single Claude source's checkpoint on demand from
+    /// its shard on disk when lazy loading skipped checkpoint bytes. Only
+    /// decodes when the on-disk entry still matches `expected_fingerprint`.
+    pub(crate) fn load_claude_checkpoint_from_disk(
+        &self,
+        path: &Path,
+        expected_fingerprint: &SourceFingerprint,
+    ) -> Option<Cow<'static, crate::sessions::claudecode::ClaudeCheckpoint>> {
+        if !self.lazy {
+            return None;
+        }
+        let root = self.cache_root.as_deref()?;
+        let shard_root = root.join(CACHE_SHARD_DIRNAME);
+        let lock_path = root.join(CACHE_LOCK_FILENAME);
+        let lock_file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+        fs2::FileExt::lock_shared(&lock_file).ok()?;
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let target_key = CacheKey::new(identity, path);
+        let shard_key = target_key.shard();
+        let shard_file = shard_path(&shard_root, &shard_key);
+        let status = read_shard_with_limit_mode(
+            &shard_file,
+            identity,
+            MAX_CACHE_SHARD_BYTES,
+            ClaudeCheckpointLoad::LazyRaw,
+        );
+        drop(lock_file);
+        let ShardReadStatus::Loaded(entries) = status else {
+            return None;
+        };
+        entries
+            .into_iter()
+            .find(|entry| {
+                CacheKey::from_entry(entry) == target_key
+                    && entry.parser_version == identity.parser_version
+                    && entry.fingerprint == *expected_fingerprint
+            })
+            .and_then(|entry| {
+                entry
+                    .decode_claude_checkpoint()
+                    .map(|c| Cow::Owned(c.into_owned()))
+            })
     }
 
     /// Drops a lazy cache's clean entries for `identity`'s namespace once its
@@ -1967,6 +2016,21 @@ impl SourceMessageCache {
     /// [`Self::ensure_namespace_loaded`] so both admit exactly the same
     /// entries (current or migratable).
     fn read_namespace(&mut self, shard_root: &Path, identity: CacheIdentity, max_shard_bytes: u64) {
+        self.read_namespace_with_mode(
+            shard_root,
+            identity,
+            max_shard_bytes,
+            ClaudeCheckpointLoad::LazyRaw,
+        );
+    }
+
+    fn read_namespace_with_mode(
+        &mut self,
+        shard_root: &Path,
+        identity: CacheIdentity,
+        max_shard_bytes: u64,
+        checkpoint_load: ClaudeCheckpointLoad,
+    ) {
         let parser_dir = shard_root.join(identity.namespace);
         let read_dir = match fs::read_dir(&parser_dir) {
             Ok(read_dir) => read_dir,
@@ -1989,7 +2053,13 @@ impl SourceMessageCache {
                 namespace: identity.namespace.to_string(),
                 index,
             };
-            self.read_shard(&dir_entry.path(), shard_key, identity, max_shard_bytes);
+            self.read_shard_with_mode(
+                &dir_entry.path(),
+                shard_key,
+                identity,
+                max_shard_bytes,
+                checkpoint_load,
+            );
         }
         self.dirty |= !self.rewrite_shards.is_empty();
     }
@@ -2003,13 +2073,30 @@ impl SourceMessageCache {
         identity: CacheIdentity,
         max_shard_bytes: u64,
     ) {
+        self.read_shard_with_mode(
+            path,
+            shard_key,
+            identity,
+            max_shard_bytes,
+            ClaudeCheckpointLoad::LazyRaw,
+        );
+    }
+
+    fn read_shard_with_mode(
+        &mut self,
+        path: &Path,
+        shard_key: CacheShardKey,
+        identity: CacheIdentity,
+        max_shard_bytes: u64,
+        checkpoint_load: ClaudeCheckpointLoad,
+    ) {
         #[cfg(test)]
         SHARD_READS.with(|reads| {
             reads
                 .borrow_mut()
                 .push((identity.namespace, shard_key.index))
         });
-        match read_shard_with_limit(path, identity, max_shard_bytes) {
+        match read_shard_with_limit_mode(path, identity, max_shard_bytes, checkpoint_load) {
             ShardReadStatus::Loaded(entries) => {
                 for entry in entries {
                     let key = CacheKey::from_entry(&entry);
@@ -2053,6 +2140,30 @@ impl SourceMessageCache {
             entry.parser_namespace == identity.namespace
                 && entry.parser_version == identity.parser_version
         })
+    }
+
+    /// Removes and returns a clean, version-matching entry for single-use
+    /// streaming replay so the caller can move its messages without cloning.
+    /// Dirty entries are never removed (callers fall back to `get` + clone).
+    pub(crate) fn take_clean(
+        &mut self,
+        identity: CacheIdentity,
+        path: &Path,
+    ) -> Option<CachedSourceEntry> {
+        self.debug_assert_loaded(identity);
+        let key = CacheKey::new(identity, path);
+        self.debug_assert_listed(&key);
+        if self.dirty_keys.contains(&key) {
+            return None;
+        }
+        let matches = self.entries.get(&key).is_some_and(|entry| {
+            entry.parser_namespace == identity.namespace
+                && entry.parser_version == identity.parser_version
+        });
+        if !matches {
+            return None;
+        }
+        self.entries.remove(&key)
     }
 
     /// What retention may carry forward for `path`, including from an entry an
@@ -2622,9 +2733,19 @@ impl<'de> Deserialize<'de> for SkipByteSeq {
             {
                 Ok(SkipByteSeq)
             }
+
+            fn visit_borrowed_bytes<E>(self, _value: &'de [u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SkipByteSeq)
+            }
         }
 
-        deserializer.deserialize_seq(Visitor)
+        // bincode encodes Vec<u8> and &[u8] identically (length prefix + raw bytes),
+        // so deserialize_bytes advances the slice cursor in O(1) without calling
+        // next_element::<u8>() per byte.
+        deserializer.deserialize_bytes(Visitor)
     }
 }
 
@@ -8176,5 +8297,108 @@ mod tests {
             message.contains("not listed in load_for_sources"),
             "{message}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn take_clean_removes_clean_entry_and_never_removes_dirty_entry() {
+        let temp_home = TempDir::new().unwrap();
+        let prev_env = sandbox_cache_env(temp_home.path());
+        let source_dir = TempDir::new().unwrap();
+        let (cursor, cursor_path, _, _, _, _) = lazy_fixture(&source_dir);
+        let dirty_path = source_dir.path().join("cursor-dirty.csv");
+        std::fs::write(&dirty_path, b"dirty\n").unwrap();
+
+        let mut lazy = SourceMessageCache::open();
+        lazy.ensure_namespace_loaded(cursor);
+        lazy.insert(test_entry(cursor, &dirty_path, "dirty-session"));
+
+        // Clean entry is moved out without leaving a copy behind.
+        let taken = lazy
+            .take_clean(cursor, &cursor_path)
+            .expect("clean entry must be taken");
+        assert_eq!(taken.messages[0].session_id, "cursor-1");
+        assert!(lazy.get(cursor, &cursor_path).is_none());
+
+        // Dirty entry must never be removed by take_clean and must survive save_if_dirty.
+        assert!(lazy.take_clean(cursor, &dirty_path).is_none());
+        assert!(lazy.get(cursor, &dirty_path).is_some());
+
+        lazy.save_if_dirty();
+        let reloaded = SourceMessageCache::load();
+        assert!(reloaded.get(cursor, &dirty_path).is_some());
+        assert!(
+            reloaded.get(cursor, &cursor_path).is_some(),
+            "taking a clean entry from RAM must not delete it from disk"
+        );
+
+        restore_cache_env(prev_env);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn lazy_claude_load_skips_checkpoint_bytes_and_loads_on_demand_for_resume() {
+        let temp_home = TempDir::new().unwrap();
+        let prev_env = sandbox_cache_env(temp_home.path());
+        let source_dir = TempDir::new().unwrap();
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+        let (path_a, path_b) = write_sources_in_same_shard(&source_dir, claude);
+        std::fs::write(
+            &path_a,
+            r#"{"type":"assistant","timestamp":"2026-10-01T10:00:01.000Z","requestId":"req_a","message":{"id":"msg_a","model":"claude-sonnet-4-5","usage":{"input_tokens":5,"output_tokens":2}}}
+"#,
+        )
+        .unwrap();
+        let parsed_a = crate::sessions::claudecode::parse_claude_file_with_checkpoint(&path_a, None);
+        let fp_a = SourceFingerprint::from_path(&path_a).unwrap();
+        let entry_a = CachedSourceEntry::new(
+            claude,
+            &path_a,
+            fp_a.clone(),
+            parsed_a.messages.clone(),
+            Vec::new(),
+            None,
+        )
+        .with_claude_checkpoint(parsed_a.checkpoint.clone());
+        let entry_b = test_entry(claude, &path_b, "sibling-no-cp");
+
+        let mut seed = SourceMessageCache::load();
+        seed.insert(entry_a);
+        seed.insert(entry_b);
+        seed.save_if_dirty();
+
+        reset_claude_checkpoint_decode_call_count();
+        let mut lazy = SourceMessageCache::open();
+        lazy.ensure_namespace_loaded(claude);
+        assert_eq!(
+            claude_checkpoint_decode_call_count(),
+            0,
+            "lazy load must not decode checkpoints"
+        );
+        let loaded_a = lazy.get(claude, &path_a).expect("entry a loaded");
+        assert!(
+            loaded_a.claude_checkpoint.is_none(),
+            "lazy Claude load must skip checkpoint bytes in RAM"
+        );
+        assert_eq!(loaded_a.messages, parsed_a.messages);
+        let loaded_b = lazy.get(claude, &path_b).expect("sibling b loaded");
+        assert_eq!(loaded_b.messages[0].session_id, "sibling-no-cp");
+
+        // Mismatched fingerprint returns None without decoding.
+        let mut wrong_fp = fp_a.clone();
+        wrong_fp.size = wrong_fp.size.wrapping_add(1);
+        assert!(lazy
+            .load_claude_checkpoint_from_disk(&path_a, &wrong_fp)
+            .is_none());
+        assert_eq!(claude_checkpoint_decode_call_count(), 0);
+
+        // Matching fingerprint loads and decodes on demand (when checkpoints are enabled).
+        let on_demand = lazy.load_claude_checkpoint_from_disk(&path_a, &fp_a);
+        assert_eq!(on_demand.as_deref(), parsed_a.checkpoint.as_ref());
+        if parsed_a.checkpoint.is_some() {
+            assert_eq!(claude_checkpoint_decode_call_count(), 1);
+        }
+
+        restore_cache_env(prev_env);
     }
 }
