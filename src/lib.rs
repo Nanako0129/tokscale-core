@@ -1644,7 +1644,8 @@ fn parse_all_messages_with_pricing_with_env_strategy(
                     )
                 },
                 Some(&|path, entry, fingerprint| {
-                    resume_claude_source(path, entry, fingerprint, &claude_home).map(Into::into)
+                    resume_claude_source(path, entry, fingerprint, &claude_home, &source_cache)
+                        .map(Into::into)
                 }),
             )
         })
@@ -4228,11 +4229,14 @@ fn resume_claude_source(
     entry: &message_cache::CachedSourceEntry,
     fingerprint: &message_cache::SourceFingerprint,
     claude_home: &Path,
+    source_cache: &message_cache::SourceMessageCache,
 ) -> Option<sessions::claudecode::ClaudeParse> {
     if entry.fingerprint.related_files != fingerprint.related_files {
         return None;
     }
-    let checkpoint = entry.decode_claude_checkpoint()?;
+    let checkpoint = entry
+        .decode_claude_checkpoint()
+        .or_else(|| source_cache.load_claude_checkpoint_from_disk(path, &entry.fingerprint))?;
     let parsed = sessions::claudecode::resume_claude_file(
         path,
         Some(claude_home),
@@ -4309,7 +4313,7 @@ fn claude_stage_a(
     // transcript; an unchanged one with no messages has nothing to continue.
     let resumed = match (changed, &fingerprint, cached) {
         (true, Some(fingerprint), Some(entry)) => {
-            resume_claude_source(path, entry, fingerprint, claude_home)
+            resume_claude_source(path, entry, fingerprint, claude_home, source_cache)
         }
         _ => None,
     };
@@ -4696,6 +4700,47 @@ impl<'a> ScanPricingCache<'a> {
     }
 }
 
+fn duplicate_path_counts<'a>(paths: impl IntoIterator<Item = &'a Path>) -> HashMap<&'a Path, usize> {
+    let mut seen: HashSet<&'a Path> = HashSet::new();
+    let mut duplicates: HashMap<&'a Path, usize> = HashMap::new();
+    for path in paths {
+        if !seen.insert(path) {
+            *duplicates.entry(path).or_insert(1) += 1;
+        }
+    }
+    duplicates
+}
+
+fn can_take_clean_for_path(duplicates: &mut HashMap<&Path, usize>, path: &Path) -> bool {
+    if duplicates.is_empty() {
+        return true;
+    }
+    match duplicates.get_mut(path) {
+        Some(remaining) if *remaining > 1 => {
+            *remaining -= 1;
+            false
+        }
+        Some(_) => {
+            duplicates.remove(path);
+            true
+        }
+        None => true,
+    }
+}
+
+fn take_clean_if_last_use(
+    source_cache: &mut message_cache::SourceMessageCache,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+    duplicates: &mut HashMap<&Path, usize>,
+) -> Option<message_cache::CachedSourceEntry> {
+    if can_take_clean_for_path(duplicates, path) {
+        source_cache.take_clean(identity, path)
+    } else {
+        None
+    }
+}
+
 fn check_cache_entry<'a, F>(
     source_cache: &'a message_cache::SourceMessageCache,
     identity: message_cache::CacheIdentity,
@@ -4858,12 +4903,53 @@ fn run_simple_lane(
     // Per-lane dedup set: persists across this client's files, never
     // shared with other clients (see the note above the trae buffer).
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut duplicates = duplicate_path_counts(paths.iter().map(PathBuf::as_path));
     // Separate paths into cache-hit (emit immediately) vs cache-miss (par-parse).
     let mut miss_paths: Vec<(&PathBuf, Option<message_cache::SourceFingerprint>)> = Vec::new();
     for path in paths {
         source_cache.ensure_namespace_loaded(identity);
-        match check_cache_entry(source_cache, identity, path, true, check_fn) {
-            Ok(cached) => {
+        let hit = match check_cache_entry(source_cache, identity, path, true, check_fn) {
+            Ok(_) => true,
+            Err(fp) => {
+                // Consume a duplicate-path visit counter even on miss so any
+                // later occurrence sees the true remaining count.
+                let _ = can_take_clean_for_path(&mut duplicates, path);
+                miss_paths.push((path, fp));
+                false
+            }
+        };
+        if hit {
+            if let Some(cached) =
+                take_clean_if_last_use(source_cache, identity, path, &mut duplicates)
+            {
+                for mut m in cached.messages {
+                    if !passes_client(&m) {
+                        continue;
+                    }
+                    let keep = m
+                        .dedup_key
+                        .as_ref()
+                        .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
+                    if !keep || !policy.keeps_timestamp(m.timestamp) {
+                        continue;
+                    }
+                    if policy.date_bounds.is_active()
+                        && !policy.date_bounds.matches(date_cache.date_for(m.timestamp))
+                    {
+                        continue;
+                    }
+                    if policy.need_date {
+                        date_cache.refresh_date(&mut m);
+                    }
+                    pricing_cache.reprice_lane_message(&mut m, guard_cost);
+                    if filter(&m) {
+                        sink(&m);
+                    }
+                }
+            } else {
+                let cached = source_cache
+                    .get(identity, path)
+                    .expect("verified cache hit remains present when not taken");
                 for msg in cached.messages.iter() {
                     if !passes_client(msg) {
                         continue;
@@ -4889,9 +4975,6 @@ fn run_simple_lane(
                         sink(&m);
                     }
                 }
-            }
-            Err(fp) => {
-                miss_paths.push((path, fp));
             }
         }
     }
@@ -5106,7 +5189,9 @@ fn scan_messages_streaming_inner(
     // entirely in the serial stage B below: stage A stays a pure function of
     // one path and touches no shared state.
     let mut deferred_retained: Vec<UnifiedMessage> = Vec::new();
-    for chunk in scan_result.get(ClientId::Claude).chunks(PARSE_BATCH_SIZE) {
+    let claude_paths = scan_result.get(ClientId::Claude);
+    let mut claude_duplicates = duplicate_path_counts(claude_paths.iter().map(PathBuf::as_path));
+    for chunk in claude_paths.chunks(PARSE_BATCH_SIZE) {
         source_cache.ensure_namespace_loaded(claude_identity);
         let stage_a: Vec<ClaudeStageA> = chunk
             .par_iter()
@@ -5115,45 +5200,86 @@ fn scan_messages_streaming_inner(
         for (path, outcome) in chunk.iter().zip(stage_a) {
             match outcome {
                 ClaudeStageA::Hit => {
-                    let cached = source_cache.get(claude_identity, path).expect(
-                        "stage A verified a cache hit for this path under the same cache snapshot",
-                    );
                     // Reconstructed from persisted provenance
                     // (`cached.retained_keys`) so a cache hit still defers a
                     // retained message behind every live Claude message across
                     // every file, exactly like the fresh parse below — see
                     // RET-CLAUDE-001.
-                    for msg in cached.messages.iter() {
-                        if !passes_client(msg) {
-                            continue;
+                    if let Some(cached) = take_clean_if_last_use(
+                        &mut source_cache,
+                        claude_identity,
+                        path,
+                        &mut claude_duplicates,
+                    ) {
+                        let retained_keys = cached.retained_keys;
+                        for mut m in cached.messages {
+                            if !passes_client(&m) {
+                                continue;
+                            }
+                            let is_retained = m
+                                .dedup_key
+                                .as_ref()
+                                .is_some_and(|k| retained_keys.contains(k));
+                            if is_retained {
+                                deferred_retained.push(m);
+                                continue;
+                            }
+                            let keep = m.dedup_key.as_ref().is_none_or(|k| {
+                                k.is_empty() || dedup_gate_passes(k, &mut claude_seen)
+                            });
+                            if !keep || !policy.keeps_timestamp(m.timestamp) {
+                                continue;
+                            }
+                            if policy.date_bounds.is_active()
+                                && !policy.date_bounds.matches(date_cache.date_for(m.timestamp))
+                            {
+                                continue;
+                            }
+                            if policy.need_date {
+                                date_cache.refresh_date(&mut m);
+                            }
+                            pricing_cache.apply_pricing_if_available(&mut m);
+                            if filter(&m) {
+                                sink(&m);
+                            }
                         }
-                        let is_retained = msg
-                            .dedup_key
-                            .as_ref()
-                            .is_some_and(|k| cached.retained_keys.contains(k));
-                        if is_retained {
-                            deferred_retained.push(msg.clone());
-                            continue;
-                        }
-                        let keep = msg
-                            .dedup_key
-                            .as_ref()
-                            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
-                        if !keep || !policy.keeps_timestamp(msg.timestamp) {
-                            continue;
-                        }
-                        if policy.date_bounds.is_active()
-                            && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
-                        {
-                            continue;
-                        }
-                        let mut m = msg.clone();
-                        if policy.need_date {
-                            date_cache.refresh_date(&mut m);
-                        }
-                        pricing_cache.apply_pricing_if_available(&mut m);
-                        if filter(&m) {
-                            sink(&m);
+                    } else {
+                        let cached = source_cache.get(claude_identity, path).expect(
+                            "stage A verified a cache hit for this path under the same cache snapshot",
+                        );
+                        for msg in cached.messages.iter() {
+                            if !passes_client(msg) {
+                                continue;
+                            }
+                            let is_retained = msg
+                                .dedup_key
+                                .as_ref()
+                                .is_some_and(|k| cached.retained_keys.contains(k));
+                            if is_retained {
+                                deferred_retained.push(msg.clone());
+                                continue;
+                            }
+                            let keep = msg.dedup_key.as_ref().is_none_or(|k| {
+                                k.is_empty() || dedup_gate_passes(k, &mut claude_seen)
+                            });
+                            if !keep || !policy.keeps_timestamp(msg.timestamp) {
+                                continue;
+                            }
+                            if policy.date_bounds.is_active()
+                                && !policy
+                                    .date_bounds
+                                    .matches(date_cache.date_for(msg.timestamp))
+                            {
+                                continue;
+                            }
+                            let mut m = msg.clone();
+                            if policy.need_date {
+                                date_cache.refresh_date(&mut m);
+                            }
+                            pricing_cache.apply_pricing_if_available(&mut m);
+                            if filter(&m) {
+                                sink(&m);
+                            }
                         }
                     }
                 }
@@ -5163,6 +5289,7 @@ fn scan_messages_streaming_inner(
                     checkpoint,
                     cacheable,
                 } => {
+                    let _ = can_take_clean_for_path(&mut claude_duplicates, path);
                     let mut retained_keys: HashSet<String> = HashSet::new();
                     // A truncated parse is neither retained against nor cached
                     // (the materialized lane does the same).
@@ -5259,7 +5386,9 @@ fn scan_messages_streaming_inner(
     // ---- Codex JSONL (batched: parallel stage A, serial stage B) ----
     let codex_identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
     let mut codex_seen: HashSet<String> = HashSet::new();
-    for chunk in scan_result.get(ClientId::Codex).chunks(PARSE_BATCH_SIZE) {
+    let codex_paths = scan_result.get(ClientId::Codex);
+    let mut codex_duplicates = duplicate_path_counts(codex_paths.iter().map(PathBuf::as_path));
+    for chunk in codex_paths.chunks(PARSE_BATCH_SIZE) {
         source_cache.ensure_namespace_loaded(codex_identity);
         let stage_a: Vec<CodexStageA> = chunk
             .par_iter()
@@ -5268,45 +5397,88 @@ fn scan_messages_streaming_inner(
         for (path, outcome) in chunk.iter().zip(stage_a) {
             let raw = match outcome {
                 CodexStageA::Hit => {
-                    let cached = source_cache.get(codex_identity, path).expect(
-                        "stage A verified a cache hit for this path under the same cache snapshot",
-                    );
                     let is_headless = is_headless_path(path, &headless_roots);
                     let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
-                    for (index, msg) in cached.messages.iter().enumerate() {
-                        if !passes_client(msg) {
-                            continue;
+                    if let Some(cached) = take_clean_if_last_use(
+                        &mut source_cache,
+                        codex_identity,
+                        path,
+                        &mut codex_duplicates,
+                    ) {
+                        let fallback_timestamp_indices = cached.fallback_timestamp_indices;
+                        for (index, mut m) in cached.messages.into_iter().enumerate() {
+                            if !passes_client(&m) {
+                                continue;
+                            }
+                            let keep = m.dedup_key.as_ref().is_none_or(|key| {
+                                key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
+                            });
+                            let effective_ts = if fallback_timestamp_indices.contains(&index) {
+                                fallback_timestamp
+                            } else {
+                                m.timestamp
+                            };
+                            if !keep || !policy.keeps_timestamp(effective_ts) {
+                                continue;
+                            }
+                            if policy.date_bounds.is_active()
+                                && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
+                            {
+                                continue;
+                            }
+                            m.timestamp = effective_ts;
+                            if policy.need_date {
+                                date_cache.assign_date(&mut m, effective_ts);
+                            }
+                            pricing_cache.apply_pricing_if_available(&mut m);
+                            apply_headless_agent(&mut m, is_headless);
+                            if filter(&m) {
+                                sink(&m);
+                            }
                         }
-                        let keep = msg.dedup_key.as_ref().is_none_or(|key| {
-                            key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
-                        });
-                        let effective_ts = if cached.fallback_timestamp_indices.contains(&index) {
-                            fallback_timestamp
-                        } else {
-                            msg.timestamp
-                        };
-                        if !keep || !policy.keeps_timestamp(effective_ts) {
-                            continue;
-                        }
-                        if policy.date_bounds.is_active()
-                            && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
-                        {
-                            continue;
-                        }
-                        let mut m = msg.clone();
-                        m.timestamp = effective_ts;
-                        if policy.need_date {
-                            date_cache.assign_date(&mut m, effective_ts);
-                        }
-                        pricing_cache.apply_pricing_if_available(&mut m);
-                        apply_headless_agent(&mut m, is_headless);
-                        if filter(&m) {
-                            sink(&m);
+                    } else {
+                        let cached = source_cache.get(codex_identity, path).expect(
+                            "stage A verified a cache hit for this path under the same cache snapshot",
+                        );
+                        for (index, msg) in cached.messages.iter().enumerate() {
+                            if !passes_client(msg) {
+                                continue;
+                            }
+                            let keep = msg.dedup_key.as_ref().is_none_or(|key| {
+                                key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
+                            });
+                            let effective_ts = if cached.fallback_timestamp_indices.contains(&index)
+                            {
+                                fallback_timestamp
+                            } else {
+                                msg.timestamp
+                            };
+                            if !keep || !policy.keeps_timestamp(effective_ts) {
+                                continue;
+                            }
+                            if policy.date_bounds.is_active()
+                                && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
+                            {
+                                continue;
+                            }
+                            let mut m = msg.clone();
+                            m.timestamp = effective_ts;
+                            if policy.need_date {
+                                date_cache.assign_date(&mut m, effective_ts);
+                            }
+                            pricing_cache.apply_pricing_if_available(&mut m);
+                            apply_headless_agent(&mut m, is_headless);
+                            if filter(&m) {
+                                sink(&m);
+                            }
                         }
                     }
                     continue;
                 }
-                CodexStageA::Parsed(raw) => raw,
+                CodexStageA::Parsed(raw) => {
+                    let _ = can_take_clean_for_path(&mut codex_duplicates, path);
+                    raw
+                }
             };
             if let Some(entry) = raw.cache_entry {
                 source_cache.insert(entry);
@@ -5417,6 +5589,13 @@ fn scan_messages_streaming_inner(
         {
             source_cache.ensure_namespace_loaded(copilot_identity);
         }
+        let mut copilot_duplicates = duplicate_path_counts(
+            otel_paths
+                .iter()
+                .chain(state_paths.iter())
+                .chain(scan_result.copilot_desktop_db.iter())
+                .map(PathBuf::as_path),
+        );
         let mut load_copilot_files = |paths: &[PathBuf],
                                       parse: fn(&Path) -> Vec<UnifiedMessage>|
          -> Vec<UnifiedMessage> {
@@ -5426,19 +5605,36 @@ fn scan_messages_streaming_inner(
                 Vec::new();
 
             for (index, path) in paths.iter().enumerate() {
-                match check_cache_entry(
+                let hit = match check_cache_entry(
                     &source_cache,
                     copilot_identity,
                     path,
                     true,
                     message_cache::SourceFingerprint::check_path_samples_only,
                 ) {
-                    Ok(cached) => {
-                        raw_by_path[index] = Some(cached.messages.clone());
-                    }
+                    Ok(_) => true,
                     Err(fp) => {
+                        let _ = can_take_clean_for_path(&mut copilot_duplicates, path);
                         miss_paths.push((index, path, fp));
+                        false
                     }
+                };
+                if hit {
+                    let messages = if let Some(cached) = take_clean_if_last_use(
+                        &mut source_cache,
+                        copilot_identity,
+                        path,
+                        &mut copilot_duplicates,
+                    ) {
+                        cached.messages
+                    } else {
+                        source_cache
+                            .get(copilot_identity, path)
+                            .expect("verified cache hit remains present")
+                            .messages
+                            .clone()
+                    };
+                    raw_by_path[index] = Some(messages);
                 }
             }
 
@@ -5477,15 +5673,33 @@ fn scan_messages_streaming_inner(
             .copilot_desktop_db
             .as_ref()
             .map(|db_path| {
-                match check_cache_entry(
+                let check = check_cache_entry(
                     &source_cache,
                     copilot_identity,
                     db_path,
                     true,
                     message_cache::SourceFingerprint::check_copilot_desktop_path_samples_only,
-                ) {
-                    Ok(cached) => cached.messages.clone(),
+                )
+                .map(|_| ());
+                match check {
+                    Ok(()) => {
+                        if let Some(cached) = take_clean_if_last_use(
+                            &mut source_cache,
+                            copilot_identity,
+                            db_path,
+                            &mut copilot_duplicates,
+                        ) {
+                            cached.messages
+                        } else {
+                            source_cache
+                                .get(copilot_identity, db_path)
+                                .expect("verified cache hit remains present")
+                                .messages
+                                .clone()
+                        }
+                    }
                     Err(fingerprint) => {
+                        let _ = can_take_clean_for_path(&mut copilot_duplicates, db_path);
                         let messages = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
                         if !messages.is_empty() {
                             if let Some(fingerprint) = fingerprint {
@@ -5605,21 +5819,39 @@ fn scan_messages_streaming_inner(
             (0..grok_paths.len()).map(|_| None).collect();
         let mut miss_paths: Vec<(usize, &PathBuf, Option<message_cache::SourceFingerprint>)> =
             Vec::new();
+        let mut grok_duplicates = duplicate_path_counts(grok_paths.iter().map(PathBuf::as_path));
 
         for (index, path) in grok_paths.iter().enumerate() {
-            match check_cache_entry(
+            let hit = match check_cache_entry(
                 &source_cache,
                 grok_identity,
                 path,
                 true,
                 message_cache::SourceFingerprint::check_grok_path_samples_only,
             ) {
-                Ok(cached) => {
-                    raw_by_path[index] = Some(cached.messages.clone());
-                }
+                Ok(_) => true,
                 Err(fp) => {
+                    let _ = can_take_clean_for_path(&mut grok_duplicates, path);
                     miss_paths.push((index, path, fp));
+                    false
                 }
+            };
+            if hit {
+                let messages = if let Some(cached) = take_clean_if_last_use(
+                    &mut source_cache,
+                    grok_identity,
+                    path,
+                    &mut grok_duplicates,
+                ) {
+                    cached.messages
+                } else {
+                    source_cache
+                        .get(grok_identity, path)
+                        .expect("verified cache hit remains present")
+                        .messages
+                        .clone()
+                };
+                raw_by_path[index] = Some(messages);
             }
         }
 
@@ -5728,21 +5960,39 @@ fn scan_messages_streaming_inner(
             (0..kiro_paths.len()).map(|_| None).collect();
         let mut miss_paths: Vec<(usize, &PathBuf, Option<message_cache::SourceFingerprint>)> =
             Vec::new();
+        let mut kiro_duplicates = duplicate_path_counts(kiro_paths.iter().map(PathBuf::as_path));
 
         for (index, path) in kiro_paths.iter().enumerate() {
-            match check_cache_entry(
+            let hit = match check_cache_entry(
                 &source_cache,
                 kiro_identity,
                 path,
                 true,
                 message_cache::SourceFingerprint::check_kiro_path_samples_only,
             ) {
-                Ok(cached) => {
-                    raw_by_path[index] = Some(cached.messages.clone());
-                }
+                Ok(_) => true,
                 Err(fp) => {
+                    let _ = can_take_clean_for_path(&mut kiro_duplicates, path);
                     miss_paths.push((index, path, fp));
+                    false
                 }
+            };
+            if hit {
+                let messages = if let Some(cached) = take_clean_if_last_use(
+                    &mut source_cache,
+                    kiro_identity,
+                    path,
+                    &mut kiro_duplicates,
+                ) {
+                    cached.messages
+                } else {
+                    source_cache
+                        .get(kiro_identity, path)
+                        .expect("verified cache hit remains present")
+                        .messages
+                        .clone()
+                };
+                raw_by_path[index] = Some(messages);
             }
         }
 
@@ -5817,16 +6067,60 @@ fn scan_messages_streaming_inner(
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut gemini_miss_paths: Vec<(&PathBuf, Option<message_cache::SourceFingerprint>)> =
             Vec::new();
-        for path in scan_result.get(ClientId::Gemini) {
+        let gemini_paths = scan_result.get(ClientId::Gemini);
+        let mut gemini_duplicates =
+            duplicate_path_counts(gemini_paths.iter().map(PathBuf::as_path));
+        for path in gemini_paths {
             source_cache.ensure_namespace_loaded(gemini_identity);
-            match check_cache_entry(
+            let hit = match check_cache_entry(
                 &source_cache,
                 gemini_identity,
                 path,
                 true,
                 message_cache::SourceFingerprint::check_path_samples_only,
             ) {
-                Ok(cached) => {
+                Ok(_) => true,
+                Err(fp) => {
+                    let _ = can_take_clean_for_path(&mut gemini_duplicates, path);
+                    gemini_miss_paths.push((path, fp));
+                    false
+                }
+            };
+            if hit {
+                if let Some(cached) = take_clean_if_last_use(
+                    &mut source_cache,
+                    gemini_identity,
+                    path,
+                    &mut gemini_duplicates,
+                ) {
+                    for mut m in cached.messages {
+                        if !passes_client(&m) {
+                            continue;
+                        }
+                        let keep = m
+                            .dedup_key
+                            .as_ref()
+                            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut seen_keys));
+                        if !keep || !policy.keeps_timestamp(m.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(m.timestamp))
+                        {
+                            continue;
+                        }
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
+                            sink(&m);
+                        }
+                    }
+                } else {
+                    let cached = source_cache
+                        .get(gemini_identity, path)
+                        .expect("verified cache hit remains present");
                     for msg in cached.messages.iter() {
                         if !passes_client(msg) {
                             continue;
@@ -5852,9 +6146,6 @@ fn scan_messages_streaming_inner(
                             sink(&m);
                         }
                     }
-                }
-                Err(fp) => {
-                    gemini_miss_paths.push((path, fp));
                 }
             }
         }
@@ -6013,44 +6304,77 @@ fn scan_messages_streaming_inner(
         }
     }
 
-    // ---- Zed SQLite (cache-aware reference-iterate) ----
-    for db_path in scan_result.zed_db_paths() {
+    // ---- Zed SQLite (cache-aware zero-clone replay) ----
+    let zed_db_paths = scan_result.zed_db_paths();
+    let mut zed_duplicates = duplicate_path_counts(zed_db_paths.iter().map(PathBuf::as_path));
+    for db_path in &zed_db_paths {
         let zed_identity = message_cache::CacheIdentity::for_client(ClientId::Zed);
         source_cache.ensure_namespace_loaded(zed_identity);
-        match check_cache_entry(
+        let check = check_cache_entry(
             &source_cache,
             zed_identity,
-            &db_path,
+            db_path,
             false,
             message_cache::SourceFingerprint::check_sqlite_path,
-        ) {
-            Ok(cached) => {
-                for msg in cached.messages.iter() {
-                    if !passes_client(msg) || !policy.keeps_timestamp(msg.timestamp) {
-                        continue;
+        )
+        .map(|_| ());
+        match check {
+            Ok(()) => {
+                if let Some(cached) = take_clean_if_last_use(
+                    &mut source_cache,
+                    zed_identity,
+                    db_path,
+                    &mut zed_duplicates,
+                ) {
+                    for mut m in cached.messages {
+                        if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(m.timestamp))
+                        {
+                            continue;
+                        }
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
+                            sink(&m);
+                        }
                     }
-                    if policy.date_bounds.is_active()
-                        && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
-                    {
-                        continue;
-                    }
-                    let mut m = msg.clone();
-                    if policy.need_date {
-                        date_cache.refresh_date(&mut m);
-                    }
-                    pricing_cache.apply_pricing_if_available(&mut m);
-                    if filter(&m) {
-                        sink(&m);
+                } else {
+                    let cached = source_cache
+                        .get(zed_identity, db_path)
+                        .expect("verified cache hit remains present");
+                    for msg in cached.messages.iter() {
+                        if !passes_client(msg) || !policy.keeps_timestamp(msg.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                        {
+                            continue;
+                        }
+                        let mut m = msg.clone();
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        if filter(&m) {
+                            sink(&m);
+                        }
                     }
                 }
             }
             Err(fp) => {
-                let messages = sessions::zed::parse_zed_sqlite(&db_path);
+                let _ = can_take_clean_for_path(&mut zed_duplicates, db_path);
+                let messages = sessions::zed::parse_zed_sqlite(db_path);
                 if !messages.is_empty() {
                     if let Some(fingerprint) = fp {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             zed_identity,
-                            &db_path,
+                            db_path,
                             fingerprint,
                             messages.clone(),
                             Vec::new(),
@@ -6149,34 +6473,63 @@ fn scan_messages_streaming_inner(
     {
         let synthetic_identity = message_cache::CacheIdentity::synthetic();
         source_cache.ensure_namespace_loaded(synthetic_identity);
-        match check_cache_entry(
+        let check = check_cache_entry(
             &source_cache,
             synthetic_identity,
             db_path,
             false,
             message_cache::SourceFingerprint::check_sqlite_path,
-        ) {
-            Ok(cached) => {
-                for msg in cached.messages.iter() {
-                    if !policy.keeps_timestamp(msg.timestamp) {
-                        continue;
+        )
+        .map(|_| ());
+        match check {
+            Ok(()) => {
+                if let Some(cached) = source_cache.take_clean(synthetic_identity, db_path) {
+                    for mut m in cached.messages {
+                        if !policy.keeps_timestamp(m.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(m.timestamp))
+                        {
+                            continue;
+                        }
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        sessions::synthetic::normalize_synthetic_gateway_fields(
+                            &mut m.model_id,
+                            &mut m.provider_id,
+                        );
+                        if passes_client(&m) && filter(&m) {
+                            sink(&m);
+                        }
                     }
-                    if policy.date_bounds.is_active()
-                        && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
-                    {
-                        continue;
-                    }
-                    let mut m = msg.clone();
-                    if policy.need_date {
-                        date_cache.refresh_date(&mut m);
-                    }
-                    pricing_cache.apply_pricing_if_available(&mut m);
-                    sessions::synthetic::normalize_synthetic_gateway_fields(
-                        &mut m.model_id,
-                        &mut m.provider_id,
-                    );
-                    if passes_client(&m) && filter(&m) {
-                        sink(&m);
+                } else {
+                    let cached = source_cache
+                        .get(synthetic_identity, db_path)
+                        .expect("verified cache hit remains present");
+                    for msg in cached.messages.iter() {
+                        if !policy.keeps_timestamp(msg.timestamp) {
+                            continue;
+                        }
+                        if policy.date_bounds.is_active()
+                            && !policy.date_bounds.matches(date_cache.date_for(msg.timestamp))
+                        {
+                            continue;
+                        }
+                        let mut m = msg.clone();
+                        if policy.need_date {
+                            date_cache.refresh_date(&mut m);
+                        }
+                        pricing_cache.apply_pricing_if_available(&mut m);
+                        sessions::synthetic::normalize_synthetic_gateway_fields(
+                            &mut m.model_id,
+                            &mut m.provider_id,
+                        );
+                        if passes_client(&m) && filter(&m) {
+                            sink(&m);
+                        }
                     }
                 }
             }
@@ -28561,5 +28914,50 @@ mod tests {
             .collect();
         assert_eq!(claude.len(), 2, "turn A must be retained: {after:?}");
         assert_eq!(claude.iter().sum::<i64>(), 150 + 260);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_streaming_duplicate_path_guard_preserves_cache_hit_until_last_use() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = lazy_cache_env(cache_home.path());
+        write_lazy_cache_fixture(source_home.path());
+        streamed_rows(source_home.path(), &[]);
+        // Use the exact paths the scanner discovered so cache keys match on Windows.
+        let scanned = scanner::scan_all_clients(source_home.path().to_str().unwrap(), &[]);
+        let transcript = scanned.get(ClientId::Claude)[0].clone();
+        let codex_one = scanned.get(ClientId::Codex)[0].clone();
+
+        // Direct unit check on duplicate_path_counts + take_clean_if_last_use:
+        // a duplicated path borrows on its first visit and only takes on its last.
+        let dup_paths = [transcript.clone(), codex_one.clone(), transcript.clone()];
+        let mut duplicates = super::duplicate_path_counts(dup_paths.iter().map(PathBuf::as_path));
+        let claude = message_cache::CacheIdentity::for_client(ClientId::Claude);
+        let mut cache = message_cache::SourceMessageCache::open();
+        cache.ensure_namespace_loaded(claude);
+
+        assert!(
+            super::take_clean_if_last_use(&mut cache, claude, &transcript, &mut duplicates)
+                .is_none(),
+            "first visit of a duplicated path must not remove the cached entry"
+        );
+        assert!(
+            cache.get(claude, &transcript).is_some(),
+            "entry must remain cached for the second visit"
+        );
+        let taken = super::take_clean_if_last_use(&mut cache, claude, &transcript, &mut duplicates)
+            .expect("final visit of a duplicated path must take cleanly");
+        assert!(!taken.messages.is_empty());
+        assert!(cache.get(claude, &transcript).is_none());
+
+        // Single-use path takes immediately on its only visit.
+        let codex = message_cache::CacheIdentity::for_client(ClientId::Codex);
+        cache.ensure_namespace_loaded(codex);
+        let taken_codex =
+            super::take_clean_if_last_use(&mut cache, codex, &codex_one, &mut duplicates)
+                .expect("unique path must take cleanly on first visit");
+        assert!(!taken_codex.messages.is_empty());
+        assert!(cache.get(codex, &codex_one).is_none());
     }
 }
