@@ -28922,7 +28922,14 @@ mod tests {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
         let _env = lazy_cache_env(cache_home.path());
-        let (transcript, codex_one) = write_lazy_cache_fixture(source_home.path());
+        let (_, codex_one) = write_lazy_cache_fixture(source_home.path());
+        // Use native path separators matching walkdir/scanner output on Windows.
+        let transcript = source_home
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("lazy")
+            .join("session-lazy.jsonl");
         streamed_rows(source_home.path(), &[]);
 
         // Direct unit check on duplicate_path_counts + take_clean_if_last_use:
