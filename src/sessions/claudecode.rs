@@ -19,6 +19,57 @@ use std::path::{Path, PathBuf};
 
 type ParentSubagentTypeCache = HashMap<PathBuf, HashMap<String, String>>;
 
+/// Shrink reusable per-file JSONL line buffers after processing any line larger
+/// than 1 MiB so one giant tool output does not pin multi-megabyte capacity for
+/// the rest of the file.
+const LINE_BUFFER_SHRINK_THRESHOLD: usize = 1024 * 1024;
+const LINE_BUFFER_RETAINED_CAP: usize = 64 * 1024;
+
+fn shrink_vec_if_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > LINE_BUFFER_SHRINK_THRESHOLD {
+        buf.clear();
+        buf.shrink_to(LINE_BUFFER_RETAINED_CAP);
+    }
+}
+
+/// Lossless byte-level pre-filter for Claude JSONL lines once `sidechain_detected`
+/// is already established. Any line that can change parser state or emit usage
+/// must contain one of these JSON string markers (or a `\u` escape that could
+/// spell one). Lines like `progress`, `file-history-snapshot`, `system`, and
+/// `queue-operation` without these markers are skipped before `simd_json`.
+fn claude_line_may_carry_usage_or_turn(trimmed: &str) -> bool {
+    trimmed.contains("\"assistant\"")
+        || trimmed.contains("\"user\"")
+        || trimmed.contains("\"tool_result\"")
+        || trimmed.contains("\"message_start\"")
+        || trimmed.contains("\"message_delta\"")
+        || trimmed.contains("\"message_stop\"")
+        || trimmed.contains("\"usage\"")
+        || trimmed.contains("\\u")
+}
+
+/// Lossless pre-filter for `process_claude_headless_line`: headless lines either
+/// carry a stream event (`message_start`/`message_delta`/`message_stop`) or a
+/// `usage` object.
+fn claude_line_may_be_headless(trimmed: &str) -> bool {
+    trimmed.contains("\"message_start\"")
+        || trimmed.contains("\"message_delta\"")
+        || trimmed.contains("\"message_stop\"")
+        || trimmed.contains("\"usage\"")
+        || trimmed.contains("\\u")
+}
+
+/// Lossless pre-filter for `extract_claude_tool_result_message` when
+/// `allow_char_estimate == false`: explicit tool-result token counts only read
+/// `input_tokens`, `token_count`, `tokens`, or `usage`.
+fn claude_line_may_carry_explicit_tool_tokens(trimmed: &str) -> bool {
+    trimmed.contains("\"input_tokens\"")
+        || trimmed.contains("\"token_count\"")
+        || trimmed.contains("\"tokens\"")
+        || trimmed.contains("\"usage\"")
+        || trimmed.contains("\\u")
+}
+
 /// Claude Code entry structure (from JSONL files)
 #[derive(Debug, Deserialize)]
 pub struct ClaudeEntry {
@@ -1069,6 +1120,8 @@ fn parse_claude_lines<R: BufRead>(
     let mut read_failed = false;
 
     loop {
+        shrink_vec_if_oversized(&mut raw_line);
+        shrink_vec_if_oversized(&mut buffer);
         raw_line.clear();
         match reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
@@ -1088,19 +1141,44 @@ fn parse_claude_lines<R: BufRead>(
             }
         }
         // A line that is not UTF-8 is skipped, as `BufRead::lines` would.
-        let Ok(line) = std::str::from_utf8(&raw_line) else {
-            continue;
+        let (trim_start, trim_end, may_have_tool_tokens, may_be_headless, human_turn) = {
+            let Ok(line) = std::str::from_utf8(&raw_line) else {
+                continue;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if sidechain_detected && !claude_line_may_carry_usage_or_turn(trimmed) {
+                continue;
+            }
+            let trim_start = line.len() - line.trim_start().len();
+            let trim_end = line.trim_end().len();
+            let human_turn = (trimmed.contains("\"user\"") || trimmed.contains("\\u"))
+                && is_human_turn(trimmed);
+            (
+                trim_start,
+                trim_end,
+                claude_line_may_carry_explicit_tool_tokens(trimmed),
+                claude_line_may_be_headless(trimmed),
+                human_turn,
+            )
         };
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
         let mut handled = false;
-        buffer.clear();
-        buffer.extend_from_slice(trimmed.as_bytes());
-        if let Ok(entry) = simd_json::from_slice::<ClaudeEntry>(&mut buffer) {
+        // Parse directly in place on `raw_line` (zero extra copy) unless a
+        // fallback path (`extract_claude_tool_result_message` or
+        // `process_claude_headless_line`) may still need the unmutated UTF-8
+        // slice after `simd_json::from_slice`.
+        let keep_raw_line = may_have_tool_tokens || may_be_headless;
+        let parsed_entry = if keep_raw_line {
+            buffer.clear();
+            buffer.extend_from_slice(&raw_line[trim_start..trim_end]);
+            simd_json::from_slice::<ClaudeEntry>(&mut buffer)
+        } else {
+            simd_json::from_slice::<ClaudeEntry>(&mut raw_line[trim_start..trim_end])
+        };
+        if let Ok(entry) = parsed_entry {
             // Detect sidechain on the first parseable entry (any type).
             // All lines in a subagent file carry isSidechain: true.
             if !sidechain_detected {
@@ -1120,22 +1198,28 @@ fn parse_claude_lines<R: BufRead>(
             }
 
             if entry.entry_type == "user" || entry.entry_type == "tool_result" {
-                let tool_result_message = extract_claude_tool_result_message(
-                    trimmed,
-                    ClaudeToolResultContext {
-                        entry: &entry,
-                        last_model: last_model.as_deref(),
-                        last_provider_hint: last_provider_hint.as_deref(),
-                        client_id,
-                        default_provider_hint: metadata_provider_hint,
-                        session_id: &session_id,
-                        fallback_timestamp,
-                        workspace_key: workspace_key.clone(),
-                        workspace_label: workspace_label.clone(),
-                        sidechain_agent: sidechain_agent.clone(),
-                        allow_char_estimate: false,
-                    },
-                );
+                let tool_result_message = if may_have_tool_tokens {
+                    let trimmed = std::str::from_utf8(&raw_line[trim_start..trim_end])
+                        .expect("raw_line slice already validated as UTF-8");
+                    extract_claude_tool_result_message(
+                        trimmed,
+                        ClaudeToolResultContext {
+                            entry: &entry,
+                            last_model: last_model.as_deref(),
+                            last_provider_hint: last_provider_hint.as_deref(),
+                            client_id,
+                            default_provider_hint: metadata_provider_hint,
+                            session_id: &session_id,
+                            fallback_timestamp,
+                            workspace_key: workspace_key.clone(),
+                            workspace_label: workspace_label.clone(),
+                            sidechain_agent: sidechain_agent.clone(),
+                            allow_char_estimate: false,
+                        },
+                    )
+                } else {
+                    None
+                };
 
                 let entry_timestamp_ms = parse_claude_entry_timestamp(entry.timestamp.as_deref());
                 // Without the entry's own timestamp the result may be stamped
@@ -1148,7 +1232,7 @@ fn parse_claude_lines<R: BufRead>(
                     pending_request_start_timestamp_ms = Some(timestamp_ms);
                 }
 
-                if entry.entry_type == "user" && is_human_turn(trimmed) {
+                if entry.entry_type == "user" && human_turn {
                     pending_turn_start = true;
                 }
 
@@ -1354,10 +1438,12 @@ fn parse_claude_lines<R: BufRead>(
             }
         }
 
-        if handled {
+        if handled || !may_be_headless {
             continue;
         }
 
+        let trimmed = std::str::from_utf8(&raw_line[trim_start..trim_end])
+            .expect("raw_line slice already validated as UTF-8");
         if let Some(message) = process_claude_headless_line(
             trimmed,
             &session_id,
@@ -2509,6 +2595,53 @@ mod tests {
     fn is_human_turn_skips_array_content() {
         let line = r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#;
         assert!(!is_human_turn(line));
+    }
+
+    #[test]
+    fn test_claude_prefilter_sidechain_unicode_headless_and_oversized_lines() {
+        let mut oversized_vec = Vec::with_capacity(LINE_BUFFER_SHRINK_THRESHOLD + 64);
+        oversized_vec.push(b'x');
+        shrink_vec_if_oversized(&mut oversized_vec);
+        assert!(oversized_vec.capacity() <= LINE_BUFFER_RETAINED_CAP);
+
+        let big_output = "z".repeat(LINE_BUFFER_SHRINK_THRESHOLD + 4096);
+        let content = format!(
+            concat!(
+                // Line 1 is `progress` with isSidechain:true — must NOT be pre-filtered before sidechain_detected.
+                r#"{{"type":"progress","isSidechain":true,"sessionId":"parent-sess-99","agentId":"agent-7"}}"#, "\n",
+                // Subsequent non-usage/non-turn lines (skipped by pre-filter).
+                r#"{{"type":"progress","data":{{"blob":"{big}"}}}}"#, "\n",
+                r#"{{"type":"file-history-snapshot","snapshot":{{}}}}"#, "\n",
+                // Oversized `user` tool_result WITHOUT explicit token keys: skips DOM parse, still records timestamp for duration.
+                r#"{{"type":"user","timestamp":"2026-10-01T10:00:00.000Z","message":{{"content":[{{"type":"tool_result","content":"{big}"}}]}}}}"#, "\n",
+                // Unicode-escaped `"assistant"` and `"usage"` keys must NOT be skipped.
+                r#"{{"type":"\u0061ssistant","timestamp":"2026-10-01T10:00:02.500Z","requestId":"req-u1","message":{{"id":"msg-u1","model":"claude-sonnet-4-5","\u0075sage":{{"input_tokens":12,"output_tokens":8}}}}}}"#, "\n",
+                // Explicit tool_result token count with Unicode-escaped key must still be parsed.
+                r#"{{"type":"tool_result","timestamp":"2026-10-01T10:00:03.000Z","tool_use_id":"tu-1","input_\u0074okens":77}}"#, "\n",
+                // Unicode-escaped headless usage line (no `type` field).
+                r#"{{"model":"claude-sonnet-4-5","\u0075sage":{{"input_tokens":40,"output_tokens":10}}}}"#, "\n"
+            ),
+            big = big_output
+        );
+        let (_dir, path) = create_project_file(&content, "proj-prefilter", "agent-7.jsonl");
+        let messages = parse_claude_file(&path);
+        assert_eq!(messages.len(), 3);
+
+        // 1. Unicode-escaped assistant turn: inherited sidechain parent session + duration from oversized user line.
+        assert_eq!(messages[0].session_id, "parent-sess-99");
+        assert!(messages[0].agent.is_some());
+        assert_eq!(messages[0].tokens.input, 12);
+        assert_eq!(messages[0].tokens.output, 8);
+        assert_eq!(messages[0].duration_ms, Some(2500));
+        assert!(!messages[0].is_turn_start);
+
+        // 2. Explicit tool_result usage with Unicode-escaped key.
+        assert_eq!(messages[1].tokens.input, 77);
+        assert_eq!(messages[1].message_count, 0);
+
+        // 3. Unicode-escaped headless line.
+        assert_eq!(messages[2].tokens.input, 40);
+        assert_eq!(messages[2].tokens.output, 10);
     }
 
     #[test]
