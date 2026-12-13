@@ -28922,15 +28922,12 @@ mod tests {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
         let _env = lazy_cache_env(cache_home.path());
-        let (_, codex_one) = write_lazy_cache_fixture(source_home.path());
-        // Use native path separators matching walkdir/scanner output on Windows.
-        let transcript = source_home
-            .path()
-            .join(".claude")
-            .join("projects")
-            .join("lazy")
-            .join("session-lazy.jsonl");
+        write_lazy_cache_fixture(source_home.path());
         streamed_rows(source_home.path(), &[]);
+        // Use the exact paths the scanner discovered so cache keys match on Windows.
+        let scanned = scanner::scan_all_clients(source_home.path().to_str().unwrap(), &[]);
+        let transcript = scanned.get(ClientId::Claude)[0].clone();
+        let codex_one = scanned.get(ClientId::Codex)[0].clone();
 
         // Direct unit check on duplicate_path_counts + take_clean_if_last_use:
         // a duplicated path borrows on its first visit and only takes on its last.
