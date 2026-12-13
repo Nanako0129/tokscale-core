@@ -1914,6 +1914,18 @@ impl SourceMessageCache {
         Self::load_with_root_and_limit_for(cache_dir(), MAX_CACHE_SHARD_BYTES, false, Some(sources))
     }
 
+    pub(crate) fn load_for_sources_from_root(
+        cache_root: Option<&Path>,
+        sources: &[(CacheIdentity, &Path)],
+    ) -> Self {
+        Self::load_with_root_and_limit_for(
+            cache_root.map(Path::to_path_buf),
+            MAX_CACHE_SHARD_BYTES,
+            true,
+            Some(sources),
+        )
+    }
+
     fn load_with_root_and_limit(
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,

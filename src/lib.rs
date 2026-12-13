@@ -1108,6 +1108,8 @@ fn load_or_parse_codex_raw_source(
                 ) else {
                     return reparse_from_start(true);
                 };
+                #[cfg(test)]
+                record_codex_incremental_resume(path);
                 return CodexRawCacheOutcome {
                     messages,
                     fallback_timestamp_indices,
@@ -1518,6 +1520,8 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         }
     }
 
+    #[cfg(test)]
+    record_local_scan_walk();
     let mut scan_result = scanner::scan_all_clients_with_scanner_settings(
         home_dir,
         clients,
@@ -4401,6 +4405,8 @@ fn codex_stage_a(path: &Path, source_cache: &message_cache::SourceMessageCache) 
                 ) else {
                     return reparse_from_start(true);
                 };
+                #[cfg(test)]
+                record_codex_incremental_resume(path);
                 return CodexStageA::Parsed(Box::new(CodexRawCacheOutcome {
                     messages,
                     fallback_timestamp_indices,
@@ -5059,7 +5065,9 @@ fn scan_messages_streaming_inner(
     filter: &dyn Fn(&UnifiedMessage) -> bool,
     sink: &mut dyn FnMut(&UnifiedMessage),
 ) -> Result<(), SourceContextUnavailable> {
-    let mut scan_result = if let Some(context) = context {
+    #[cfg(test)]
+    record_local_scan_walk();
+    let scan_result = if let Some(context) = context {
         scanner::scan_all_clients_with_source_context(context, clients)?
     } else {
         scanner::scan_all_clients_with_scanner_settings(
@@ -5069,6 +5077,33 @@ fn scan_messages_streaming_inner(
             scanner_settings,
         )
     };
+    scan_messages_streaming_from_scan_result(
+        context,
+        home_dir,
+        clients,
+        pricing,
+        use_env_roots,
+        modified_after,
+        scan_result,
+        policy,
+        filter,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_messages_streaming_from_scan_result(
+    context: Option<&ResolvedLocalSourceContext>,
+    home_dir: &Path,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    use_env_roots: bool,
+    modified_after: Option<u64>,
+    mut scan_result: scanner::ScanResult,
+    policy: StreamingScanPolicy<'_>,
+    filter: &dyn Fn(&UnifiedMessage) -> bool,
+    sink: &mut dyn FnMut(&UnifiedMessage),
+) -> Result<(), SourceContextUnavailable> {
     if let Some(threshold_ms) = modified_after {
         prune_scan_result_by_mtime(&mut scan_result, threshold_ms);
     }
@@ -5080,10 +5115,25 @@ fn scan_messages_streaming_inner(
             use_env_roots,
         )
     };
-    // Lazy: each lane below loads its namespace before its first lookup (which
-    // also prunes that namespace's missing sources) and releases it after its
-    // last, so a warm scan does not hold every cached namespace at once.
-    let mut source_cache = if let Some(context) = context {
+    // A `modified_after` call looks up only the sources that survived the mtime
+    // prune, so read only their shards (preserving untouched shards on disk and
+    // avoiding a full-namespace load on live-tail ticks). Full scans use lazy
+    // per-namespace loading and release clean namespaces between lanes.
+    let mut source_cache = if modified_after.is_some() {
+        let sources = scan_result_cache_sources(&scan_result);
+        let source_refs: Vec<(message_cache::CacheIdentity, &Path)> = sources
+            .iter()
+            .map(|(identity, path)| (*identity, path.as_path()))
+            .collect();
+        if let Some(context) = context {
+            message_cache::SourceMessageCache::load_for_sources_from_root(
+                context.source_cache_dir(),
+                &source_refs,
+            )
+        } else {
+            message_cache::SourceMessageCache::load_for_sources(&source_refs)
+        }
+    } else if let Some(context) = context {
         message_cache::SourceMessageCache::open_from_root(context.source_cache_dir())
     } else {
         message_cache::SourceMessageCache::open()
@@ -7104,6 +7154,8 @@ pub fn latest_source_mtime_ms(options: &LocalParseOptions) -> Result<u64, String
 
 fn scan_local_sources(options: &LocalParseOptions) -> Result<scanner::ScanResult, String> {
     let (home_dir, clients) = resolve_local_parse_request(options)?;
+    #[cfg(test)]
+    record_local_scan_walk();
     Ok(scanner::scan_all_clients_with_scanner_settings(
         &home_dir,
         &clients,
@@ -7124,6 +7176,8 @@ fn scan_local_sources_with_context(
         clients.push("synthetic".to_string());
         clients
     });
+    #[cfg(test)]
+    record_local_scan_walk();
     scanner::scan_all_clients_with_source_context(context, &clients)
         .map_err(|error| error.to_string())
 }
@@ -7658,6 +7712,211 @@ fn prune_scan_result_by_mtime(scan_result: &mut scanner::ScanResult, threshold_m
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCAL_SCAN_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+static CODEX_INCREMENTAL_RESUMED_PATHS: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn record_local_scan_walk() {
+    LOCAL_SCAN_WALKS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn take_local_scan_walks() -> usize {
+    LOCAL_SCAN_WALKS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn record_codex_incremental_resume(path: &Path) {
+    let lock = CODEX_INCREMENTAL_RESUMED_PATHS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut paths) = lock.lock() {
+        paths.push(path.to_path_buf());
+    }
+}
+
+#[cfg(test)]
+fn take_codex_incremental_resumes_for(target: &Path) -> usize {
+    let lock = CODEX_INCREMENTAL_RESUMED_PATHS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut paths = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = paths.len();
+    paths.retain(|p| p != target);
+    before - paths.len()
+}
+
+/// Outcome of a single-pass change-checked local client scan.
+///
+/// Used by live tailers polling a `modified_after` window: one filesystem walk
+/// computes the topology/metadata change token and, when that token differs
+/// from `previous_token`, reuses the exact same scan result to parse only the
+/// surviving in-window sources through the incremental streaming cache lanes
+/// (Claude checkpoint resume, `CodexIncrementalCache`, bounded shard loading,
+/// and per-client cross-file dedup). `ParsedMessages.counts` reflects the
+/// post-filter emitted messages in `ParsedMessages.messages`.
+#[derive(Debug, Clone)]
+pub enum LocalTailScanOutcome {
+    /// Source topology and metadata matched `previous_token`; no cache shards
+    /// were read and no source files were parsed.
+    Unchanged { source_token: u64 },
+    /// At least one source changed (or `previous_token` was `None`); `parsed`
+    /// was produced from the same filesystem walk that computed `source_token`.
+    Updated {
+        source_token: u64,
+        parsed: ParsedMessages,
+    },
+}
+
+fn combine_source_context_change_token(scanner_token: u64, retained_token: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    scanner_token.hash(&mut hasher);
+    retained_token.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn parse_local_clients_if_changed(
+    options: LocalParseOptions,
+    previous_token: Option<u64>,
+) -> Result<LocalTailScanOutcome, String> {
+    parse_local_clients_if_changed_inner(None, options, previous_token)
+}
+
+pub fn parse_local_clients_if_changed_with_source_context(
+    context: &ResolvedLocalSourceContext,
+    options: LocalParseOptions,
+    previous_token: Option<u64>,
+) -> Result<LocalTailScanOutcome, String> {
+    parse_local_clients_if_changed_inner(Some(context), options, previous_token)
+}
+
+fn client_id_for_parsed_count(client: &str) -> Option<ClientId> {
+    if client.starts_with("cc-mirror/") {
+        Some(ClientId::Claude)
+    } else {
+        ClientId::from_str(client)
+    }
+}
+
+fn parse_local_clients_if_changed_inner(
+    context: Option<&ResolvedLocalSourceContext>,
+    options: LocalParseOptions,
+    previous_token: Option<u64>,
+) -> Result<LocalTailScanOutcome, String> {
+    let start = Instant::now();
+
+    let home_dir = context
+        .map(|context| context.home_dir().to_string_lossy().into_owned())
+        .map(Ok)
+        .unwrap_or_else(|| get_home_dir_string(&options.home_dir))?;
+
+    let clients: Vec<String> = options.clients.clone().unwrap_or_else(|| {
+        let mut clients: Vec<String> = ClientId::iter()
+            .filter(|c| c.parse_local())
+            .map(|c| c.as_str().to_string())
+            .collect();
+        clients.push("synthetic".to_string());
+        clients
+    });
+    let include_all = clients.is_empty();
+    let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
+
+    #[cfg(test)]
+    record_local_scan_walk();
+    let scan_result = if let Some(context) = context {
+        scanner::scan_all_clients_with_source_context(context, &clients)
+            .map_err(|error| error.to_string())?
+    } else {
+        scanner::scan_all_clients_with_scanner_settings(
+            &home_dir,
+            &clients,
+            options.use_env_roots,
+            &options.scanner_settings,
+        )
+    };
+
+    let scanner_token = local_source_change_token_inner(&scan_result)?;
+    let pre_prune_claude_paths = context.map(|_| scan_result.get(ClientId::Claude).to_vec());
+    let source_token = if let Some(context) = context {
+        let retained_token = message_cache::retained_state_change_token(
+            context.source_cache_dir(),
+            scan_result.get(ClientId::Claude),
+        );
+        combine_source_context_change_token(scanner_token, retained_token)
+    } else {
+        scanner_token
+    };
+
+    if previous_token == Some(source_token) {
+        return Ok(LocalTailScanOutcome::Unchanged { source_token });
+    }
+
+    let year_prefix = options.year.as_ref().map(|year| format!("{year}-"));
+    let policy = StreamingScanPolicy::for_date_filter(
+        year_prefix.as_deref(),
+        options.since.as_deref(),
+        options.until.as_deref(),
+    );
+
+    let mut messages: Vec<ParsedMessage> = Vec::new();
+    let mut counts = ClientCounts::new();
+    let mut sink = |message: &UnifiedMessage| {
+        let mut parsed = unified_to_parsed(message);
+        if include_synthetic {
+            sessions::synthetic::normalize_synthetic_gateway_fields(
+                &mut parsed.model_id,
+                &mut parsed.provider_id,
+            );
+        }
+        if let Some(client_id) = client_id_for_parsed_count(&parsed.client) {
+            let added = parsed.message_count.max(0);
+            counts.set(client_id, counts.get(client_id).saturating_add(added));
+        }
+        messages.push(parsed);
+    };
+
+    scan_messages_streaming_from_scan_result(
+        context,
+        Path::new(&home_dir),
+        &clients,
+        None,
+        options.use_env_roots,
+        options.modified_after,
+        scan_result,
+        policy,
+        &|_| true,
+        &mut sink,
+    )
+    .map_err(|error| error.to_string())?;
+
+    // Refresh retained_token for source-context callers in case this scan just
+    // persisted newly retained Claude history, so an immediately following tick
+    // observes `Unchanged`.
+    let final_token = if let (Some(context), Some(claude_paths)) =
+        (context, pre_prune_claude_paths.as_deref())
+    {
+        let retained_token =
+            message_cache::retained_state_change_token(context.source_cache_dir(), claude_paths);
+        combine_source_context_change_token(scanner_token, retained_token)
+    } else {
+        source_token
+    };
+
+    Ok(LocalTailScanOutcome::Updated {
+        source_token: final_token,
+        parsed: ParsedMessages {
+            messages,
+            counts,
+            processing_time_ms: start.elapsed().as_millis() as u32,
+        },
+    })
+}
+
 pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages, String> {
     parse_local_clients_inner(None, options)
 }
@@ -7691,6 +7950,8 @@ fn parse_local_clients_inner(
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
 
+    #[cfg(test)]
+    record_local_scan_walk();
     let mut scan_result = if let Some(context) = context {
         scanner::scan_all_clients_with_source_context(context, &clients)
             .map_err(|error| error.to_string())?
@@ -28959,5 +29220,537 @@ mod tests {
                 .expect("unique path must take cleanly on first visit");
         assert!(!taken_codex.messages.is_empty());
         assert!(cache.get(codex, &codex_one).is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_local_clients_if_changed_single_walk_codex_incremental_and_deletion() {
+        use crate::{parse_local_clients_if_changed, LocalTailScanOutcome};
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = lazy_cache_env(cache_home.path());
+
+        let codex_dir = source_home.path().join(".codex").join("sessions");
+        let claude_dir = source_home
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("tail");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let active_codex = codex_dir.join("active.jsonl");
+        let active_claude = claude_dir.join("session.jsonl");
+
+        let codex_turn_1 = concat!(
+            r#"{"type":"turn_context","timestamp":"2026-10-01T10:00:00.000Z","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T10:00:01.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}"#,
+            "\n"
+        );
+        let codex_turn_2 = r#"{"type":"event_msg","timestamp":"2026-10-01T10:00:05.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":0,"output_tokens":35,"reasoning_output_tokens":0,"total_tokens":185},"last_token_usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":15,"reasoning_output_tokens":0,"total_tokens":65}}}}"#;
+        let stale_codex_body = concat!(
+            r#"{"type":"turn_context","timestamp":"2026-10-01T08:00:00.000Z","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T08:00:01.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"cached_input_tokens":0,"output_tokens":90,"reasoning_output_tokens":0,"total_tokens":990},"last_token_usage":{"input_tokens":900,"cached_input_tokens":0,"output_tokens":90,"reasoning_output_tokens":0,"total_tokens":990}}}}"#,
+            "\n"
+        );
+
+        std::fs::write(&active_codex, codex_turn_1).unwrap();
+        std::fs::write(&active_claude, format!("{LAZY_CLAUDE_TURN_A}\n")).unwrap();
+
+        // Pick a `stale_codex` filename whose scanner-resolved path hashes to a
+        // strictly distinct Codex shard from `active_codex` (matching Windows
+        // mixed-separator scanner paths via `scan_all_clients_with_scanner_settings`).
+        let codex_identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+        let initial_scan = scanner::scan_all_clients_with_scanner_settings(
+            source_home.path().to_str().unwrap(),
+            &["codex".to_string()],
+            false,
+            &scanner::ScannerSettings::default(),
+        );
+        let scanned_active_codex = initial_scan.get(ClientId::Codex)[0].clone();
+        let active_shard = message_cache::shard_index_for_test(codex_identity, &scanned_active_codex);
+        let stale_codex = (0..512)
+            .map(|i| {
+                let candidate = codex_dir.join(format!("stale-{i}.jsonl"));
+                let scanned_candidate = scanned_active_codex.with_file_name(format!("stale-{i}.jsonl"));
+                (candidate, scanned_candidate)
+            })
+            .find(|(_, scanned)| {
+                message_cache::shard_index_for_test(codex_identity, scanned) != active_shard
+            })
+            .expect("must find a filename on a distinct Codex shard")
+            .0;
+        std::fs::write(&stale_codex, stale_codex_body).unwrap();
+
+        // Seed `stale_codex` onto disk via an unbounded scan so its shard file
+        // genuinely exists when we later assert bounded `modified_after` skips it.
+        let unbounded_opts = LocalParseOptions {
+            home_dir: Some(source_home.path().to_string_lossy().into_owned()),
+            clients: Some(vec!["claude".to_string(), "codex".to_string()]),
+            since: Some("2024-01-01".to_string()),
+            until: None,
+            year: None,
+            use_env_roots: false,
+            scanner_settings: scanner::ScannerSettings::default(),
+            modified_after: None,
+        };
+        let _ = parse_local_clients_if_changed(unbounded_opts, None).unwrap();
+        let full_scan = scanner::scan_all_clients_with_scanner_settings(
+            source_home.path().to_str().unwrap(),
+            &["codex".to_string()],
+            false,
+            &scanner::ScannerSettings::default(),
+        );
+        let scanned_stale_codex = full_scan
+            .get(ClientId::Codex)
+            .iter()
+            .find(|p| p.file_name() == stale_codex.file_name())
+            .expect("stale codex file must be discovered by scanner")
+            .clone();
+        let stale_shard = message_cache::shard_index_for_test(codex_identity, &scanned_stale_codex);
+        assert_ne!(stale_shard, active_shard);
+        let stale_shard_file = crate::paths::get_cache_dir()
+            .join("source-message-cache-v2")
+            .join("codex")
+            .join(format!("shard-{stale_shard:02x}.bin"));
+        assert!(
+            stale_shard_file.exists(),
+            "stale Codex shard must exist on disk so the bounded-read assertion is non-vacuous"
+        );
+        set_mtime_ago(&stale_codex, std::time::Duration::from_secs(2 * 3600));
+
+        let make_opts = || LocalParseOptions {
+            home_dir: Some(source_home.path().to_string_lossy().into_owned()),
+            clients: Some(vec!["claude".to_string(), "codex".to_string()]),
+            since: Some("2024-01-01".to_string()),
+            until: None,
+            year: None,
+            use_env_roots: false,
+            scanner_settings: scanner::ScannerSettings::default(),
+            modified_after: Some(one_hour_ago_ms()),
+        };
+
+        // Control: legacy two-call flow performs 3 walks on a changed tick
+        // (change_token + parse_local_clients + nested Claude scan) and 0
+        // Codex incremental resumes.
+        super::take_local_scan_walks();
+        super::take_codex_incremental_resumes_for(&scanned_active_codex);
+        let legacy_token = local_source_change_token(&make_opts()).unwrap();
+        let legacy_parsed = parse_local_clients(make_opts()).unwrap();
+        assert_eq!(super::take_local_scan_walks(), 3);
+        assert_eq!(
+            super::take_codex_incremental_resumes_for(&scanned_active_codex),
+            0
+        );
+        assert_eq!(legacy_parsed.messages.len(), 2);
+
+        // Tick 1: first single-pass tail scan performs 1 walk, matches the
+        // legacy change token, excludes stale_codex, and seeds CodexIncrementalCache.
+        let tok1 = match parse_local_clients_if_changed(make_opts(), None).unwrap() {
+            LocalTailScanOutcome::Updated {
+                source_token,
+                parsed,
+            } => {
+                assert_eq!(source_token, legacy_token);
+                assert_eq!(parsed.messages.len(), 2);
+                assert_eq!(parsed.counts.get(ClientId::Codex), 1);
+                assert_eq!(parsed.counts.get(ClientId::Claude), 1);
+                source_token
+            }
+            LocalTailScanOutcome::Unchanged { .. } => {
+                panic!("first tick with previous_token=None must return Updated")
+            }
+        };
+        assert_eq!(super::take_local_scan_walks(), 1);
+
+        // Tick 2: unchanged filesystem performs 1 walk and reads 0 cache shards.
+        message_cache::take_shard_reads();
+        match parse_local_clients_if_changed(make_opts(), Some(tok1)).unwrap() {
+            LocalTailScanOutcome::Unchanged { source_token } => {
+                assert_eq!(source_token, tok1);
+            }
+            LocalTailScanOutcome::Updated { .. } => {
+                panic!("unchanged tick must return Unchanged")
+            }
+        }
+        assert_eq!(super::take_local_scan_walks(), 1);
+        assert!(
+            message_cache::take_shard_reads().is_empty(),
+            "unchanged tick must not read any cache shard"
+        );
+
+        // Tick 3: append one new turn to active Codex + active Claude.
+        // Single-pass tail performs 1 walk (down from 3), resumes Codex via
+        // CodexIncrementalCache, and matches parse_local_clients totals.
+        std::fs::write(&active_codex, format!("{codex_turn_1}{codex_turn_2}\n")).unwrap();
+        std::fs::write(
+            &active_claude,
+            format!("{LAZY_CLAUDE_TURN_A}\n{LAZY_CLAUDE_TURN_B}\n"),
+        )
+        .unwrap();
+
+        super::take_local_scan_walks();
+        super::take_codex_incremental_resumes_for(&scanned_active_codex);
+        message_cache::take_shard_reads();
+        let (tok3, updated_outputs) =
+            match parse_local_clients_if_changed(make_opts(), Some(tok1)).unwrap() {
+                LocalTailScanOutcome::Updated {
+                    source_token,
+                    parsed,
+                } => {
+                    assert_ne!(source_token, tok1);
+                    let mut outputs: Vec<i64> = parsed.messages.iter().map(|m| m.output).collect();
+                    outputs.sort_unstable();
+                    (source_token, outputs)
+                }
+                LocalTailScanOutcome::Unchanged { .. } => {
+                    panic!("appended active files must return Updated")
+                }
+            };
+        assert_eq!(super::take_local_scan_walks(), 1);
+        assert_eq!(
+            super::take_codex_incremental_resumes_for(&scanned_active_codex),
+            1,
+            "active Codex append must hit CodexIncrementalCache"
+        );
+        let shard_reads = message_cache::take_shard_reads();
+        assert!(
+            shard_reads.contains(&("codex", active_shard)),
+            "bounded tail scan must read the active Codex shard: {shard_reads:?}"
+        );
+        assert!(
+            !shard_reads.contains(&("codex", stale_shard)),
+            "bounded tail scan must not read existing stale Codex shard: {shard_reads:?}"
+        );
+
+        let legacy_after = parse_local_clients(make_opts()).unwrap();
+        let mut legacy_outputs: Vec<i64> = legacy_after.messages.iter().map(|m| m.output).collect();
+        legacy_outputs.sort_unstable();
+        assert_eq!(updated_outputs, legacy_outputs);
+        assert_eq!(updated_outputs, vec![15, 20, 50, 60]);
+
+        // Tick 4: deleting the active Codex file invalidates the token and removes its rows.
+        std::fs::remove_file(&active_codex).unwrap();
+        super::take_local_scan_walks();
+        match parse_local_clients_if_changed(make_opts(), Some(tok3)).unwrap() {
+            LocalTailScanOutcome::Updated {
+                source_token,
+                parsed,
+            } => {
+                assert_ne!(source_token, tok3);
+                assert!(
+                    parsed.messages.iter().all(|m| m.client == "claude"),
+                    "deleted Codex file must vanish from updated tail: {:?}",
+                    parsed.messages
+                );
+                assert_eq!(parsed.messages.len(), 2);
+            }
+            LocalTailScanOutcome::Unchanged { .. } => {
+                panic!("deleting an active file must invalidate source_token")
+            }
+        }
+        assert_eq!(super::take_local_scan_walks(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_local_clients_if_changed_midnight_rollover_and_simple_lane_dedup() {
+        use crate::{parse_local_clients_if_changed, LocalTailScanOutcome};
+        use chrono::TimeZone;
+
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = lazy_cache_env(cache_home.path());
+
+        // Construct timestamps at 23:55 yesterday and 00:05 today in the host's
+        // local timezone so the midnight boundary is deterministic everywhere.
+        let before_midnight = chrono::Local
+            .with_ymd_and_hms(2026, 10, 1, 23, 55, 0)
+            .single()
+            .unwrap()
+            .to_rfc3339();
+        let after_midnight = chrono::Local
+            .with_ymd_and_hms(2026, 10, 2, 0, 5, 0)
+            .single()
+            .unwrap()
+            .to_rfc3339();
+
+        let codex_dir = source_home.path().join(".codex").join("sessions");
+        let pi_dir = source_home
+            .path()
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join("demo");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&pi_dir).unwrap();
+
+        std::fs::write(
+            codex_dir.join("midnight.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"type":"turn_context","timestamp":"{t1}","payload":{{"model":"gpt-5"}}}}"#, "\n",
+                    r#"{{"type":"event_msg","timestamp":"{t1}","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":11,"reasoning_output_tokens":0,"total_tokens":111}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":11,"reasoning_output_tokens":0,"total_tokens":111}}}}}}}}"#, "\n",
+                    r#"{{"type":"turn_context","timestamp":"{t2}","payload":{{"model":"gpt-5"}}}}"#, "\n",
+                    r#"{{"type":"event_msg","timestamp":"{t2}","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":200,"cached_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":0,"total_tokens":222}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":0,"total_tokens":122}}}}}}}}"#, "\n"
+                ),
+                t1 = before_midnight,
+                t2 = after_midnight
+            ),
+        )
+        .unwrap();
+
+        // Two `simple_lane!` (`pi`) files sharing the exact same message id/timestamp
+        // must deduplicate consistently with streaming report lanes.
+        let pi_dup = format!(
+            concat!(
+                r#"{{"type":"session","id":"pi-shared-sess","timestamp":"{t2}"}}"#, "\n",
+                r#"{{"type":"message","id":"pi-dup-id-1","timestamp":"{t2}","message":{{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","usage":{{"input":40,"output":33,"cacheRead":0,"cacheWrite":0,"totalTokens":73,"cost":{{"total":0.001}}}}}}}}"#, "\n"
+            ),
+            t2 = after_midnight
+        );
+        std::fs::write(pi_dir.join("a.jsonl"), &pi_dup).unwrap();
+        std::fs::write(pi_dir.join("b.jsonl"), &pi_dup).unwrap();
+
+        let opts = |since: &str| LocalParseOptions {
+            home_dir: Some(source_home.path().to_string_lossy().into_owned()),
+            clients: Some(vec!["codex".to_string(), "pi".to_string()]),
+            since: Some(since.to_string()),
+            until: None,
+            year: None,
+            use_env_roots: false,
+            scanner_settings: scanner::ScannerSettings::default(),
+            modified_after: Some(one_hour_ago_ms()),
+        };
+
+        // Reaching back to yesterday keeps both midnight-straddling Codex turns
+        // and deduplicates the two identical `pi` files to one message.
+        let spanning = match parse_local_clients_if_changed(opts("2026-10-01"), None).unwrap() {
+            LocalTailScanOutcome::Updated { parsed, .. } => parsed,
+            LocalTailScanOutcome::Unchanged { .. } => panic!("expected Updated"),
+        };
+        let mut codex_outputs: Vec<i64> = spanning
+            .messages
+            .iter()
+            .filter(|m| m.client == "codex")
+            .map(|m| m.output)
+            .collect();
+        codex_outputs.sort_unstable();
+        assert_eq!(codex_outputs, vec![11, 22]);
+        let pi_outputs: Vec<i64> = spanning
+            .messages
+            .iter()
+            .filter(|m| m.client == "pi")
+            .map(|m| m.output)
+            .collect();
+        assert_eq!(
+            pi_outputs,
+            vec![33],
+            "simple_lane! cross-file dedup must collapse duplicate pi messages"
+        );
+
+        // Advancing `since` past midnight drops the 23:55 turn and retains 00:05.
+        let after_roll = match parse_local_clients_if_changed(opts("2026-10-02"), None).unwrap() {
+            LocalTailScanOutcome::Updated { parsed, .. } => parsed,
+            LocalTailScanOutcome::Unchanged { .. } => panic!("expected Updated"),
+        };
+        let rolled_codex: Vec<i64> = after_roll
+            .messages
+            .iter()
+            .filter(|m| m.client == "codex")
+            .map(|m| m.output)
+            .collect();
+        assert_eq!(rolled_codex, vec![22]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_local_clients_if_changed_with_source_context_isolates_cache_and_remote_path() {
+        use crate::{
+            aggregate_remote_usage_from_source_v1, parse_local_clients_if_changed_with_source_context,
+            LocalTailScanOutcome, RemotePricingSnapshot, RemoteSourceContextV1,
+            RemoteSourceScopeTokenV1, RemoteUsageQueryV1,
+        };
+        let global_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let isolated_cache = tempfile::TempDir::new().unwrap();
+        let isolated_config = tempfile::TempDir::new().unwrap();
+        let isolated_data = tempfile::TempDir::new().unwrap();
+        let _env = lazy_cache_env(global_home.path());
+
+        let codex_dir = source_home.path().join(".codex").join("sessions");
+        let claude_dir = source_home
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join("ctx-tail");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let fresh_path = codex_dir.join("fresh.jsonl");
+        let stale_path = codex_dir.join("stale.jsonl");
+        let claude_path = claude_dir.join("compact.jsonl");
+        let fresh_body = concat!(
+            r#"{"type":"turn_context","timestamp":"2026-10-01T10:00:00.000Z","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T10:00:01.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}"#,
+            "\n"
+        );
+        let stale_body = concat!(
+            r#"{"type":"turn_context","timestamp":"2026-10-01T08:00:00.000Z","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T08:00:01.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":0,"total_tokens":340},"last_token_usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":0,"total_tokens":340}}}}"#,
+            "\n"
+        );
+        std::fs::write(&fresh_path, fresh_body).unwrap();
+        std::fs::write(&stale_path, stale_body).unwrap();
+        std::fs::write(&claude_path, format!("{LAZY_CLAUDE_TURN_A}\n{LAZY_CLAUDE_TURN_B}\n"))
+            .unwrap();
+        set_mtime_ago(&stale_path, std::time::Duration::from_secs(2 * 3600));
+
+        let settings = scanner::ScannerSettings::default();
+        let fingerprint = RemoteSourceContextV1::preview_fingerprint(
+            source_home.path(),
+            isolated_config.path(),
+            isolated_data.path(),
+            isolated_cache.path(),
+            &settings,
+        )
+        .unwrap();
+        let scope_token = RemoteSourceScopeTokenV1::new(fingerprint, 1);
+        let remote_ctx = RemoteSourceContextV1::new(
+            source_home.path(),
+            isolated_config.path(),
+            isolated_data.path(),
+            isolated_cache.path(),
+            settings,
+            scope_token,
+        )
+        .unwrap();
+
+        let tail_opts = || LocalParseOptions {
+            home_dir: Some(source_home.path().to_string_lossy().into_owned()),
+            clients: Some(vec!["codex".to_string(), "claude".to_string()]),
+            since: Some("2024-01-01".to_string()),
+            until: None,
+            year: None,
+            use_env_roots: false,
+            scanner_settings: scanner::ScannerSettings::default(),
+            modified_after: Some(one_hour_ago_ms()),
+        };
+
+        let expected_token =
+            local_source_change_token_with_source_context(remote_ctx.local(), &tail_opts())
+                .unwrap();
+        let tok1 = match parse_local_clients_if_changed_with_source_context(
+            remote_ctx.local(),
+            tail_opts(),
+            None,
+        )
+        .unwrap()
+        {
+            LocalTailScanOutcome::Updated {
+                source_token,
+                parsed,
+            } => {
+                assert_eq!(source_token, expected_token);
+                assert_eq!(parsed.messages.len(), 3);
+                source_token
+            }
+            LocalTailScanOutcome::Unchanged { .. } => panic!("expected Updated"),
+        };
+        assert!(matches!(
+            parse_local_clients_if_changed_with_source_context(
+                remote_ctx.local(),
+                tail_opts(),
+                Some(tok1),
+            )
+            .unwrap(),
+            LocalTailScanOutcome::Unchanged { source_token } if source_token == tok1
+        ));
+
+        // Compacting rewrite drops LAZY_CLAUDE_TURN_A from disk; the single-pass
+        // context scan retains it, refreshes retained_token in final_token, and
+        // the immediately following tick observes Unchanged.
+        std::fs::write(&claude_path, format!("{LAZY_CLAUDE_TURN_B}\n")).unwrap();
+        let tok_after_compact = match parse_local_clients_if_changed_with_source_context(
+            remote_ctx.local(),
+            tail_opts(),
+            Some(tok1),
+        )
+        .unwrap()
+        {
+            LocalTailScanOutcome::Updated {
+                source_token,
+                parsed,
+            } => {
+                assert_ne!(source_token, tok1);
+                let claude_count = parsed.messages.iter().filter(|m| m.client == "claude").count();
+                assert_eq!(
+                    claude_count, 2,
+                    "compacted Claude turn must stay retained under source context"
+                );
+                let token_now =
+                    local_source_change_token_with_source_context(remote_ctx.local(), &tail_opts())
+                        .unwrap();
+                assert_eq!(
+                    source_token, token_now,
+                    "final_token must include refreshed retained_token after compaction"
+                );
+                source_token
+            }
+            LocalTailScanOutcome::Unchanged { .. } => {
+                panic!("compacted Claude file must return Updated")
+            }
+        };
+        assert!(matches!(
+            parse_local_clients_if_changed_with_source_context(
+                remote_ctx.local(),
+                tail_opts(),
+                Some(tok_after_compact),
+            )
+            .unwrap(),
+            LocalTailScanOutcome::Unchanged { source_token } if source_token == tok_after_compact
+        ));
+
+        // Cache shards must be written ONLY under isolated_cache, never global_home.
+        assert!(
+            !global_home.path().join("cache").exists()
+                && !global_home.path().join("source-message-cache-v2").exists(),
+            "source-context tail scan must never write to global HOME cache"
+        );
+        let isolated_codex_shards = isolated_cache
+            .path()
+            .join("source-message-cache-v2")
+            .join("codex");
+        assert!(
+            std::fs::read_dir(&isolated_codex_shards)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false),
+            "source-context tail scan must write shards under its isolated cache root"
+        );
+
+        // Remote aggregation remains completely unbounded (`modified_after = None`)
+        // and includes both the 2h-old stale file and the fresh file.
+        let query = RemoteUsageQueryV1 {
+            clients: vec!["codex".to_string()],
+            start_date: "2026-10-01".to_string(),
+            end_date_exclusive: "2026-10-02".to_string(),
+            timezone: "UTC".to_string(),
+            tzdb_revision: "2026c".to_string(),
+        };
+        let pricing = RemotePricingSnapshot::from_cache_root(isolated_cache.path().join("pricing"));
+        let bundle = aggregate_remote_usage_from_source_v1(&remote_ctx, &query, &pricing).unwrap();
+        let total_output: u64 = bundle.models.iter().map(|e| e.output_tokens).sum();
+        assert_eq!(
+            total_output, 60,
+            "aggregate_remote_usage_from_source_v1 must keep modified_after=None and include both files"
+        );
+        assert!(
+            !global_home.path().join("cache").exists()
+                && !global_home.path().join("source-message-cache-v2").exists(),
+            "remote aggregation must keep global HOME cache untouched"
+        );
     }
 }
