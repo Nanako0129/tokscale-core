@@ -968,6 +968,70 @@ fn kimi_work_share_dir_root(app_data: &Path) -> Option<PathBuf> {
     ))
 }
 
+const ORCA_AGY_SESSIONS_SUFFIX: &str = "orca/agy-sessions";
+
+/// Candidate Orca isolated Antigravity CLI session base roots
+/// (`<app-data>/orca/agy-sessions`). Orca launches per-session Antigravity CLI
+/// app-data directories under `<base>/<session-hash>/conversations/*.db`
+/// alongside sibling files like `conversation_summaries.db`.
+///
+/// Mirrors [`kimi_work_roots`]: macOS uses `~/Library/Application Support`,
+/// Windows checks `~/AppData/Roaming` plus `%APPDATA%` when environment roots
+/// are enabled.
+fn orca_agy_sessions_base_roots(home_dir: &Path, app_data: Option<&Path>) -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return vec![join_segments(
+            &home_dir.join("Library").join("Application Support"),
+            ORCA_AGY_SESSIONS_SUFFIX,
+        )];
+    }
+    if cfg!(target_os = "windows") {
+        let mut roots = vec![join_segments(
+            &home_dir.join("AppData").join("Roaming"),
+            ORCA_AGY_SESSIONS_SUFFIX,
+        )];
+        if let Some(app_data) = app_data {
+            let candidate = join_segments(app_data, ORCA_AGY_SESSIONS_SUFFIX);
+            if !roots.contains(&candidate) {
+                roots.push(candidate);
+            }
+        }
+        return roots;
+    }
+    Vec::new()
+}
+
+/// Discovers `<sessions_dir>/<session-hash>/conversations` subdirectories without
+/// following symlinks, so only isolated conversation `.db` directories are
+/// scanned and sibling files such as `<session-hash>/conversation_summaries.db`
+/// are never opened.
+fn discover_orca_agy_conversation_dirs(sessions_dir: &Path) -> Vec<PathBuf> {
+    let Ok(root_meta) = std::fs::symlink_metadata(sessions_dir) else {
+        return Vec::new();
+    };
+    if !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let conv_dir = entry.path().join("conversations");
+        if std::fs::symlink_metadata(&conv_dir).is_ok_and(|meta| meta.is_dir()) {
+            dirs.push(conv_dir);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
 /// Candidate Kimi Work session roots. There is no Work build for Linux. macOS
 /// uses the home's app-data root. Windows always includes the home-relative
 /// root, plus — when environment roots are enabled and `app_data` is given —
@@ -1522,6 +1586,23 @@ fn scan_all_clients_resolved_inner(
         }
     }
 
+    if enabled.contains(&ClientId::AntigravityCli) {
+        for sessions_root in orca_agy_sessions_base_roots(home_dir, app_data) {
+            if !context.admits_scan_root(&sessions_root)
+                || exclusions.excludes(ClientId::AntigravityCli, &sessions_root)
+            {
+                continue;
+            }
+            for conv_dir in discover_orca_agy_conversation_dirs(&sessions_root) {
+                push(
+                    ClientId::AntigravityCli,
+                    conv_dir,
+                    ClientId::AntigravityCli.data().pattern,
+                );
+            }
+        }
+    }
+
     let mut grok_unified_paths = Vec::new();
     if enabled.contains(&ClientId::Grok) {
         push_grok_unified_log_candidates(
@@ -1909,6 +1990,22 @@ fn scan_all_clients_with_env_strategy_inner(
         );
         for root in kimi_work_roots(Path::new(home_dir), app_data.as_deref()) {
             push_unique_scan_task(&mut tasks, &mut seen_scan_roots, ClientId::Kimi, root);
+        }
+    }
+
+    if enabled.contains(&ClientId::AntigravityCli) {
+        for sessions_root in orca_agy_sessions_base_roots(Path::new(home_dir), app_data.as_deref()) {
+            if exclusions.excludes(ClientId::AntigravityCli, &sessions_root) {
+                continue;
+            }
+            for conv_dir in discover_orca_agy_conversation_dirs(&sessions_root) {
+                push_unique_scan_task(
+                    &mut tasks,
+                    &mut seen_scan_roots,
+                    ClientId::AntigravityCli,
+                    conv_dir,
+                );
+            }
         }
     }
 
@@ -7305,5 +7402,124 @@ mod tests {
             &settings,
         );
         assert!(disabled.get(ClientId::Kiro).is_empty());
+    }
+
+    #[test]
+    fn test_discover_orca_agy_conversation_dirs_filters_non_dirs_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("agy-sessions");
+        let conv_a = sessions.join("session-a").join("conversations");
+        let conv_b = sessions.join("session-b").join("conversations");
+        fs::create_dir_all(&conv_a).unwrap();
+        fs::create_dir_all(&conv_b).unwrap();
+        // Sibling DB outside conversations/ and session without conversations/
+        File::create(sessions.join("session-a").join("conversation_summaries.db")).unwrap();
+        fs::create_dir_all(sessions.join("session-empty")).unwrap();
+        File::create(sessions.join("stray.db")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(outside.join("conversations")).unwrap();
+            std::os::unix::fs::symlink(&outside, sessions.join("session-link")).unwrap();
+
+            let linked_conv_session = sessions.join("session-conv-link");
+            fs::create_dir_all(&linked_conv_session).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("conversations"),
+                linked_conv_session.join("conversations"),
+            )
+            .unwrap();
+        }
+
+        let discovered = discover_orca_agy_conversation_dirs(&sessions);
+        assert_eq!(discovered, vec![conv_a, conv_b]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn test_scan_antigravity_cli_includes_orca_agy_sessions_in_both_scanners() {
+        let home = TempDir::new().unwrap();
+        let default_conv = home.path().join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&default_conv).unwrap();
+        let default_db = default_conv.join("default-conv.db");
+        File::create(&default_db).unwrap();
+
+        let orca_base = if cfg!(target_os = "macos") {
+            home.path().join("Library/Application Support/orca/agy-sessions")
+        } else {
+            home.path().join("AppData/Roaming/orca/agy-sessions")
+        };
+        let session_a_conv = orca_base.join("hash-aaa/conversations");
+        let session_b_conv = orca_base.join("hash-bbb/conversations");
+        fs::create_dir_all(&session_a_conv).unwrap();
+        fs::create_dir_all(&session_b_conv).unwrap();
+
+        let orca_db_a = session_a_conv.join("conv-a.db");
+        let orca_db_b = session_b_conv.join("conv-b.db");
+        let summaries_db = orca_base.join("hash-aaa/conversation_summaries.db");
+        File::create(&orca_db_a).unwrap();
+        File::create(&orca_db_b).unwrap();
+        File::create(&summaries_db).unwrap();
+
+        // 1. Env-strategy scanner
+        let env_scan = scan_all_clients_with_env_strategy(
+            home.path().to_str().unwrap(),
+            &["antigravity-cli".to_string()],
+            false,
+        );
+        let env_files = env_scan.get(ClientId::AntigravityCli);
+        assert!(env_files.contains(&default_db), "missing default db: {env_files:?}");
+        assert!(env_files.contains(&orca_db_a), "missing orca db a: {env_files:?}");
+        assert!(env_files.contains(&orca_db_b), "missing orca db b: {env_files:?}");
+        assert!(
+            !env_files.contains(&summaries_db),
+            "conversation_summaries.db must not be scanned: {env_files:?}"
+        );
+
+        // 2. Source-context scanner (used by Syrtis apps)
+        let context = ResolvedLocalSourceContext::capture(
+            Some(home.path().to_path_buf()),
+            false,
+            ScannerSettings::default(),
+        )
+        .unwrap();
+        let ctx_scan = scan_all_clients_with_source_context(
+            &context,
+            &["antigravity-cli".to_string()],
+        )
+        .unwrap();
+        assert_eq!(ctx_scan.get(ClientId::AntigravityCli), env_files);
+
+        // 3. Excluded scan path skips Orca session cleanly in both scanners
+        let settings: ScannerSettings = serde_json::from_value(serde_json::json!({
+            "excludedScanPaths": {
+                "antigravity-cli": [orca_base.join("hash-bbb")]
+            }
+        }))
+        .unwrap();
+        let filtered = scan_all_clients_with_scanner_settings(
+            home.path().to_str().unwrap(),
+            &["antigravity-cli".to_string()],
+            false,
+            &settings,
+        );
+        let filtered_files = filtered.get(ClientId::AntigravityCli);
+        assert!(filtered_files.contains(&default_db));
+        assert!(filtered_files.contains(&orca_db_a));
+        assert!(!filtered_files.contains(&orca_db_b));
+
+        let ctx_excluded = ResolvedLocalSourceContext::capture(
+            Some(home.path().to_path_buf()),
+            false,
+            settings,
+        )
+        .unwrap();
+        let ctx_filtered = scan_all_clients_with_source_context(
+            &ctx_excluded,
+            &["antigravity-cli".to_string()],
+        )
+        .unwrap();
+        assert_eq!(ctx_filtered.get(ClientId::AntigravityCli), filtered_files);
     }
 }
