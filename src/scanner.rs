@@ -1533,8 +1533,9 @@ fn scan_all_clients_resolved_inner(
         }
     };
 
-    // The Windows `%APPDATA%` root, shared by the Kimi Work and VS Code task
-    // roots: only on Windows with environment roots enabled.
+    // The Windows `%APPDATA%` root, shared by the Kimi Work, VS Code task, and
+    // Orca Antigravity CLI session roots: only on Windows with environment
+    // roots enabled.
     let app_data = if cfg!(target_os = "windows") && use_env_roots {
         context.source_env_path("APPDATA")
     } else {
@@ -1938,8 +1939,9 @@ fn scan_all_clients_with_env_strategy_inner(
     let mut tasks: Vec<(ClientId, String, &str)> = Vec::new();
     let mut seen_scan_roots: HashSet<(ClientId, PathBuf)> = HashSet::new();
 
-    // The Windows `%APPDATA%` root, shared by the Kimi Work and VS Code task
-    // roots: only on Windows with environment roots enabled.
+    // The Windows `%APPDATA%` root, shared by the Kimi Work, VS Code task, and
+    // Orca Antigravity CLI session roots: only on Windows with environment
+    // roots enabled.
     let app_data = if cfg!(target_os = "windows") && use_env_roots {
         std::env::var_os("APPDATA")
             .filter(|value| !value.is_empty())
@@ -7430,10 +7432,50 @@ mod tests {
                 linked_conv_session.join("conversations"),
             )
             .unwrap();
+
+            let linked_root = dir.path().join("agy-sessions-link");
+            std::os::unix::fs::symlink(&sessions, &linked_root).unwrap();
+            assert!(
+                discover_orca_agy_conversation_dirs(&linked_root).is_empty(),
+                "symlinked sessions_dir root must be rejected"
+            );
         }
 
         let discovered = discover_orca_agy_conversation_dirs(&sessions);
         assert_eq!(discovered, vec![conv_a, conv_b]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_orca_agy_sessions_base_roots_windows_dedups_app_data() {
+        let home = PathBuf::from(r"C:\Users\example");
+        let default_roaming = home.join("AppData").join("Roaming");
+        let redirected = PathBuf::from(r"D:\Roaming");
+        assert_eq!(
+            orca_agy_sessions_base_roots(&home, None),
+            vec![default_roaming.join("orca").join("agy-sessions")]
+        );
+        assert_eq!(
+            orca_agy_sessions_base_roots(&home, Some(default_roaming.as_path())),
+            vec![default_roaming.join("orca").join("agy-sessions")]
+        );
+        assert_eq!(
+            orca_agy_sessions_base_roots(&home, Some(redirected.as_path())),
+            vec![
+                default_roaming.join("orca").join("agy-sessions"),
+                redirected.join("orca").join("agy-sessions"),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_orca_agy_sessions_base_roots_linux_is_empty() {
+        let home = PathBuf::from("/home/example");
+        assert!(orca_agy_sessions_base_roots(&home, None).is_empty());
+        assert!(
+            orca_agy_sessions_base_roots(&home, Some(Path::new("/tmp/appdata"))).is_empty()
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
