@@ -252,17 +252,16 @@ fn remote_fingerprint_golden() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    // `RESOLVER_CONTRACT_VERSION` 5 -> 6 moved all three. macOS measured on
-    // Apple hardware under Rust 1.96.1; Linux computed on a Mac with the
-    // `target_os` branches switched, a method that first reproduced the
-    // version-5 Linux value. Windows cannot be computed on a Mac: fill it in
-    // from the `actual = ...` line of CI's windows-latest leg.
+    // `RESOLVER_CONTRACT_VERSION` 6 -> 7 (Orca Antigravity CLI sessions,
+    // syrtis #627) moved all three. macOS measured on Apple hardware; Linux
+    // confirmed by CI's ubuntu-latest leg; Windows measured on CI's
+    // windows-latest leg (run 49279423060, job 151618055680).
     #[cfg(target_os = "macos")]
-    let expected = "41914933b575f31c52c0d8c0e5e85c58ee941b30f8dc871cabbb410e0e106ec2";
+    let expected = "58675b74fa7e222820d7c9174227c521aaef896642b38a43c085931442643e88";
     #[cfg(target_os = "linux")]
-    let expected = "18a321f080f118799c4fe8e4026c717bf5773bdc0e386228e70fd93216e9e899";
+    let expected = "a31c4f411e3c9af0ee90c8d59e955d6eb8d21331af514090bc6764d5d1741b14";
     #[cfg(target_os = "windows")]
-    let expected = "7d896999e098d437e56a6948823251bc85e32064bbeccb27b2ebeda6e106adaa";
+    let expected = "84411fc85eb75c6861e165df1948195d3463f718ddc59758c08ef0327b7531c6";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(

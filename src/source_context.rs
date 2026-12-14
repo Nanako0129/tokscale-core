@@ -231,7 +231,11 @@ const REMOTE_DOMAIN: &[u8] = b"tokenbar-remote-source-context-v1";
 /// 6: Copilot CLI event files under `<home>/.copilot/session-state` are a
 ///    usage source whenever Copilot is enabled (upstream #1601); before, only
 ///    the Desktop lane read that directory, for metadata.
-const RESOLVER_CONTRACT_VERSION: u32 = 6;
+/// 7: Orca isolated Antigravity CLI sessions under
+///    `~/Library/Application Support/orca/agy-sessions/*/conversations` (macOS)
+///    and `<roaming>/orca/agy-sessions/*/conversations` (Windows) are scanned
+///    under `antigravity-cli` (syrtis #627).
+const RESOLVER_CONTRACT_VERSION: u32 = 7;
 
 const ENV_HOME: &str = "HOME";
 const ENV_XDG_DATA_HOME: &str = "XDG_DATA_HOME";
@@ -534,9 +538,10 @@ impl ResolvedLocalSourceContext {
             ResolvedPathInput::unavailable(platform_config_dir.clone()),
         );
         // On Windows the injected platform roots *are* the roots the Cline,
-        // Roo Code, Kilo Code and Kimi Work lanes (`APPDATA`) and the Hermes
-        // lane (`LOCALAPPDATA`) reach for, so leaving these two keys derived
-        // from `home_dir` would skip an approved but redirected profile entirely:
+        // Roo Code, Kilo Code, Kimi Work, and Orca Antigravity CLI lanes
+        // (`APPDATA`) and the Hermes lane (`LOCALAPPDATA`) reach for, so leaving
+        // these two keys derived from `home_dir` would skip an approved but
+        // redirected profile entirely:
         // `fallback_source_env_path` would hand back `home/AppData/Roaming`
         // and `home/AppData/Local`, which the scanner already probes directly,
         // so the caller's roots would never be scanned at all.
@@ -544,7 +549,8 @@ impl ResolvedLocalSourceContext {
         // Only Windows, deliberately. Every consumer is guarded by
         // `cfg!(target_os = "windows")` at its call site in `scanner.rs` (the
         // `APPDATA` lookup shared by the Roo, Kilo Code and Cline roots, the
-        // Kimi Work one, and the Hermes `LOCALAPPDATA` one), so elsewhere these
+        // Kimi Work one, the Orca Antigravity CLI one, and the Hermes
+        // `LOCALAPPDATA` one), so elsewhere these
         // keys are never read and remapping them would churn the context identity —
         // what an approved source-scope token binds to — for no effect. Worse,
         // on macOS it would aim `APPDATA` at a real `Application Support` tree
@@ -2894,17 +2900,22 @@ mod tests {
         // files, upstream #1601) moved it again, only through that field. The
         // macOS value was measured on Apple hardware under Rust 1.96.1. The
         // Linux value was computed on a Mac by the same `target_os` switch,
-        // which first reproduced the version-5 Linux value above on this tree;
-        // CI's ubuntu-latest leg has not yet confirmed it.
+        // which first reproduced the version-5 Linux value above on this tree.
+        //
+        // `RESOLVER_CONTRACT_VERSION` 6 -> 7 (Orca isolated Antigravity CLI
+        // sessions under `<app-data>/orca/agy-sessions/*/conversations`,
+        // syrtis #627) moved it again, only through that field. The macOS
+        // value was measured on Apple hardware; the Linux value was confirmed
+        // by CI's ubuntu-latest leg (run 49279423060).
         #[cfg(target_os = "macos")]
         assert_eq!(
             identity,
-            "sc1:a6dff29af8325e28966280787b8655404f37d27d55b58f61668ad5e93f7b524c"
+            "sc1:9befa45176c1140b441ed59e3dc735de482107ba2bad4aa72afdd1f5fd93b421"
         );
         #[cfg(target_os = "linux")]
         assert_eq!(
             identity,
-            "sc1:8fc3b35b44de9aff2b6836615a6fbdb5c021e52721582d56d62d16be35673296"
+            "sc1:28db7f0c3cbf1b59df6675aabf2e3f9f025e947655aea442aee0a261ed852ed8"
         );
 
         // The raw-byte path encoding, unlike the identity, is genuinely
