@@ -254,15 +254,14 @@ fn remote_fingerprint_golden() {
         .collect();
     // `RESOLVER_CONTRACT_VERSION` 6 -> 7 (Orca Antigravity CLI sessions,
     // syrtis #627) moved all three. macOS measured on Apple hardware; Linux
-    // computed on a Mac with `target_os` branches switched (reproducing v6
-    // first). Windows cannot be computed on a Mac: fill it in from the
-    // `actual = ...` line of CI's windows-latest leg.
+    // confirmed by CI's ubuntu-latest leg; Windows measured on CI's
+    // windows-latest leg (run 49279423060, job 151618055680).
     #[cfg(target_os = "macos")]
     let expected = "58675b74fa7e222820d7c9174227c521aaef896642b38a43c085931442643e88";
     #[cfg(target_os = "linux")]
     let expected = "a31c4f411e3c9af0ee90c8d59e955d6eb8d21331af514090bc6764d5d1741b14";
     #[cfg(target_os = "windows")]
-    let expected = "WINDOWS_PLACEHOLDER_TO_BE_FILLED_FROM_CI";
+    let expected = "84411fc85eb75c6861e165df1948195d3463f718ddc59758c08ef0327b7531c6";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(

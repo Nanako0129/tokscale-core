@@ -2905,9 +2905,8 @@ mod tests {
         // `RESOLVER_CONTRACT_VERSION` 6 -> 7 (Orca isolated Antigravity CLI
         // sessions under `<app-data>/orca/agy-sessions/*/conversations`,
         // syrtis #627) moved it again, only through that field. The macOS
-        // value was measured on Apple hardware; the Linux value was computed
-        // on a Mac by the same `target_os` switch (reproducing v6 first) and
-        // awaits confirmation by CI's ubuntu-latest leg.
+        // value was measured on Apple hardware; the Linux value was confirmed
+        // by CI's ubuntu-latest leg (run 49279423060).
         #[cfg(target_os = "macos")]
         assert_eq!(
             identity,
