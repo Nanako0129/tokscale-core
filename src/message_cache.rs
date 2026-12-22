@@ -809,7 +809,7 @@ impl ShardStamps {
 
     /// The shard `path` is cached in, and its stamp if there is one to trust.
     pub(crate) fn of(&self, path: &Path) -> Option<(usize, Option<FileStamp>)> {
-        let index = CacheKey::new(self.identity, path).shard().index;
+        let index = self.index_of(path);
         Some((index, self.by_index[index]?))
     }
 
@@ -831,8 +831,18 @@ impl ShardStamps {
             .collect()
     }
 
-    pub(crate) fn to_saved(&self) -> SavedShardStamps {
-        self.by_index.clone()
+    /// The stamps, except those of `unsaved` shards: these count as changed
+    /// from then on.
+    pub(crate) fn to_saved(&self, unsaved: &HashSet<usize>) -> SavedShardStamps {
+        let mut stamps = self.by_index.clone();
+        for &index in unsaved {
+            stamps[index] = None;
+        }
+        stamps
+    }
+
+    pub(crate) fn index_of(&self, path: &Path) -> usize {
+        CacheKey::new(self.identity, path).shard().index
     }
 }
 
@@ -1627,12 +1637,27 @@ pub(crate) struct CachedSourceEntry {
 }
 
 impl CachedSourceEntry {
+    /// Whether dropping `other` loses nothing: each of its turns is here too,
+    /// with at least its tokens (one copy can be from before a turn was final).
     fn has_all_turns_of(&self, other: &Self) -> bool {
-        let keys = |entry: &Self| -> HashSet<String> {
-            let messages = entry.messages.iter();
-            messages.filter_map(|m| m.dedup_key.clone()).collect()
-        };
-        self.messages.len() >= other.messages.len() && keys(self).is_superset(&keys(other))
+        let turns: HashMap<&str, &crate::TokenBreakdown> = self
+            .messages
+            .iter()
+            .filter_map(|m| Some((m.dedup_key.as_deref()?, &m.tokens)))
+            .collect();
+        self.messages.len() >= other.messages.len()
+            && other.messages.iter().all(|m| {
+                let Some(key) = m.dedup_key.as_deref() else {
+                    return true;
+                };
+                turns.get(key).is_some_and(|mine| {
+                    mine.input >= m.tokens.input
+                        && mine.output >= m.tokens.output
+                        && mine.cache_read >= m.tokens.cache_read
+                        && mine.cache_write >= m.tokens.cache_write
+                        && mine.reasoning >= m.tokens.reasoning
+                })
+            })
     }
 
     pub(crate) fn new(
@@ -2874,16 +2899,24 @@ impl SourceMessageCache {
         self.prune_missing_files_in(None);
     }
 
-    /// Whether everything it needed of `identity`'s was read, and what changed
-    /// is written.
-    pub(crate) fn is_saved(&self, identity: CacheIdentity) -> bool {
-        let is_its = |key: &CacheKey| key.namespace == identity.namespace;
-        let shard_is_its = |shard: &CacheShardKey| shard.namespace == identity.namespace;
-        !self.dirty_keys.iter().any(is_its)
-            && !self.deleted_keys.keys().any(is_its)
-            && !self.rewrite_shards.iter().any(shard_is_its)
-            && !self.unreadable_shards.iter().any(shard_is_its)
-            && !self.unloaded_namespaces.contains(identity.namespace)
+    /// The shards of `identity`'s that it could not read, or has changes for
+    /// that are not written. `None` for all.
+    pub(crate) fn unsaved_shards(&self, identity: CacheIdentity) -> Option<HashSet<usize>> {
+        if self.unloaded_namespaces.contains(identity.namespace) {
+            return None;
+        }
+        let of_keys = self.dirty_keys.iter().chain(self.deleted_keys.keys());
+        let shards = of_keys
+            .filter(|key| key.namespace == identity.namespace)
+            .map(CacheKey::shard)
+            .chain(self.rewrite_shards.iter().cloned())
+            .chain(self.unreadable_shards.iter().cloned());
+        Some(
+            shards
+                .filter(|shard| shard.namespace == identity.namespace)
+                .map(|shard| shard.index)
+                .collect(),
+        )
     }
 
     pub(crate) fn scan_roots(&self) -> &[PathBuf] {

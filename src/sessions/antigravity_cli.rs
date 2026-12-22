@@ -126,7 +126,11 @@ pub(crate) fn remember_parsed_dbs(mut saved: Vec<SavedDb>) {
     let Ok(mut memo) = parsed_db_memo().lock() else {
         return;
     };
-    for db in saved {
+    for mut db in saved {
+        // The time zone can be another one now.
+        for message in &mut db.messages {
+            message.date = super::timestamp_to_date(message.timestamp);
+        }
         let client = if db.extension {
             EXTENSION_CLIENT
         } else {
@@ -1155,8 +1159,9 @@ mod tests {
             let mut memo = parsed_db_memo().lock().unwrap();
             memo.remove(&(path.clone(), CLI_CLIENT));
         };
-        let before = saved();
+        let mut before = saved();
         assert_eq!(before.len(), 1);
+        before[0].messages[0].date = "saved in another time zone".to_string();
         forget();
         assert!(saved().is_empty(), "control");
         remember_parsed_dbs(before);

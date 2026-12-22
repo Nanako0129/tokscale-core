@@ -5937,9 +5937,9 @@ fn scan_messages_streaming_from_scan_result(
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
     lane_cache.release_clean_namespace(claude_identity);
-    let claude_saved = claude_cache
+    let claude_unsaved = claude_cache
         .as_ref()
-        .map(|cache| cache.is_saved(claude_identity));
+        .map(|cache| cache.unsaved_shards(claude_identity));
     if let Some(cache) = claude_cache {
         source_cache.reads.absorb(cache.reads);
     }
@@ -6190,9 +6190,9 @@ fn scan_messages_streaming_from_scan_result(
     }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
     lane_cache.release_clean_namespace(codex_identity);
-    let codex_saved = codex_cache
+    let codex_unsaved = codex_cache
         .as_ref()
-        .map(|cache| cache.is_saved(codex_identity));
+        .map(|cache| cache.unsaved_shards(codex_identity));
     if let Some(cache) = codex_cache {
         source_cache.reads.absorb(cache.reads);
     }
@@ -7321,25 +7321,25 @@ fn scan_messages_streaming_from_scan_result(
 
     source_cache.save_if_dirty();
     if hold {
-        for (lane, paths, shards, held, saved) in [
+        for (lane, paths, shards, held, unsaved) in [
             (
                 &claude_held_lane,
                 claude_paths,
                 &claude_shards,
                 &claude_held,
-                claude_saved.unwrap_or_else(|| source_cache.is_saved(claude_identity)),
+                claude_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(claude_identity)),
             ),
             (
                 &codex_held_lane,
                 codex_paths,
                 &codex_shards,
                 &codex_held,
-                codex_saved.unwrap_or_else(|| source_cache.is_saved(codex_identity)),
+                codex_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(codex_identity)),
             ),
         ] {
             // Without paths the lane was not scanned.
             if !paths.is_empty() {
-                hot_store::scanned(lane, paths, shards, &held.gone, saved);
+                hot_store::scanned(lane, paths, shards, &held.gone, unsaved);
             }
         }
     }
@@ -18524,6 +18524,7 @@ mod tests {
         scan_and_count_shards(&home, &clients);
         crate::save_held_sources();
         restart();
+        crate::save_held_sources(); // before any scan: must not replace the file
         assert_eq!(scan_and_count_shards(&home, &clients), (expected, 0));
 
         // What happened while no process ran: one source grew, one was
@@ -18636,14 +18637,18 @@ mod tests {
 
         // It alone still has a turn that was rewritten away before the real
         // path was read.
-        let with_more = |extra: bool| {
+        let with_more = |extra: Option<(&str, i64)>| {
             let mut cache = message_cache::SourceMessageCache::load();
-            let entry = cache.get(identity, &second).unwrap();
+            let entry = cache.get(identity, &path).unwrap();
             let mut messages = entry.messages.clone();
             messages.truncate(1);
-            if extra {
+            if let Some((key, output)) = extra {
                 let mut old = messages[0].clone();
-                old.dedup_key = Some("msg_old:req_old".to_string());
+                old.dedup_key = Some(key.to_string());
+                old.tokens.output = output;
+                if messages[0].dedup_key == old.dedup_key {
+                    messages.clear();
+                }
                 messages.push(old);
             }
             let fingerprint = entry.fingerprint.clone();
@@ -18659,10 +18664,12 @@ mod tests {
             ));
             cache.save_if_dirty();
         };
-        with_more(true);
-        assert_eq!(scan(&[]), [1]);
-        assert!(cached(&second), "it has the only copy");
-        with_more(false);
+        for (key, output) in [("msg_old:req_old", 5), ("msg_one:req_one", 500)] {
+            with_more(Some((key, output)));
+            assert_eq!(scan(&[]), [1]);
+            assert!(cached(&second), "it has the only full copy of {key}");
+        }
+        with_more(None);
 
         assert_eq!(scan(&[]), [1]);
         assert!(!cached(&second));

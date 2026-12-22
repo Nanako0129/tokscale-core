@@ -66,6 +66,11 @@ pub(crate) fn read_saved(cache_root: &Path) {
 
 /// Writes what is held to one file per cache folder.
 pub(crate) fn save() {
+    // In the order `read_saved` takes them.
+    let read = READ.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if !is_enabled() {
+        return;
+    }
     let mut by_root: HashMap<PathBuf, Vec<(Lane, SavedLane)>> = HashMap::new();
     for (lane, held) in lock().iter() {
         // Without `shards` no scan of it has finished.
@@ -86,7 +91,10 @@ pub(crate) fn save() {
     let mut databases = crate::sessions::antigravity_cli::parsed_dbs();
     let own_root = crate::message_cache::resolved_cache_root(None);
     if let Some(root) = own_root.as_ref().filter(|_| !databases.is_empty()) {
-        by_root.entry(root.clone()).or_default();
+        // Before its file was read, it has more than this process does.
+        if read.contains(root) {
+            by_root.entry(root.clone()).or_default();
+        }
     }
     for (root, lanes) in by_root {
         let databases = if own_root.as_ref() == Some(&root) {
@@ -446,21 +454,23 @@ pub(crate) fn lookup(
 }
 
 /// Call at the end of a scan of `paths`, with the `shards` its `lookup` got and
-/// what that found gone. `saved`: whether the entries of deleted files are
-/// pruned and that is written. Until it is, every lookup finds the same again.
+/// what that found gone. `unsaved`: the shards that were not read, or not
+/// written after pruning, `None` for all. The next lookup finds theirs again.
 pub(crate) fn scanned(
     lane: &Lane,
     paths: &[PathBuf],
     shards: &ShardStamps,
     gone: &[PathBuf],
-    saved: bool,
+    unsaved: Option<HashSet<usize>>,
 ) {
     if let Some(this) = lock().get_mut(lane) {
-        if saved {
-            this.shards = Some(shards.to_saved());
+        if let Some(unsaved) = unsaved {
+            this.shards = Some(shards.to_saved(&unsaved));
             for path in gone {
-                this.known.remove(path);
-                this.sources.remove(path);
+                if !unsaved.contains(&shards.index_of(path)) {
+                    this.known.remove(path);
+                    this.sources.remove(path);
+                }
             }
         }
         for path in paths {
