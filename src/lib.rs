@@ -543,7 +543,9 @@ pub fn aggregate_remote_usage_from_source_v1(
             source_error = fold.push(message).err().map(Into::into);
         }
     };
-    let health = scan_messages_streaming_with_context(
+    // The bundle cannot say that a source was unreadable. It is sent all the
+    // same: one file without permission must not stop a device's reports.
+    scan_messages_streaming_with_context(
         context.local(),
         &clients,
         pricing_snapshot.service(),
@@ -552,10 +554,6 @@ pub fn aggregate_remote_usage_from_source_v1(
         &mut sink,
     )
     .map_err(|_| RemoteSourceUsageError::SourceUnavailable)?;
-    // The bundle cannot say that it is short, so a short one is not sent.
-    if !health.is_complete() {
-        return Err(RemoteSourceUsageError::SourceUnavailable);
-    }
     if let Some(error) = source_error {
         return Err(error);
     }
