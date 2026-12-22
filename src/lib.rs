@@ -4681,8 +4681,11 @@ impl<'a> ScanPricingCache<'a> {
                 let Some(entry) = entry else {
                     return;
                 };
-                let estimate =
-                    pricing::lookup::compute_cost_and_coverage_for_cached(&entry, &message.tokens);
+                let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(
+                    &entry,
+                    &message.tokens,
+                    Some(message.timestamp),
+                );
                 apply_cost_estimate(message, estimate);
                 return;
             }
@@ -4691,7 +4694,11 @@ impl<'a> ScanPricingCache<'a> {
         let Some(entry) = resolved else {
             return;
         };
-        let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(entry, &message.tokens);
+        let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(
+            entry,
+            &message.tokens,
+            Some(message.timestamp),
+        );
         apply_cost_estimate(message, estimate);
     }
 
@@ -7042,10 +7049,11 @@ fn apply_pricing_if_available(
         return;
     };
 
-    let Some(estimate) = pricing.estimate_cost_with_provider(
+    let Some(estimate) = pricing.estimate_cost_with_provider_at(
         &message.model_id,
         Some(&message.provider_id),
         &message.tokens,
+        Some(message.timestamp),
     ) else {
         return;
     };
@@ -20844,6 +20852,77 @@ mod tests {
 
         assert_eq!(msg.cost, 0.02);
         assert_eq!(msg.cost_source, CostSource::Estimated);
+    }
+
+    /// Both pricing seams, the shared one and the streaming scan's cache, must
+    /// price a message at the rates in force when it was sent.
+    #[test]
+    fn test_apply_pricing_uses_the_rates_in_force_at_the_message_timestamp() {
+        let row = |off_peak: bool| -> pricing::ModelPricing {
+            let mut row = serde_json::json!({
+                "input_cost_per_token": 3e-7,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 6e-9,
+            });
+            if off_peak {
+                row["off_peak_pricing"] = serde_json::json!({
+                    "input_cost_per_token": 1.5e-7,
+                    "output_cost_per_token": 6e-7,
+                    "cache_read_input_token_cost": 3e-9,
+                    "windows": [
+                        {"hours_utc": ["00:00-01:00", "04:00-06:00", "10:00-00:00"], "weekdays": [1, 2, 3, 4, 5]},
+                        {"hours_utc": "00:00-00:00", "weekdays": [6, 7]}
+                    ]
+                });
+            }
+            serde_json::from_value(row).unwrap()
+        };
+        let service = pricing::PricingService::new(
+            HashMap::from([
+                ("timed-model".to_string(), row(true)),
+                ("flat-model".to_string(), row(false)),
+            ]),
+            HashMap::new(),
+        );
+        let costs = |model: &str, timestamp: i64| {
+            let message = UnifiedMessage::new(
+                "codex",
+                model,
+                "provider",
+                "session-1",
+                timestamp,
+                TokenBreakdown {
+                    input: 1_000_000,
+                    output: 700_000,
+                    cache_read: 10_000_000,
+                    cache_write: 0,
+                    reasoning: 300_000,
+                    cache_write_1h: 0,
+                },
+                0.0,
+            );
+            let mut shared = message.clone();
+            apply_pricing_if_available(&mut shared, Some(&service));
+            let mut streamed = message;
+            ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
+            assert_eq!(shared.cost, streamed.cost);
+            assert_eq!(shared.cost_source, CostSource::Estimated);
+            shared.cost
+        };
+        let at = |rfc3339: &str| {
+            chrono::DateTime::parse_from_rfc3339(rfc3339)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let (peak, off_peak) = (at("2026-12-22T02:00:00Z"), at("2026-12-22T12:00:00Z"));
+
+        let published = 0.3 + 1.2 + 0.06;
+        assert!((costs("timed-model", peak) - published).abs() < 1e-9);
+        assert!((costs("timed-model", off_peak) - published / 2.0).abs() < 1e-9);
+        // A message with no usable timestamp keeps the published rates.
+        assert!((costs("timed-model", 0) - published).abs() < 1e-9);
+        // A row without off-peak rates costs the same at any hour.
+        assert_eq!(costs("flat-model", peak), costs("flat-model", off_peak));
     }
 
     #[test]
