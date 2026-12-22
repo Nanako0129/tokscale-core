@@ -6580,6 +6580,19 @@ mod tests {
         )
         .unwrap();
 
+        // Key the cache by the scanner's own spelling of the path (mixed
+        // separators on Windows), not the one the fixture was written with.
+        // Otherwise the parser 4 entry below is never looked up there.
+        let home = source_home.path().to_str().unwrap();
+        let source = crate::scanner::scan_all_clients_with_scanner_settings(
+            home,
+            &["grok".to_string()],
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        )
+        .get(ClientId::Grok)[0]
+            .clone();
+
         let current = CacheIdentity::for_client(ClientId::Grok);
         let v4 = CacheIdentity {
             namespace: current.namespace,
@@ -6614,7 +6627,7 @@ mod tests {
 
         let mut streamed = Vec::new();
         crate::scan_messages_streaming(
-            source_home.path().to_str().unwrap(),
+            home,
             &["grok".to_string()],
             None,
             false,
