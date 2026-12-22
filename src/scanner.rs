@@ -427,13 +427,15 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A file found by the walk, and whether that entry is itself a symlink.
+/// A file found by the walk, and whether [`FileKeys`] must resolve it on its
+/// own: a symlink, or a scan root that is itself a file. Names the walk read
+/// from a directory are spelled as on disk; a root is spelled as configured.
 type ScannedFile = (PathBuf, bool);
 
 /// The name one physical file is known by across overlapping scan roots: what
-/// `canonicalize(file)` returns. Only a symlink can resolve to something other
-/// than its resolved parent plus its own name, so each parent directory is
-/// resolved once and only symlinks are resolved on their own.
+/// `canonicalize(file)` returns. For an entry read from a directory, only a
+/// symlink can resolve to something other than its resolved parent plus its own
+/// name, so each parent directory is resolved once.
 #[derive(Default)]
 struct FileKeys {
     /// `None` for a directory that did not resolve.
@@ -453,8 +455,8 @@ impl FileKeys {
         std::fs::canonicalize(path).ok()
     }
 
-    fn key(&mut self, file: &Path, is_symlink: bool) -> PathBuf {
-        if !is_symlink {
+    fn key(&mut self, file: &Path, resolve_alone: bool) -> PathBuf {
+        if !resolve_alone {
             // A bare relative name has an empty parent, which does not resolve.
             if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
                 if !self.parents.contains_key(parent) {
@@ -635,8 +637,8 @@ fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) ->
             }
         })
         .map(|e| {
-            let is_symlink = e.path_is_symlink();
-            (e.into_path(), is_symlink)
+            let resolve_alone = e.path_is_symlink() || e.depth() == 0;
+            (e.into_path(), resolve_alone)
         })
         .collect();
     // Sort for deterministic ordering. sort_unstable() is sufficient (no stability
@@ -1919,8 +1921,8 @@ fn scan_all_clients_resolved_inner(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut file_keys = FileKeys::default();
     for (client_id, files) in scan_results {
-        for (file, is_symlink) in files {
-            if seen.insert(file_keys.key(&file, is_symlink)) {
+        for (file, resolve_alone) in files {
+            if seen.insert(file_keys.key(&file, resolve_alone)) {
                 result.get_mut(client_id).push(file);
             }
         }
@@ -2445,8 +2447,8 @@ fn scan_all_clients_with_env_strategy_inner(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut file_keys = FileKeys::default();
     for (client_id, files) in scan_results {
-        for (file, is_symlink) in files {
-            if seen.insert(file_keys.key(&file, is_symlink)) {
+        for (file, resolve_alone) in files {
+            if seen.insert(file_keys.key(&file, resolve_alone)) {
                 result.get_mut(client_id).push(file);
             }
         }
@@ -7618,11 +7620,11 @@ mod tests {
     /// exactly what `canonicalize` on that entry gives.
     fn assert_keys_match_canonicalize(keys: &mut FileKeys, root: &Path) -> usize {
         let files = scan_directory_path(root, "*.jsonl", &[]);
-        for (file, is_symlink) in &files {
+        for (file, resolve_alone) in &files {
             let expected = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
             // Compare the bytes: `Path` equality ignores `.` components.
             assert_eq!(
-                keys.key(file, *is_symlink).as_os_str(),
+                keys.key(file, *resolve_alone).as_os_str(),
                 expected.as_os_str(),
                 "{}",
                 file.display()
@@ -7666,19 +7668,20 @@ mod tests {
             walked += assert_keys_match_canonicalize(&mut keys, &root);
         }
         // A case-insensitive volume (the macOS default) reaches the same
-        // files under another spelling.
+        // files under another spelling, also when the root is a file.
         if base.join("real").is_dir() {
             walked += assert_keys_match_canonicalize(&mut keys, &base.join("real"));
+            walked += assert_keys_match_canonicalize(&mut keys, &base.join("Real/A.jsonl"));
         }
         assert!(walked >= 20, "walked {walked}");
 
         // A broken link and a file under a directory that is gone keep the
         // name they were found under.
-        for (path, is_symlink) in [
+        for (path, resolve_alone) in [
             (base.join("Real/broken.jsonl"), true),
             (base.join("gone/x.jsonl"), false),
         ] {
-            assert_eq!(keys.key(&path, is_symlink), path);
+            assert_eq!(keys.key(&path, resolve_alone), path);
         }
     }
 
@@ -7706,6 +7709,9 @@ mod tests {
                 2
             );
         }
+        // A root that is a file keeps the spelling it was configured with.
+        let file = Path::new(&plain).join("A.jsonl");
+        assert_eq!(assert_keys_match_canonicalize(&mut keys, &file), 1);
     }
 
     /// Both scan paths resolve a directory once however many files it holds,
