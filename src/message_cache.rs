@@ -2092,6 +2092,9 @@ pub(crate) struct SourceMessageCache {
     scan_roots: Vec<PathBuf>,
     /// What the scan using this cache could not read.
     pub(crate) reads: ReadLog,
+    /// Shards that failed to load. This cache never saves them: what it holds
+    /// for them lacks what only the file has.
+    unreadable_shards: HashSet<CacheShardKey>,
 }
 
 /// Whether a cached source was deleted, as opposed to being out of reach: an
@@ -2128,24 +2131,6 @@ impl SourceMessageCache {
     /// pruning happens as each namespace is loaded.
     pub(crate) fn set_scan_roots(&mut self, roots: Vec<PathBuf>) {
         self.scan_roots = roots;
-    }
-
-    /// Sources of `identity` cached under `directory`, for a walk that could
-    /// not list it.
-    pub(crate) fn cached_paths_under(
-        &self,
-        identity: CacheIdentity,
-        directory: &Path,
-    ) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self
-            .entries
-            .keys()
-            .filter(|key| key.namespace == identity.namespace)
-            .map(|key| key.path.to_path_buf())
-            .filter(|path| path.starts_with(directory))
-            .collect();
-        paths.sort_unstable();
-        paths
     }
 
     /// The entry that stands in for a source whose read failed.
@@ -2209,6 +2194,7 @@ impl SourceMessageCache {
                 &shard_root,
                 &error,
             );
+            self.record_unloaded(identity, &shard_root, &error);
             return;
         }
         let lock_file = match OpenOptions::new()
@@ -2225,11 +2211,13 @@ impl SourceMessageCache {
                     &lock_path,
                     &error,
                 );
+                self.record_unloaded(identity, &lock_path, &error);
                 return;
             }
         };
         if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
+            self.record_unloaded(identity, &lock_path, &error);
             return;
         }
         self.read_namespace_with_mode(
@@ -2415,7 +2403,7 @@ impl SourceMessageCache {
         cache_root_is_resolved: bool,
         only: Option<&[(CacheIdentity, &Path)]>,
     ) -> Self {
-        let failed_load = || Self {
+        let unloaded = || Self {
             cache_root: if cache_root_is_resolved {
                 cache_root.clone()
             } else {
@@ -2424,8 +2412,25 @@ impl SourceMessageCache {
             cache_root_is_resolved,
             ..Self::default()
         };
+        let failed_load = |path: &Path, error: &std::io::Error| {
+            let cache = unloaded();
+            match only {
+                Some(sources) => {
+                    for (identity, _) in sources {
+                        cache.record_unloaded(*identity, path, error);
+                    }
+                }
+                // A full load belongs to no one client.
+                None => {
+                    if let Some(class) = classify_io(error) {
+                        cache.reads.record("cache", path, class);
+                    }
+                }
+            }
+            cache
+        };
         let Some(root) = cache_root.as_deref() else {
-            return failed_load();
+            return unloaded();
         };
         let shard_root = root.join(CACHE_SHARD_DIRNAME);
         let lock_path = root.join(CACHE_LOCK_FILENAME);
@@ -2435,7 +2440,7 @@ impl SourceMessageCache {
                 &shard_root,
                 &error,
             );
-            return failed_load();
+            return failed_load(&shard_root, &error);
         }
         let lock_file = match OpenOptions::new()
             .read(true)
@@ -2451,12 +2456,12 @@ impl SourceMessageCache {
                     &lock_path,
                     &error,
                 );
-                return failed_load();
+                return failed_load(&lock_path, &error);
             }
         };
         if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
-            return failed_load();
+            return failed_load(&lock_path, &error);
         }
 
         let mut cache = Self {
@@ -2490,6 +2495,13 @@ impl SourceMessageCache {
 
         cache.dirty = !cache.rewrite_shards.is_empty();
         cache
+    }
+
+    /// Notes that `identity`'s entries could not be loaded.
+    fn record_unloaded(&self, identity: CacheIdentity, path: &Path, error: &std::io::Error) {
+        if let Some(class) = classify_io(error) {
+            self.reads.record(identity.namespace, path, class);
+        }
     }
 
     fn pending_entries(
@@ -2548,11 +2560,19 @@ impl SourceMessageCache {
                     &parser_dir,
                     &error,
                 );
+                self.record_unloaded(identity, &parser_dir, &error);
                 return;
             }
         };
 
-        for dir_entry in read_dir.filter_map(Result::ok) {
+        for dir_entry in read_dir {
+            let dir_entry = match dir_entry {
+                Ok(dir_entry) => dir_entry,
+                Err(error) => {
+                    self.record_unloaded(identity, &parser_dir, &error);
+                    continue;
+                }
+            };
             let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
                 continue;
             };
@@ -2637,6 +2657,7 @@ impl SourceMessageCache {
                     path,
                     classify_io(&error).unwrap_or(ReadErrorClass::Io),
                 );
+                self.unreadable_shards.insert(shard_key);
             }
         }
     }
@@ -2872,6 +2893,9 @@ impl SourceMessageCache {
 
         let mut successful_shards = HashSet::new();
         for shard_key in affected_shards {
+            if self.unreadable_shards.contains(&shard_key) {
+                continue;
+            }
             let Some(identity) = CacheIdentity::current_for_namespace(&shard_key.namespace) else {
                 continue;
             };
@@ -3414,6 +3438,18 @@ impl<'de> Deserialize<'de> for SkipByteSeq {
     }
 }
 
+/// A refused file, or a directory in the shard's place, stays that way: it is
+/// treated as invalid, so the next save replaces it. Any other failure may
+/// pass, and the file is left as it is.
+fn shard_read_error(error: std::io::Error) -> ShardReadStatus {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory => {
+            ShardReadStatus::Invalid(error.to_string())
+        }
+        _ => ShardReadStatus::Unreadable(error),
+    }
+}
+
 fn read_shard_with_limit(
     path: &Path,
     identity: CacheIdentity,
@@ -3438,11 +3474,11 @@ fn read_shard_with_limit_mode(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ShardReadStatus::Missing
         }
-        Err(error) => return ShardReadStatus::Unreadable(error),
+        Err(error) => return shard_read_error(error),
     };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
-        Err(error) => return ShardReadStatus::Unreadable(error),
+        Err(error) => return shard_read_error(error),
     };
     if metadata.len() > max_shard_bytes {
         return ShardReadStatus::Invalid(format!(
@@ -3461,7 +3497,7 @@ fn read_shard_with_limit_mode(
             return match *error {
                 // A file that ends early is truncated, which is corruption.
                 bincode::ErrorKind::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof => {
-                    ShardReadStatus::Unreadable(io)
+                    shard_read_error(io)
                 }
                 other => ShardReadStatus::Invalid(other.to_string()),
             };

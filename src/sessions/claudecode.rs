@@ -442,7 +442,7 @@ fn build_parent_subagent_type_lookup(parent_path: &Path) -> Option<HashMap<Strin
     // tool_use_id → agentId (from tool_result text)
     let mut agent_id_links: HashMap<String, String> = HashMap::new();
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,

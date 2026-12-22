@@ -216,7 +216,7 @@ pub fn parse_micode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     // to avoid falsely merging two different messages that share a rowid.
     let db_namespace = db_path.to_string_lossy().to_string();
 
-    for row_result in rows {
+    for row_result in rows.map(NoteSqlite::noted) {
         let (row_id, session_id, data_json, row_workspace_root) = match row_result {
             Ok(r) => r,
             Err(_) => continue,

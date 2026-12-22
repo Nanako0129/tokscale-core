@@ -19,7 +19,7 @@ use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -235,7 +235,7 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
         let reader = BufReader::new(jsonl_file);
         let mut pending_prompt: Option<(usize, Option<i64>)> = None;
 
-        for line in reader.lines() {
+        for line in crate::sessions::utils::readable_lines(reader) {
             let line = match line {
                 Ok(l) => l,
                 Err(_) => continue,
@@ -529,9 +529,6 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
     let messages_path = path.with_file_name("messages.jsonl");
-    if !messages_path.is_file() {
-        return Vec::new();
-    }
     let jsonl_file = match crate::source_health::open(&messages_path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
@@ -559,7 +556,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut flat_model_id: Option<String> = None;
     let mut flat_assistant_turns = 0i32;
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(line) => line,
             Err(_) => continue,

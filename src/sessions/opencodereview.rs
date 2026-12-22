@@ -8,7 +8,7 @@ use super::UnifiedMessage;
 use crate::{pricing, provider_identity, TokenBreakdown};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 pub fn parse_opencodereview_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -24,7 +24,7 @@ pub fn parse_opencodereview_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut messages = Vec::new();
     let mut seen = HashSet::new();
 
-    for line in BufReader::new(file).lines() {
+    for line in crate::sessions::utils::readable_lines(BufReader::new(file)) {
         let Ok(line) = line else {
             continue;
         };

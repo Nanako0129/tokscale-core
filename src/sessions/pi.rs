@@ -11,7 +11,7 @@ use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 /// Pi session header (first line of JSONL)
@@ -157,7 +157,7 @@ pub(crate) fn parse_pi_format_file(
     let mut workspace_key: Option<String> = None;
     let mut workspace_label: Option<String> = None;
     let mut agent: Option<String> = None;
-    for (line_index, line) in reader.lines().enumerate() {
+    for (line_index, line) in crate::sessions::utils::readable_lines(reader).enumerate() {
         // An invalid-UTF-8 line costs only itself: `Lines` has consumed its
         // bytes, so the next call reads the following record (upstream #1095).
         let line = match line {

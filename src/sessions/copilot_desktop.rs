@@ -109,7 +109,7 @@ pub fn parse_copilot_desktop_db(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => Some(session_row_to_message(db_path, row)),
         Err(err) => {
             warn!(
@@ -231,7 +231,9 @@ fn read_session_state_metadata(db_path: &Path, session_id: &str) -> SessionState
 }
 
 fn read_events_metadata(events_path: &Path) -> SessionStateMetadata {
-    let file = match crate::source_health::open(events_path) {
+    // Model and workspace names only, never usage: a failure is not the
+    // database's.
+    let file = match std::fs::File::open(events_path) {
         Ok(file) => file,
         Err(_) => return SessionStateMetadata::default(),
     };

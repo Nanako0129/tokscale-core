@@ -543,7 +543,7 @@ pub fn aggregate_remote_usage_from_source_v1(
             source_error = fold.push(message).err().map(Into::into);
         }
     };
-    scan_messages_streaming_with_context(
+    let health = scan_messages_streaming_with_context(
         context.local(),
         &clients,
         pricing_snapshot.service(),
@@ -552,6 +552,10 @@ pub fn aggregate_remote_usage_from_source_v1(
         &mut sink,
     )
     .map_err(|_| RemoteSourceUsageError::SourceUnavailable)?;
+    // The bundle cannot say that it is short, so a short one is not sent.
+    if !health.is_complete() {
+        return Err(RemoteSourceUsageError::SourceUnavailable);
+    }
     if let Some(error) = source_error {
         return Err(error);
     }
@@ -1015,57 +1019,30 @@ fn build_codex_cache_entry(
     ))
 }
 
-/// Records what discovery could not read, and on a full scan puts back the
-/// sources the cache holds there, so their lanes meet the same failure and
-/// serve the entry instead of nothing.
-fn restore_unreachable_sources(
+/// Adds what discovery could not read to the scan's health. Cached entries
+/// there are kept (see `source_is_deleted`) and return with a later scan.
+fn record_discovery_failures(
     scan_result: &mut scanner::ScanResult,
-    source_cache: &mut message_cache::SourceMessageCache,
-    full_scan: bool,
+    source_cache: &message_cache::SourceMessageCache,
 ) {
     for failure in std::mem::take(&mut scan_result.read_failures) {
         source_cache
             .reads
             .record(failure.client.as_str(), &failure.path, failure.error);
-        if !full_scan {
-            continue;
-        }
-        let identity = message_cache::CacheIdentity::for_client(failure.client);
-        source_cache.ensure_namespace_loaded(identity);
-        for path in source_cache.cached_paths_under(identity, &failure.path) {
-            let list = if failure.would_list(&path) {
-                if failure.client == ClientId::Copilot
-                    && path.starts_with(&failure.path)
-                    && failure.path.ends_with("session-state")
-                {
-                    &mut scan_result.copilot_session_state_files
-                } else {
-                    scan_result.get_mut(failure.client)
-                }
-            } else if path == failure.path {
-                // A database that could not be looked at.
-                let single = match failure.client {
-                    ClientId::OpenCode => {
-                        if !scan_result.opencode_dbs.contains(&path) {
-                            scan_result.opencode_dbs.push(path);
-                        }
-                        continue;
-                    }
-                    ClientId::Copilot => &mut scan_result.copilot_desktop_db,
-                    ClientId::Zed => &mut scan_result.zed_db,
-                    ClientId::Zcode => &mut scan_result.zcode_db,
-                    _ => continue,
-                };
-                single.get_or_insert(path);
-                continue;
-            } else {
-                continue;
-            };
-            if !list.contains(&path) {
-                list.push(path);
-            }
-        }
     }
+}
+
+/// The failure to report for a source that has no fingerprint though its file
+/// is still there and the cache can answer for it. A transcript's sidecar can
+/// fail where the transcript itself reads.
+fn unfingerprinted_error(
+    source_cache: &message_cache::SourceMessageCache,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+) -> Option<ReadErrorClass> {
+    let gone = std::fs::metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (!gone && source_cache.fallback(identity, path).is_some()).then_some(ReadErrorClass::Io)
 }
 
 /// The result of parsing a source that missed the cache. A failed read is
@@ -1438,6 +1415,12 @@ fn parse_all_messages_with_health(
             fingerprint_from_path(path, cached.map(|entry| &entry.fingerprint))
         else {
             let (parsed, error) = source_health::watch(|| parse(path));
+            // Claude alone fingerprints sidecars its parse does not open.
+            let error = error.or_else(|| {
+                (identity.namespace() == ClientId::Claude.as_str())
+                    .then(|| unfingerprinted_error(source_cache, identity, path))
+                    .flatten()
+            });
             if let Some(outcome) = error.and_then(stand_in) {
                 return outcome;
             }
@@ -1702,11 +1685,7 @@ fn parse_all_messages_with_health(
     };
     source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
     source_cache.prune_missing_files();
-    restore_unreachable_sources(
-        &mut scan_result,
-        &mut source_cache,
-        modified_after.is_none(),
-    );
+    record_discovery_failures(&mut scan_result, &source_cache);
     let mut all_messages: Vec<UnifiedMessage> = Vec::new();
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
@@ -4529,6 +4508,13 @@ fn claude_stage_a(
             sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
         }),
     };
+    // No fingerprint and no failed parse: a sidecar could not be read.
+    let error = error.or_else(|| {
+        fingerprint
+            .is_none()
+            .then(|| unfingerprinted_error(source_cache, identity, path))
+            .flatten()
+    });
     if let Some(error) = error {
         source_cache.reads.record(identity.namespace(), path, error);
         // Stage B replays the entry exactly as for an unchanged transcript.
@@ -5509,11 +5495,7 @@ fn scan_messages_streaming_from_scan_result(
     };
 
     source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
-    restore_unreachable_sources(
-        &mut scan_result,
-        &mut source_cache,
-        modified_after.is_none(),
-    );
+    record_discovery_failures(&mut scan_result, &source_cache);
 
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");

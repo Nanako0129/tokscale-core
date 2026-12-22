@@ -103,27 +103,6 @@ pub(crate) struct ReadFailure {
     /// The directory or database.
     pub(crate) path: PathBuf,
     pub(crate) error: ReadErrorClass,
-    /// The walk that failed, when `path` is a directory it could not list.
-    walk: Option<WalkedRoot>,
-}
-
-#[derive(Debug, Clone)]
-struct WalkedRoot {
-    root: PathBuf,
-    pattern: String,
-    excluded: Vec<PathBuf>,
-}
-
-impl ReadFailure {
-    /// Whether the walk would have listed `file`, had it been able to read the
-    /// directory holding it.
-    pub(crate) fn would_list(&self, file: &Path) -> bool {
-        self.walk.as_ref().is_some_and(|walk| {
-            file.starts_with(&self.path)
-                && file_matches_pattern(&walk.root, file, &walk.pattern)
-                && !prefixes_cover(&walk.excluded, file, None)
-        })
-    }
 }
 
 /// Result of scanning all session directories
@@ -185,15 +164,18 @@ impl Default for ScanResult {
 
 impl ScanResult {
     /// Runs a discovery step that lists `directory` itself, recording it as a
-    /// scan root and any failure to read it. `pattern` is what a walk of it
-    /// would have matched, so cached sources under it can still be reported.
-    fn listing<T>(
+    /// scan root and any failure to read it. An excluded directory is not
+    /// listed.
+    fn listing<T: Default>(
         &mut self,
         client: ClientId,
         directory: &Path,
-        pattern: Option<&str>,
+        exclusions: &ScanExclusions,
         discover: impl FnOnce() -> T,
     ) -> T {
+        if exclusions.excludes(client, directory) {
+            return T::default();
+        }
         let (value, error) = watch(discover);
         self.scan_roots.push(directory.to_path_buf());
         if let Some(error) = error {
@@ -201,23 +183,18 @@ impl ScanResult {
                 client,
                 path: directory.to_path_buf(),
                 error,
-                walk: pattern.map(|pattern| WalkedRoot {
-                    root: directory.to_path_buf(),
-                    pattern: pattern.to_string(),
-                    excluded: Vec::new(),
-                }),
             });
         }
         value
     }
 
     /// Claude roots are also discovered by listing these two directories.
-    fn check_claude_discovery_roots(&mut self, home_dir: &Path) {
+    fn check_claude_discovery_roots(&mut self, home_dir: &Path, exclusions: &ScanExclusions) {
         for directory in [
             home_dir.join("Library/Application Support/Claude/local-agent-mode-sessions"),
             home_dir.join(".cc-mirror"),
         ] {
-            self.listing(ClientId::Claude, &directory, Some("*.jsonl"), || {
+            self.listing(ClientId::Claude, &directory, exclusions, || {
                 if let Err(error) = std::fs::read_dir(&directory) {
                     note_io(&error);
                 }
@@ -344,7 +321,7 @@ fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
+        .filter_map(|entry| entry.inspect_err(note_io).ok())
         .filter_map(|entry| {
             // `DirEntry::file_type` does not follow a symlink.
             let file_type = entry.file_type().ok()?;
@@ -493,11 +470,6 @@ fn run_scan_tasks<P: Send + Sync>(
                         client: client_id,
                         path: directory,
                         error,
-                        walk: Some(WalkedRoot {
-                            root: root(&path).to_path_buf(),
-                            pattern: pattern.to_string(),
-                            excluded: excluded.to_vec(),
-                        }),
                     })
                     .collect();
                 ((client_id, files), failures)
@@ -588,6 +560,10 @@ fn walk_directory(
     excluded: &[PathBuf],
 ) -> (Vec<ScannedFile>, Vec<(PathBuf, ReadErrorClass)>) {
     let mut unreadable = Vec::new();
+    let mut broken_links = Vec::new();
+    if prefixes_cover(excluded, &lexical_normalize(root_path), None) {
+        return (Vec::new(), unreadable);
+    }
     if let Err(error) = std::fs::metadata(root_path) {
         unreadable.extend(classify_io(&error).map(|class| (root_path.to_path_buf(), class)));
         return (Vec::new(), unreadable);
@@ -636,25 +612,31 @@ fn walk_directory(
             entry
                 .inspect_err(|error| {
                     let class = error.io_error().and_then(classify_io);
-                    if let (Some(class), Some(path)) = (class, error.path()) {
-                        unreadable.push((path.to_path_buf(), class));
+                    // A directory that fails partway through its listing
+                    // names no path.
+                    if let Some(class) = class {
+                        unreadable.push((error.path().unwrap_or(root_path).to_path_buf(), class));
                     }
                 })
                 .ok()
         })
         .filter(|e| {
             let path = e.path();
+            // By name first: a link nothing would read is not looked at.
+            if !file_matches_pattern(root_path, path, pattern) {
+                return false;
+            }
             // WalkDir already knows the entry type from the directory read, so
             // trust it for the common regular-file case and avoid a redundant
             // stat() per file. Symlinks still follow metadata to preserve the
             // existing file-symlink behavior.
             let file_type = e.file_type();
-            let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
-            if !is_file {
-                return false;
-            }
-
-            file_matches_pattern(root_path, path, pattern)
+            file_type.is_file()
+                || (file_type.is_symlink() && {
+                    let (is_file, error) = watch(|| is_listed_file(path));
+                    broken_links.extend(error.map(|class| (path.to_path_buf(), class)));
+                    is_file
+                })
         })
         .map(|e| {
             let resolve_alone = e.path_is_symlink() || e.depth() == 0;
@@ -665,6 +647,7 @@ fn walk_directory(
     // requirement for PathBuf) and avoids allocation. Note: ordering is byte-lexical,
     // not case-normalized (known Windows/macOS caveat for mixed-case paths).
     paths.sort_unstable();
+    unreadable.append(&mut broken_links);
     (paths, unreadable)
 }
 
@@ -757,8 +740,6 @@ fn file_matches_pattern(root_path: &Path, path: &Path, pattern: &str) -> bool {
         // depth under `muse/sessions/`, including `subagent/<uuid>/`.
         "session.jsonl" => file_name == "session.jsonl",
         "events.jsonl" => file_name == "events.jsonl",
-        // Not a walk: Copilot CLI session state, listed by its own discovery.
-        "session-state" => file_name.ends_with(".jsonl"),
         // Grok Build ACP session updates and unified inference log.
         "updates.jsonl" => file_name == "updates.jsonl",
         "unified.jsonl" => file_name == "unified.jsonl",
@@ -884,7 +865,7 @@ pub(crate) fn discover_hermes_profile_state_dbs(hermes_home: &Path) -> Vec<PathB
     let mut dbs: Vec<PathBuf> = std::fs::read_dir(hermes_home.join("profiles"))
         .inspect_err(note_io)
         .into_iter()
-        .flat_map(|entries| entries.filter_map(|entry| entry.ok()))
+        .flat_map(|entries| entries.filter_map(|entry| entry.inspect_err(note_io).ok()))
         .filter_map(|entry| {
             let state_db = entry.path().join("state.db");
             is_listed_file(&state_db).then_some(state_db)
@@ -1011,12 +992,12 @@ pub(crate) fn discover_opencode_dbs(data_dir: &Path) -> Vec<PathBuf> {
     };
 
     let mut dbs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.inspect_err(note_io).ok())
         .filter_map(|entry| {
             let file_type = entry.file_type().ok()?;
             if !file_type.is_file() {
                 // Could be a symlink — accept it if it resolves to a file.
-                if !entry.path().is_file() {
+                if !is_listed_file(&entry.path()) {
                     return None;
                 }
             }
@@ -1450,7 +1431,6 @@ impl ScanExclusions {
                         client,
                         path,
                         error,
-                        walk: None,
                     }),
             );
     }
@@ -1819,7 +1799,7 @@ fn scan_all_clients_resolved_inner(
             {
                 continue;
             }
-            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, None, || {
+            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, &exclusions, || {
                 discover_orca_agy_conversation_dirs(&sessions_root)
             });
             for conv_dir in conv_dirs {
@@ -1892,7 +1872,7 @@ fn scan_all_clients_resolved_inner(
     let xdg_data = context.resolve_client_root(PathRoot::XdgData)?;
     if enabled.contains(&ClientId::OpenCode) {
         let data_dir = xdg_data.join("opencode");
-        result.opencode_dbs = result.listing(ClientId::OpenCode, &data_dir, None, || {
+        result.opencode_dbs = result.listing(ClientId::OpenCode, &data_dir, &exclusions, || {
             discover_opencode_dbs(&data_dir)
         });
         merge_user_opencode_db_paths(
@@ -1993,7 +1973,7 @@ fn scan_all_clients_resolved_inner(
             extra_dbs.extend(result.listing(
                 ClientId::Hermes,
                 &hermes_home.join("profiles"),
-                None,
+                &exclusions,
                 || discover_hermes_profile_state_dbs(&hermes_home),
             ));
         }
@@ -2058,7 +2038,6 @@ fn scan_all_clients_resolved_inner(
                 client: ClientId::Crush,
                 path: path.clone(),
                 error,
-                walk: None,
             });
         }
         // Crush databases bypass `push`, and a registry entry's `data_dir` is
@@ -2113,7 +2092,7 @@ fn scan_all_clients_resolved_inner(
     }
 
     if enabled.contains(&ClientId::Claude) {
-        result.check_claude_discovery_roots(Path::new(&home_dir));
+        result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
     }
     let scan_results = run_scan_tasks(tasks, |path| path.as_path(), &exclusions, &mut result);
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -2152,7 +2131,7 @@ fn scan_all_clients_resolved_inner(
         result.copilot_session_state_files = result.listing(
             ClientId::Copilot,
             &session_state,
-            Some("session-state"),
+            &exclusions,
             || discover_copilot_session_state_files(&session_state),
         );
         if use_env_roots && context.source_env_is_explicit("COPILOT_OTEL_FILE_EXPORTER_PATH") {
@@ -2258,7 +2237,7 @@ fn scan_all_clients_with_env_strategy_inner(
             if exclusions.excludes(ClientId::AntigravityCli, &sessions_root) {
                 continue;
             }
-            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, None, || {
+            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, &exclusions, || {
                 discover_orca_agy_conversation_dirs(&sessions_root)
             });
             for conv_dir in conv_dirs {
@@ -2350,7 +2329,7 @@ fn scan_all_clients_with_env_strategy_inner(
         // opencode/packages/opencode/src/storage/db.ts for the source of
         // the naming rule.
         let opencode_data_dir = PathBuf::from(format!("{}/opencode", xdg_data));
-        result.opencode_dbs = result.listing(ClientId::OpenCode, &opencode_data_dir, None, || {
+        result.opencode_dbs = result.listing(ClientId::OpenCode, &opencode_data_dir, &exclusions, || {
             discover_opencode_dbs(&opencode_data_dir)
         });
 
@@ -2505,7 +2484,7 @@ fn scan_all_clients_with_env_strategy_inner(
             extra_dbs.extend(result.listing(
                 ClientId::Hermes,
                 &hermes_home.join("profiles"),
-                None,
+                &exclusions,
                 || discover_hermes_profile_state_dbs(&hermes_home),
             ));
         }
@@ -2604,7 +2583,6 @@ fn scan_all_clients_with_env_strategy_inner(
                         .resolve_path_with_env_strategy(home_dir, use_env_roots),
                 ),
                 error,
-                walk: None,
             });
         }
         result
@@ -2672,7 +2650,7 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::Claude) {
-        result.check_claude_discovery_roots(Path::new(&home_dir));
+        result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
     }
     let scan_results = run_scan_tasks(
         tasks,
@@ -2720,7 +2698,7 @@ fn scan_all_clients_with_env_strategy_inner(
         result.copilot_session_state_files = result.listing(
             ClientId::Copilot,
             &session_state,
-            Some("session-state"),
+            &exclusions,
             || discover_copilot_session_state_files(&session_state),
         );
 

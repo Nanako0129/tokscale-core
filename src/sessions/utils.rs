@@ -6,6 +6,17 @@ use std::io::BufRead;
 use std::path::Path;
 use std::time::SystemTime;
 
+/// `lines()` that ends at an error it cannot get past. A line that is not UTF-8
+/// costs only itself; any other error consumes nothing, so `Lines` would return
+/// it for ever to a caller that skips errors.
+pub(crate) fn readable_lines<R: BufRead>(
+    reader: R,
+) -> impl Iterator<Item = std::io::Result<String>> {
+    reader.lines().take_while(|line| {
+        !matches!(line, Err(error) if error.kind() != std::io::ErrorKind::InvalidData)
+    })
+}
+
 /// Iterate a reader line by line without letting one undecodable byte discard
 /// the rest of the stream (upstream `cfe1304a`, #1031).
 ///

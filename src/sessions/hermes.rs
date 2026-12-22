@@ -125,7 +125,7 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => Some(row),
         Err(err) => {
             warn!(

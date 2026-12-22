@@ -60,6 +60,30 @@ impl Drop for Sandbox {
     }
 }
 
+/// A link that leads to itself in place of a file until dropped: an open
+/// error that is neither "refused" nor "not there".
+struct Looped(PathBuf, PathBuf);
+
+impl Looped {
+    fn new(path: &Path) -> Self {
+        let aside = path.with_extension("aside");
+        fs::rename(path, &aside).unwrap();
+        std::os::unix::fs::symlink(path, path).unwrap();
+        Self(path.to_path_buf(), aside)
+    }
+
+    /// Whether nothing replaced the link.
+    fn untouched(&self) -> bool {
+        fs::symlink_metadata(&self.0).is_ok_and(|metadata| metadata.is_symlink())
+    }
+}
+
+impl Drop for Looped {
+    fn drop(&mut self) {
+        let _ = fs::rename(&self.1, &self.0);
+    }
+}
+
 /// Permissions taken away until dropped.
 struct Locked(PathBuf, u32);
 
@@ -137,11 +161,6 @@ fn scan(lane: Lane, home: &Path, client: &str) -> (i64, Incomplete) {
 
 fn denied(client: &'static str) -> Incomplete {
     vec![(client, ReadErrorClass::PermissionDenied, 1)]
-}
-
-/// A directory that cannot be listed and the one cached file under it.
-fn denied_directory(client: &'static str) -> Incomplete {
-    vec![(client, ReadErrorClass::PermissionDenied, 2)]
 }
 
 fn claude_turn(n: u32, output: u32) -> String {
@@ -289,7 +308,7 @@ fn partial_read_does_not_replace_the_entry() {
 
 #[test]
 #[serial]
-fn unreadable_directory_is_served_from_the_cache_and_reported() {
+fn unreadable_directory_is_reported_and_its_history_kept() {
     for (client, relative, content) in file_sources() {
         for &lane in LANES {
             let sandbox = Sandbox::new();
@@ -301,10 +320,15 @@ fn unreadable_directory_is_served_from_the_cache_and_reported() {
                 let _locked = Locked::new(directory);
                 assert_eq!(
                     scan(lane, home, client),
-                    (6, denied_directory(client)),
+                    (0, denied(client)),
                     "{client} {lane:?}"
                 );
             }
+            assert_eq!(
+                scan(lane, home, client),
+                (6, vec![]),
+                "{client} {lane:?}: back"
+            );
             fs::remove_dir_all(directory).unwrap();
             assert_eq!(scan(lane, home, client), (0, vec![]), "{client} {lane:?}");
         }
@@ -382,7 +406,7 @@ fn unreadable_cached_database_is_served_from_the_cache() {
             let _locked = Locked::new(db.parent().unwrap());
             assert_eq!(
                 scan(lane, home, "zed"),
-                (6, denied("zed")),
+                (0, denied("zed")),
                 "{lane:?}: directory"
             );
         }
@@ -424,12 +448,12 @@ fn a_root_out_of_reach_keeps_the_history() {
             "{lane:?}: absent root"
         );
 
-        // A revoked permission on the root: still counted, and reported.
+        // A revoked permission on the root: reported, and nothing pruned.
         {
             let _locked = Locked::new(&root);
             assert_eq!(
                 scan(lane, home, "claude"),
-                (113, denied_directory("claude")),
+                (100, denied("claude")),
                 "{lane:?}: unreadable root"
             );
         }
@@ -489,14 +513,18 @@ fn unreadable_shard_is_not_rewritten_by_a_full_refresh() {
         let home = sandbox.home.path();
         let shards = claude_shards(&sandbox);
         assert_eq!(shards.len(), 1);
-        let before = fs::read(&shards[0]).unwrap();
         let during = {
-            let _locked = Locked::new(&shards[0]);
-            scan(lane, home, "claude")
+            let looped = Looped::new(&shards[0]);
+            let during = scan(lane, home, "claude");
+            assert!(looped.untouched(), "{lane:?}: untouched");
+            during
         };
-        assert_eq!(fs::read(&shards[0]).unwrap(), before, "{lane:?}: untouched");
         assert_eq!(scan(lane, home, "claude"), (13, vec![]), "{lane:?}");
-        assert_eq!(during, (7, denied("claude")), "{lane:?}");
+        assert_eq!(
+            during,
+            (7, vec![("claude", ReadErrorClass::Io, 1)]),
+            "{lane:?}"
+        );
     }
 }
 
@@ -521,15 +549,13 @@ fn unreadable_shard_is_not_rewritten_by_a_tick() {
         )
     };
     let shard = claude_shards(&sandbox).remove(0);
-    let before = fs::read(&shard).unwrap();
     fs::write(&path, claude_turn(3, 7) + &claude_turn(4, 2)).unwrap();
     let during = {
-        let _locked = Locked::new(&shard);
+        let looped = Looped::new(&shard);
         let during = tick();
-        assert_eq!(fs::read_dir(shard.parent().unwrap()).unwrap().count(), 1);
+        assert!(looped.untouched());
         during
     };
-    assert_eq!(fs::read(&shard).unwrap(), before, "untouched");
     // What the tick held is written with the history the shard kept.
     assert!(flush_pending_cache_writes());
     assert_eq!(scan(Lane::Materialized, home, "claude"), (15, vec![]));
@@ -596,4 +622,299 @@ fn graph_entry_point_carries_the_health() {
     let _locked = Locked::new(&path);
     let (total, health) = graph();
     assert_eq!((total, health.is_complete()), (15, false));
+}
+
+#[test]
+#[serial]
+fn an_excluded_directory_is_not_reported() {
+    let sandbox = Sandbox::new();
+    sandbox.write(".claude/projects/p/s.jsonl", &claude_turn(1, 5));
+    let mirror = sandbox.path(".cc-mirror");
+    fs::create_dir_all(&mirror).unwrap();
+    let _locked = Locked::new(&mirror);
+    let mut settings = scanner::ScannerSettings::default();
+    let complete = |settings: &scanner::ScannerSettings| {
+        scan_messages_streaming(
+            sandbox.home.path().to_str().unwrap(),
+            &["claude".to_string()],
+            None,
+            false,
+            settings,
+            &|_| true,
+            &mut |_| {},
+        )
+        .is_complete()
+    };
+    assert!(!complete(&settings), "control");
+    settings
+        .excluded_scan_paths
+        .insert("claude".to_string(), vec![mirror.clone()]);
+    assert!(complete(&settings));
+}
+
+#[test]
+#[serial]
+fn an_unreadable_event_log_does_not_hold_back_database_rows() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        let db = sandbox.path(".copilot/data.db");
+        let events = sandbox.write(".copilot/session-state/one/events.jsonl", "{}\n");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch("CREATE TABLE sessions (id TEXT, model TEXT, total_input_tokens INTEGER, total_output_tokens INTEGER, total_cached_tokens INTEGER, total_reasoning_tokens INTEGER, total_nano_aiu INTEGER, created_at TEXT, agent TEXT)")
+            .unwrap();
+        let insert = |id: &str, output: u32| {
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO sessions VALUES ('{id}', 'gpt-5.4-mini', 10, {output}, 0, 0, 0, '2026-07-01T12:00:00Z', NULL)"
+                ))
+                .unwrap()
+        };
+        insert("one", 5);
+        let home = sandbox.home.path();
+        assert_eq!(scan(lane, home, "copilot"), (5, vec![]), "{lane:?}");
+        insert("two", 1);
+        // The log is also a source of its own, and reported as one.
+        let _locked = Locked::new(&events);
+        assert_eq!(
+            scan(lane, home, "copilot"),
+            (6, denied("copilot")),
+            "{lane:?}"
+        );
+    }
+}
+
+/// The cache files named by `wanted`.
+fn cache_files(sandbox: &Sandbox, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(sandbox.cache.path())
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| wanted(path))
+        .collect()
+}
+
+#[test]
+#[serial]
+fn an_unreadable_cache_folder_or_lock_is_reported() {
+    for &lane in LANES {
+        for wanted in [
+            (|path: &Path| path.is_dir() && path.ends_with("claude")) as fn(&Path) -> bool,
+            |path: &Path| path.extension().is_some_and(|ext| ext == "lock"),
+        ] {
+            let sandbox = Sandbox::new();
+            compacted(&sandbox, lane);
+            let home = sandbox.home.path();
+            let found = cache_files(&sandbox, wanted);
+            assert_eq!(found.len(), 1);
+            {
+                let _locked = Locked::new(&found[0]);
+                let (output, incomplete) = scan(lane, home, "claude");
+                assert_eq!((output, incomplete.len()), (7, 1), "{lane:?} {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn a_refused_shard_is_rebuilt() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        compacted(&sandbox, lane);
+        let home = sandbox.home.path();
+        let shard = claude_shards(&sandbox).remove(0);
+        // Never restored: the save replaces the file.
+        std::mem::forget(Locked::new(&shard));
+        scan(lane, home, "claude");
+        assert!(fs::read(&shard).is_ok(), "{lane:?}: replaced");
+        assert_eq!(scan(lane, home, "claude"), (7, vec![]), "{lane:?}");
+    }
+}
+
+#[test]
+#[serial]
+fn a_shard_that_failed_to_load_is_not_saved() {
+    let sandbox = Sandbox::new();
+    let path = compacted(&sandbox, Lane::Materialized);
+    let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
+    let mut entry = message_cache::SourceMessageCache::load()
+        .get(identity, &path)
+        .unwrap()
+        .clone();
+    entry.messages[0].tokens.output += 1;
+    let shard = claude_shards(&sandbox).remove(0);
+    let before = fs::read(&shard).unwrap();
+    let mut cache = {
+        let _looped = Looped::new(&shard);
+        message_cache::SourceMessageCache::load()
+    };
+    // Readable again by the time of the save.
+    cache.insert(entry);
+    cache.save_if_dirty();
+    assert_eq!(fs::read(&shard).unwrap(), before);
+}
+
+#[test]
+#[serial]
+fn an_unreadable_sidecar_keeps_the_retained_turns() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        let meta = sandbox.write(".claude/projects/p/s.meta.json", "{}");
+        compacted(&sandbox, lane);
+        let home = sandbox.home.path();
+        {
+            let _locked = Locked::new(&meta);
+            assert_eq!(
+                scan(lane, home, "claude"),
+                (13, vec![("claude", ReadErrorClass::Io, 1)]),
+                "{lane:?}"
+            );
+        }
+        assert_eq!(scan(lane, home, "claude"), (13, vec![]), "{lane:?}");
+    }
+}
+
+#[test]
+#[serial]
+fn a_database_waiting_for_recovery_is_served_from_the_cache() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        let db = sandbox.path(".local/share/zed/threads/threads.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let elsewhere = sandbox.path("elsewhere.db");
+        let writer = rusqlite::Connection::open(&elsewhere).unwrap();
+        writer
+            .execute_batch(
+                r#"CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT, updated_at TEXT, data_type TEXT, data BLOB);
+                   INSERT INTO threads VALUES ('t', 'x', '2026-05-01T12:30:00Z', 'json', CAST(
+                     '{"model":{"provider":"zed.dev","model":"gpt-5.2"},"request_token_usage":{"u":{"input_tokens":12,"output_tokens":6}}}' AS BLOB));
+                   CREATE TABLE filler (x BLOB);"#,
+            )
+            .unwrap();
+        fs::copy(&elsewhere, &db).unwrap();
+        let home = sandbox.home.path();
+        assert_eq!(scan(lane, home, "zed"), (6, vec![]), "{lane:?}");
+        // A transaction cut off after it spilled: the copy has a hot journal.
+        writer
+            .execute_batch(
+                "PRAGMA cache_size = 1; BEGIN;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                 INSERT INTO filler SELECT randomblob(2000) FROM n;",
+            )
+            .unwrap();
+        fs::copy(&elsewhere, &db).unwrap();
+        fs::copy(
+            sandbox.path("elsewhere.db-journal"),
+            sandbox.path(".local/share/zed/threads/threads.db-journal"),
+        )
+        .unwrap();
+        assert_eq!(
+            scan(lane, home, "zed"),
+            (6, vec![("zed", ReadErrorClass::Io, 1)]),
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn a_database_that_vanished_is_not_a_read_failure() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let (opened, error) = source_health::watch(|| {
+        source_health::open_sqlite(
+            &directory.path().join("gone.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .is_ok()
+    });
+    assert_eq!((opened, error), (false, None));
+}
+
+#[test]
+#[serial]
+fn a_link_to_an_unreadable_file_is_reported() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        let target = sandbox.write("volume/s.jsonl", &pi_session());
+        let link = sandbox.path(".pi/agent/sessions/p/s.jsonl");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let home = sandbox.home.path();
+        assert_eq!(scan(lane, home, "pi"), (6, vec![]), "{lane:?}");
+        let _locked = Locked::new(target.parent().unwrap());
+        assert_eq!(scan(lane, home, "pi"), (0, denied("pi")), "{lane:?}");
+    }
+}
+
+#[test]
+#[serial]
+fn a_kiro_session_whose_messages_cannot_be_looked_at_is_kept() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        sandbox.write(
+            ".kiro/sessions/w/sess_a/session.json",
+            r#"{"schemaVersion":"1.0.0","id":"sess_a","modelId":"claude-opus-4.6","workspacePaths":["/tmp/demo"]}"#,
+        );
+        let target = sandbox.write(
+            "volume/messages.jsonl",
+            concat!(
+                "{\"timestamp\":\"2026-06-20T10:00:00Z\",\"payload\":{\"type\":\"user\",\"content\":\"hello\"}}\n",
+                "{\"payload\":{\"type\":\"assistant\",\"content\":\"an answer long enough to count\"}}\n",
+                "{\"payload\":{\"type\":\"usage_summary\",\"elapsedTime\":2500}}\n",
+            ),
+        );
+        std::os::unix::fs::symlink(
+            &target,
+            sandbox.path(".kiro/sessions/w/sess_a/messages.jsonl"),
+        )
+        .unwrap();
+        let home = sandbox.home.path();
+        let (output, incomplete) = scan(lane, home, "kiro");
+        assert!(output > 0 && incomplete.is_empty(), "{lane:?}: control");
+        let _locked = Locked::new(target.parent().unwrap());
+        assert_eq!(
+            scan(lane, home, "kiro"),
+            (output, denied("kiro")),
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn an_unreadable_droid_transcript_keeps_the_cached_spread() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        sandbox.write(
+            ".factory/sessions/s.settings.json",
+            r#"{"model":"claude-opus-4-5","tokenUsage":{"inputTokens":900,"outputTokens":100}}"#,
+        );
+        let reply = |day: u32| {
+            format!(
+                r#"{{"type":"message","timestamp":"2026-08-0{day}T12:00:00Z","message":{{"role":"assistant","content":"a reply"}}}}"#
+            ) + "\n"
+        };
+        let transcript = sandbox.write(".factory/sessions/s.jsonl", &(reply(5) + &reply(7)));
+        let home = sandbox.home.path();
+        assert_eq!(scan(lane, home, "droid"), (100, vec![]), "{lane:?}");
+        let _locked = Locked::new(&transcript);
+        assert_eq!(
+            scan(lane, home, "droid"),
+            (100, denied("droid")),
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lasting_read_error_ends_the_parse() {
+    // Reading a directory fails the same way on every call.
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = directory.path().to_path_buf();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(sessions::pi::parse_pi_file(&path).len()));
+    assert_eq!(
+        finished.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok(0)
+    );
 }

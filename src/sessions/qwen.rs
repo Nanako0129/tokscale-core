@@ -7,7 +7,7 @@ use super::utils::{file_modified_timestamp_ms, parse_timestamp_str};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 /// Qwen CLI JSONL line structure
@@ -160,7 +160,7 @@ pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
     // stable position of the emitted message within its session.
     let mut message_index: usize = 0;
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,

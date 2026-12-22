@@ -249,7 +249,7 @@ const MAX_TURNS_PER_SESSION: usize = 1024;
 /// not be read whole, which sends the session down the single-record fallback
 /// rather than paying an unbounded read or splitting on partial evidence.
 fn transcript_turns_bounded(jsonl: &Path, max_bytes: u64, max_turns: usize) -> Vec<TranscriptTurn> {
-    let Ok(file) = std::fs::File::open(jsonl) else {
+    let Ok(file) = crate::source_health::open(jsonl) else {
         return Vec::new();
     };
     // Fail closed. A metadata call that does not answer says nothing about the

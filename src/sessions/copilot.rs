@@ -10,7 +10,7 @@ use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 pub fn parse_copilot_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -21,7 +21,7 @@ pub fn parse_copilot_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let fallback_timestamp = file_modified_timestamp_ms(path);
     let mut records = Vec::new();
-    for line in BufReader::new(file).lines() {
+    for line in crate::sessions::utils::readable_lines(BufReader::new(file)) {
         let line = match line {
             Ok(line) => line,
             Err(_) => continue,

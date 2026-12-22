@@ -91,7 +91,7 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => parse_thread_row(db_path, row),
         Err(err) => {
             warn!(

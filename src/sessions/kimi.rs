@@ -14,7 +14,7 @@ use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// Top-level wire.jsonl line: either metadata or a timestamped message
@@ -221,7 +221,7 @@ pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     let mut seen = HashSet::new();
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,
@@ -293,7 +293,7 @@ pub fn parse_kimi_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     let mut keyed_indices: HashMap<String, usize> = HashMap::new();
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,

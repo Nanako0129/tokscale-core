@@ -110,7 +110,7 @@ pub fn parse_kilo_sqlite_with_fallback(
 
     let mut messages = Vec::new();
 
-    for row_result in rows {
+    for row_result in rows.map(NoteSqlite::noted) {
         let (row_id, row_session_id, data_json) = match row_result {
             Ok(r) => r,
             Err(_) => continue,

@@ -30,6 +30,8 @@ pub enum ReadErrorClass {
 /// Sources of one client that one scan could not read in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncompleteRead {
+    /// A client id, or `cache` when a cache lock or directory shared by all of
+    /// them could not be read.
     pub client: &'static str,
     pub error: ReadErrorClass,
     /// Files, databases, directories or cache shards; never their paths.
@@ -183,9 +185,12 @@ fn classify_sqlite(error: &rusqlite::Error) -> Option<ReadErrorClass> {
         | ErrorCode::DatabaseLocked
         | ErrorCode::FileLockingProtocolFailed => Some(ReadErrorClass::Busy),
         ErrorCode::PermissionDenied => Some(ReadErrorClass::PermissionDenied),
-        ErrorCode::SystemIoFailure | ErrorCode::CannotOpen | ErrorCode::OutOfMemory => {
-            Some(ReadErrorClass::Io)
-        }
+        // ReadOnly: a read-only connection refused a database that needs
+        // recovery (a hot journal).
+        ErrorCode::SystemIoFailure
+        | ErrorCode::CannotOpen
+        | ErrorCode::ReadOnly
+        | ErrorCode::OutOfMemory => Some(ReadErrorClass::Io),
         // A missing table, a non-database file and the like are what the file
         // holds, not a failure to read it.
         _ => None,
@@ -211,13 +216,16 @@ pub(crate) fn open_sqlite(
     path: &Path,
     flags: rusqlite::OpenFlags,
 ) -> rusqlite::Result<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(path, flags)
-        .inspect_err(|_| {
-            // SQLite reports a refused file as "cannot open"; ask the file
-            // system, which knows the reason.
-            let _ = open(path);
-        })
-        .noted()
+    let connection = rusqlite::Connection::open_with_flags(path, flags);
+    if connection.is_err() {
+        // SQLite reports a refused or vanished file alike, as "cannot open";
+        // ask the file system, which knows the reason.
+        match open(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return connection,
+            _ => return connection.noted(),
+        }
+    }
+    connection
 }
 
 /// Reads the schema once, so a database that is locked or unreadable is noticed
