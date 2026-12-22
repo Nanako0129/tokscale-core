@@ -14389,6 +14389,7 @@ mod tests {
     /// the copy the query actually matched, and the streaming bundle stops
     /// agreeing with the pure fold over the same messages.
     #[test]
+    #[serial_test::serial]
     fn test_remote_source_selection_is_independent_of_the_query_filter() {
         let roots = tempfile::TempDir::new().unwrap();
         let home = roots.path().join("home");
@@ -22031,6 +22032,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_preserves_gateway_message_client_counts() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let message_dir = temp_dir
@@ -22098,6 +22100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_fireworks_provider_kept_under_synthetic_only_filter() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let message_dir = temp_dir
@@ -22134,6 +22137,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_settings_opencode_db_paths() {
         // Regression guard: `parse_local_clients` used to call
         // `scan_all_clients_with_env_strategy`, which silently dropped
@@ -22219,6 +22223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_extra_scan_paths_for_hermes_profile_db() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let profile_dir = temp_dir.path().join("external-hermes/director_planning");
@@ -22366,6 +22371,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_modified_after_never_prunes_hermes_dbs_from_extra_scan_paths() {
         // SQLite WAL writes may leave the main db file's mtime untouched, so
         // `modified_after` must not prune Hermes/Zed dbs even when they come
@@ -22562,6 +22568,7 @@ mod tests {
     /// checkpoints off, so the only copy of the message is in the WAL.
     #[cfg(not(windows))]
     #[test]
+    #[serial_test::serial]
     fn test_modified_after_parses_antigravity_cli_db_only_when_db_or_wal_is_fresh() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let conversations_dir = temp_dir.path().join(".gemini/antigravity-cli/conversations");
@@ -25391,6 +25398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_extra_scan_paths_for_zed_threads_db() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let extra_threads_dir = temp_dir.path().join("custom-zed/threads");
@@ -25447,6 +25455,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_dedups_zed_threads_across_default_and_extra_dbs() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25485,6 +25494,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_zed_extra_scan_paths_nonexistent_dir_is_silent() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25513,6 +25523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_dedups_default_and_auto_discovered_hermes_profile() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25583,6 +25594,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_claude_filter_ignores_scanner_settings_opencode_db_paths() {
         // Regression guard for the scanner client-filter bypass: even
         // when `scanner.opencodeDbPaths` pins an external opencode db,
@@ -25674,6 +25686,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_claude_transcripts_count_only_usage_metadata() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let transcripts_dir = temp_dir.path().join(".claude/transcripts");
@@ -25832,6 +25845,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_amp_partial_ledger_recovers_message_fallback_day() {
         use chrono::TimeZone;
 
