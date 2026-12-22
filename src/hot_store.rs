@@ -10,11 +10,14 @@
 //! turns it on. It holds something only where [`file_stamp`] works (macOS,
 //! local APFS); elsewhere every lookup misses.
 
+use crate::held_file::SavedLane;
 use crate::message_cache::{
-    file_stamp, stamps_settled, CachedSourceEntry, FileStamp, ShardStamps, SourceFingerprint,
+    file_stamp, stamps_settled, CacheShardKey, CachedSourceEntry, FileStamp, SavedShardStamps,
+    ShardStamps, SourceFingerprint,
 };
 use crate::sessions::{utils::file_modified_timestamp_ms, UnifiedMessage};
 use crate::TokenBreakdown;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -27,7 +30,73 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if !on {
+        // In the order `read_saved` takes them.
+        let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
+        read.clear();
         lock().clear();
+    }
+}
+
+/// Cache folders whose file (see `held_file`) this process has read.
+static READ: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Takes up what an earlier process saved for this cache folder, once.
+pub(crate) fn read_saved(cache_root: &Path) {
+    // Held while reading, so that a second scan waits for it.
+    let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
+    if !is_enabled() || !read.insert(cache_root.to_path_buf()) {
+        return;
+    }
+    let saved = crate::held_file::load(cache_root);
+    crate::sessions::antigravity_cli::remember_parsed_dbs(saved.databases);
+    let mut store = lock();
+    for (lane, saved) in saved.lanes {
+        let held = store.entry(lane).or_insert_with(HeldLane::new);
+        if held.shards.is_some() {
+            continue; // a scan of this process has been there
+        }
+        let used = held.used;
+        held.shards = Some(saved.shards);
+        held.known.extend(saved.known);
+        for (path, source) in saved.sources {
+            held.sources.insert(path, Held { source, used });
+        }
+    }
+}
+
+/// Writes what is held to one file per cache folder.
+pub(crate) fn save() {
+    let mut by_root: HashMap<PathBuf, Vec<(Lane, SavedLane)>> = HashMap::new();
+    for (lane, held) in lock().iter() {
+        // Without `shards` no scan of it has finished.
+        if let (Some(root), Some(shards)) = (lane.cache_root.clone(), held.shards.clone()) {
+            // Those of the last scan: the others would never age out.
+            let sources = held.sources.iter().filter(|(_, it)| it.used >= held.used);
+            let saved = SavedLane {
+                shards,
+                known: held.known.iter().cloned().collect(),
+                sources: sources
+                    .map(|(path, held)| (path.clone(), Arc::clone(&held.source)))
+                    .collect(),
+            };
+            by_root.entry(root).or_default().push((lane.clone(), saved));
+        }
+    }
+    // Not tied to a cache folder: they go with the process's own.
+    let mut databases = crate::sessions::antigravity_cli::parsed_dbs();
+    let own_root = crate::message_cache::resolved_cache_root(None);
+    if let Some(root) = own_root.as_ref().filter(|_| !databases.is_empty()) {
+        by_root.entry(root.clone()).or_default();
+    }
+    for (root, lanes) in by_root {
+        let databases = if own_root.as_ref() == Some(&root) {
+            std::mem::take(&mut databases)
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = crate::held_file::save(&root, &lanes, &databases) {
+            tracing::warn!(kind = ?error.kind(), "held sources were not saved");
+        }
     }
 }
 
@@ -53,6 +122,7 @@ pub(crate) fn key_hash(key: &str) -> u128 {
     ((u128::from(half(1)) << 64) | u128::from(half(2))).max(1)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 /// The numbers of one message. Its text fields are in `HotSource::contexts`.
 pub(crate) struct HotRow {
     /// `key_hash` of the dedup key, 0 without one. Two halves, because a
@@ -72,6 +142,7 @@ pub(crate) struct HotRow {
     pub retained: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct HotSource {
     files: Vec<PathBuf>,
     stamps: Vec<Option<FileStamp>>,
@@ -155,6 +226,23 @@ impl HotSource {
             contexts,
             rows,
         })
+    }
+
+    pub(crate) fn has_utf8_paths(&self) -> bool {
+        self.files.iter().all(|file| file.to_str().is_some())
+    }
+
+    pub(crate) fn is_well_formed(&self) -> bool {
+        self.files.len() == self.stamps.len()
+            && self.rows.iter().all(|row| row.context() < self.contexts.len())
+    }
+
+    /// See `held_file`: the same volume under another device number.
+    pub(crate) fn move_device(&mut self, from: u64, to: u64) {
+        let shard = self.shard.iter_mut().filter_map(|(_, stamp)| stamp.as_mut());
+        for stamp in self.stamps.iter_mut().flatten().chain(shard) {
+            stamp.move_device(from, to);
+        }
     }
 
     fn is_current(&self, shards: Option<&ShardStamps>) -> bool {
@@ -252,6 +340,9 @@ struct HeldLane {
     sources: HashMap<PathBuf, Held>,
     /// The paths of all scans, without those pruned since their file went.
     known: HashSet<PathBuf>,
+    /// The cache shards as the last scan found them. Every entry of a shard
+    /// that has not changed since is of a known path, or its file existed then.
+    shards: Option<SavedShardStamps>,
 }
 
 impl HeldLane {
@@ -260,6 +351,7 @@ impl HeldLane {
             used: Instant::now(),
             sources: HashMap::new(),
             known: HashSet::new(),
+            shards: None,
         }
     }
 }
@@ -279,19 +371,26 @@ fn lock() -> MutexGuard<'static, Store> {
 pub(crate) struct Lookup {
     /// For each path, its held source if every file it came from is unchanged.
     pub held: Vec<Option<Arc<HotSource>>>,
-    /// Known paths whose file is gone. While there are any, the lane has to
-    /// load its whole namespace, which prunes their entries: a new file at such
-    /// a path would inherit the old one's history.
+    /// Known paths whose file is gone. Their cache entries have to be pruned: a
+    /// new file at such a path would inherit the old one's history.
     pub gone: Vec<PathBuf>,
+    /// Shards written since the last scan, by this process or another. They can
+    /// have entries of files that are gone and were never known here. `None`
+    /// before the first scan.
+    pub changed: Option<HashSet<CacheShardKey>>,
 }
 
-/// All misses when holding is off. `shards` as for [`HotSource::build`]. What
-/// is held for a path that `may_hold` turns down is dropped.
+/// All misses when holding is off. `retains`: whether the lane's entries hold
+/// turns that are no longer in the files (see `HotSource::shard`). What is held
+/// for a path that `may_hold` turns down is dropped. `is_deleted` tells a
+/// deleted file from one that is out of reach.
 pub(crate) fn lookup(
     lane: &Lane,
     paths: &[PathBuf],
-    shards: Option<&ShardStamps>,
+    shards: &ShardStamps,
+    retains: bool,
     may_hold: &dyn Fn(&Path) -> bool,
+    is_deleted: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Lookup {
     use rayon::prelude::*;
     let mut found: Vec<Option<Arc<HotSource>>> = vec![None; paths.len()];
@@ -300,7 +399,7 @@ pub(crate) fn lookup(
     if !is_enabled() {
         return Lookup {
             held: found,
-            gone: Vec::new(),
+            ..Lookup::default()
         };
     }
     let now = Instant::now();
@@ -314,6 +413,10 @@ pub(crate) fn lookup(
             *slot = Some(Arc::clone(&held.source));
         }
     }
+    let changed = this
+        .shards
+        .as_ref()
+        .map(|earlier| shards.changed_since(earlier));
     let scanned: HashSet<&PathBuf> = paths.iter().collect();
     let unlisted: Vec<PathBuf> = this
         .known
@@ -326,28 +429,39 @@ pub(crate) fn lookup(
     store.retain(|_, lane| now.duration_since(lane.used) < UNUSED_LIMIT);
     drop(store);
     // Not under the lock: a folder that is gone from the settings may be slow.
-    // A path that cannot be looked at stays known: its file may still go.
+    // What is only out of reach stays known: its file may still go.
     let gone = unlisted
         .into_par_iter()
-        .filter(|path| {
-            std::fs::metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
+        .filter(|path| is_deleted(path))
         .collect();
     let held = found
         .into_par_iter()
-        .map(|source| source.filter(|source| source.is_current(shards)))
+        .map(|source| source.filter(|source| source.is_current(retains.then_some(shards))))
         .collect();
-    Lookup { held, gone }
+    Lookup {
+        held,
+        gone,
+        changed,
+    }
 }
 
-/// Call at the end of a scan of `paths`, with what `lookup` found gone if that
-/// is pruned and saved. Until then every lookup finds it again.
-pub(crate) fn scanned(lane: &Lane, paths: &[PathBuf], gone: &[PathBuf]) {
+/// Call at the end of a scan of `paths`, with the `shards` its `lookup` got and
+/// what that found gone. `saved`: whether the entries of deleted files are
+/// pruned and that is written. Until it is, every lookup finds the same again.
+pub(crate) fn scanned(
+    lane: &Lane,
+    paths: &[PathBuf],
+    shards: &ShardStamps,
+    gone: &[PathBuf],
+    saved: bool,
+) {
     if let Some(this) = lock().get_mut(lane) {
-        for path in gone {
-            this.known.remove(path);
-            this.sources.remove(path);
+        if saved {
+            this.shards = Some(shards.to_saved());
+            for path in gone {
+                this.known.remove(path);
+                this.sources.remove(path);
+            }
         }
         for path in paths {
             if !this.known.contains(path) {
