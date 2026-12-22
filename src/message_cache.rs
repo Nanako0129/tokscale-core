@@ -2861,7 +2861,9 @@ impl SourceMessageCache {
         }
     }
 
-    /// Keeps what a failed save could not write, for the next try.
+    /// Keeps what a tick's failed save could not write, for the next try. Any
+    /// other save can hold the whole history, which must not stay in memory
+    /// while the folder cannot be written; the next scan parses it again.
     fn keep_unsaved(&mut self, root: &Path, pending: &mut PendingWrites) {
         self.keep_unsaved_keys(root, pending, |_| true);
     }
@@ -2872,6 +2874,9 @@ impl SourceMessageCache {
         pending: &mut PendingWrites,
         unsaved: impl Fn(&CacheKey) -> bool,
     ) {
+        if self.bounded_shards.is_none() {
+            return;
+        }
         let keys: Vec<&CacheKey> = self.dirty_keys.iter().filter(|key| unsaved(key)).collect();
         if keys.is_empty() || !pending.ensure_flusher() {
             return;
@@ -9303,7 +9308,7 @@ mod tests {
 
         #[test]
         #[serial]
-        fn test_failed_save_keeps_results_for_the_next_try() {
+        fn test_failed_save_keeps_only_a_ticks_results_for_the_next_try() {
             let fixture = Fixture::new();
             let lock = fixture.root.join(CACHE_LOCK_FILENAME);
             let block = || {
@@ -9324,16 +9329,24 @@ mod tests {
             assert!(flush_pending_cache_writes());
             assert_eq!(fixture.on_disk(), ["t1", "t2"]);
 
-            // An immediate write (a full refresh) that fails.
-            fixture.append("turn-3\n");
-            let mut cache = fixture.full();
-            cache.insert(fixture.entry(&["t1", "t2", "t3"], &[]));
+            // A tick's immediate write that fails.
+            std::fs::write(&fixture.source, b"t\n").unwrap();
+            let mut cache = fixture.tick();
+            cache.insert(fixture.entry(&["t1", "t2", "t3"], &["t1", "t2"]));
             block();
             cache.save_if_dirty();
             drop(cache);
             unblock();
             assert!(flush_pending_cache_writes());
             assert_eq!(fixture.on_disk(), ["t1", "t2", "t3"]);
+
+            // A full refresh that fails holds nothing: it can be everything.
+            let mut cache = fixture.full();
+            cache.insert(fixture.entry(&["t1", "t2", "t3"], &["t1", "t2"]));
+            block();
+            cache.save_if_dirty();
+            unblock();
+            assert!(!pending_writes().roots.contains_key(&fixture.root));
 
             // One shard that cannot be written.
             fixture.append("turn-4\n");
