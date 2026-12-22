@@ -691,7 +691,7 @@ impl SourceFingerprint {
 /// through a memory map moves it only once the page is written back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
-struct FileStamp {
+pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,
     size: u64,
@@ -728,7 +728,7 @@ fn grok_fingerprint_files(path: &Path) -> Vec<PathBuf> {
 
 /// `Some(None)` for a file that does not exist.
 #[cfg(target_os = "macos")]
-fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
+pub(crate) fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
     use std::os::unix::fs::MetadataExt;
     match fs::metadata(path) {
         Ok(meta) => Some(Some(FileStamp {
@@ -744,8 +744,59 @@ fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
+pub(crate) fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
     None
+}
+
+/// The folder a scan reads its cache from: `context`'s, or the process's own.
+pub(crate) fn resolved_cache_root(
+    context: Option<&crate::ResolvedLocalSourceContext>,
+) -> Option<PathBuf> {
+    match context {
+        Some(context) => context.source_cache_dir().map(Path::to_path_buf),
+        None => cache_dir(),
+    }
+}
+
+/// The stamps of one namespace's shard files. Each save replaces a shard's
+/// file, so an unchanged stamp means that no process has written to it.
+pub(crate) struct ShardStamps {
+    identity: CacheIdentity,
+    by_index: Vec<Option<Option<FileStamp>>>,
+}
+
+impl ShardStamps {
+    /// Take them before reading the shards: a write in between then counts as
+    /// a change.
+    pub(crate) fn read(cache_root: Option<&Path>, identity: CacheIdentity) -> Self {
+        // Elsewhere a stamp may be an old answer of the file system's own cache.
+        let folder = cache_root
+            .map(|root| root.join(CACHE_SHARD_DIRNAME).join(identity.namespace))
+            .filter(|folder| on_local_apfs(folder));
+        let by_index = (0..CACHE_SHARD_COUNT)
+            .map(|index| file_stamp(&folder.as_ref()?.join(shard_filename(index))))
+            .collect();
+        Self { identity, by_index }
+    }
+
+    /// The shard `path` is cached in, and its stamp if there is one to trust.
+    pub(crate) fn of(&self, path: &Path) -> Option<(usize, Option<FileStamp>)> {
+        let index = CacheKey::new(self.identity, path).shard().index;
+        Some((index, self.by_index[index]?))
+    }
+
+    pub(crate) fn is_current(&self, (index, stamp): (usize, Option<FileStamp>)) -> bool {
+        self.by_index[index] == Some(stamp)
+    }
+}
+
+/// How many shard files `sources` are spread over.
+pub(crate) fn distinct_shards(sources: &[(CacheIdentity, &Path)]) -> usize {
+    sources
+        .iter()
+        .map(|(identity, path)| CacheKey::new(*identity, path).shard())
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// Whether unchanged stamps will keep meaning unchanged content: every change
@@ -756,16 +807,21 @@ fn stamps_are_reliable(
     stamps: &[Option<FileStamp>],
     now: std::time::SystemTime,
 ) -> bool {
+    stamps_settled(&grok_fingerprint_files(path), stamps, now)
+}
+
+pub(crate) fn stamps_settled(
+    files: &[PathBuf],
+    stamps: &[Option<FileStamp>],
+    now: std::time::SystemTime,
+) -> bool {
     let Ok(now) = now.duration_since(UNIX_EPOCH) else {
         return false;
     };
     let settled_before = now.as_secs() as i64 - STAMP_SETTLE_SECS;
-    grok_fingerprint_files(path)
-        .iter()
-        .zip(stamps)
-        .all(|(file, stamp)| {
-            stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
-        })
+    files.iter().zip(stamps).all(|(file, stamp)| {
+        stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -2585,6 +2641,10 @@ impl SourceMessageCache {
 
     pub(crate) fn prune_missing_files(&mut self) {
         self.prune_missing_files_in(None);
+    }
+
+    pub(crate) fn is_saved(&self) -> bool {
+        !self.dirty
     }
 
     /// Prunes entries whose source is gone, in one namespace or (`None`) all.

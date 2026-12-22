@@ -6,6 +6,7 @@ pub mod clients;
 pub mod fs_atomic;
 #[cfg(test)]
 mod grok_bot_attribution_tests;
+mod hot_store;
 mod message_cache;
 pub mod model_alias;
 mod parser;
@@ -4333,6 +4334,136 @@ fn claude_stage_a(
     }
 }
 
+/// Keep the parsed messages of unchanged Claude and Codex sources in memory
+/// between full scans (reports, graphs, window usage), so that a scan reads
+/// and parses only the sources that changed. For a process that scans again
+/// and again; costs about 100 bytes per message. Off by default; turning it
+/// off drops what is held. Only macOS can tell that a file is unchanged
+/// without reading it, so elsewhere this holds nothing.
+pub fn hold_unchanged_sources(on: bool) {
+    hot_store::set_enabled(on);
+}
+
+/// The held copy of each Claude source, where it is still current.
+///
+/// A cc-mirror variant can claim any folder outside `~/.claude/projects`, and
+/// one added later changes nothing in the source's own files. So while there
+/// are variants, only sources inside that folder are held.
+struct HeldClaude {
+    mirrors: bool,
+    projects: PathBuf,
+}
+
+impl HeldClaude {
+    fn new(home: &Path) -> Self {
+        Self {
+            mirrors: home.join(".cc-mirror").exists(),
+            projects: home.join(".claude").join("projects"),
+        }
+    }
+
+    fn may_hold(&self, path: &Path) -> bool {
+        !self.mirrors || path.starts_with(&self.projects)
+    }
+}
+
+/// A cache with only the shards of the sources that are not held, or `None`
+/// when nothing is held yet, a source was deleted, or those shards are a large
+/// part of the namespace. The namespace load used then also prunes entries of
+/// deleted sources, and frees each one once its lane is done.
+fn cache_beside_held(
+    context: Option<&ResolvedLocalSourceContext>,
+    identity: message_cache::CacheIdentity,
+    paths: &[PathBuf],
+    hot_store::Lookup { held, gone }: &hot_store::Lookup,
+) -> Option<message_cache::SourceMessageCache> {
+    let missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
+        .iter()
+        .zip(held)
+        .filter(|(_, held)| held.is_none())
+        .map(|(path, _)| (identity, path.as_path()))
+        .collect();
+    const MOST_SHARDS: usize = 64; // of 256
+    if missing.len() == paths.len()
+        || !gone.is_empty()
+        || message_cache::distinct_shards(&missing) > MOST_SHARDS
+    {
+        return None;
+    }
+    Some(match context {
+        Some(context) => message_cache::SourceMessageCache::load_for_sources_from_root(
+            context.source_cache_dir(),
+            &missing,
+        ),
+        None => message_cache::SourceMessageCache::load_for_sources(&missing),
+    })
+}
+
+/// Stage B for a held source: what the lane's cache-hit arm does to the
+/// entry's messages, without a string per message. Retained rows go to
+/// `deferred_retained`; only Claude has them.
+#[allow(clippy::too_many_arguments)]
+fn replay_held(
+    held: &hot_store::HotSource,
+    is_headless: bool,
+    passes_client: &dyn Fn(&UnifiedMessage) -> bool,
+    seen: &mut HashSet<u128>,
+    deferred_retained: &mut Vec<(Option<u128>, UnifiedMessage)>,
+    policy: &StreamingScanPolicy<'_>,
+    date_cache: &mut LocalDateCache<chrono::Local>,
+    pricing_cache: &mut ScanPricingCache<'_>,
+    filter: &dyn Fn(&UnifiedMessage) -> bool,
+    sink: &mut dyn FnMut(&UnifiedMessage),
+) {
+    let mut scratch = held.contexts.clone();
+    let passes: Vec<bool> = scratch.iter().map(passes_client).collect();
+    for row in &held.rows {
+        let context = row.context();
+        if !passes[context] {
+            continue;
+        }
+        let m = &mut scratch[context];
+        if row.retained {
+            row.fill(&held.contexts[context], m);
+            deferred_retained.push((row.key(), m.clone()));
+            continue;
+        }
+        if !is_new_key(row.key(), seen) || !policy.keeps_timestamp(row.timestamp) {
+            continue;
+        }
+        if policy.date_bounds.is_active()
+            && !policy
+                .date_bounds
+                .matches(date_cache.date_for(row.timestamp))
+        {
+            continue;
+        }
+        row.fill(&held.contexts[context], m);
+        if policy.need_date {
+            date_cache.refresh_date(m);
+        }
+        pricing_cache.apply_pricing_if_available(m);
+        apply_headless_agent(m, is_headless);
+        if filter(m) {
+            sink(m);
+        }
+    }
+}
+
+/// `dedup_gate_passes` over `hot_store::key_hash` values. A message without a
+/// key is always new.
+fn is_new_key(key: Option<u128>, seen: &mut HashSet<u128>) -> bool {
+    key.is_none_or(|key| seen.insert(key))
+}
+
+fn message_key(message: &UnifiedMessage) -> Option<u128> {
+    message
+        .dedup_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .map(hot_store::key_hash)
+}
+
 /// Stage-A outcome for one Codex source. A cache hit carries no messages —
 /// stage B re-reads `cached.messages` by reference in place. This differs
 /// from `load_or_parse_codex_raw_source` (which the untouched materialized
@@ -5236,7 +5367,7 @@ fn scan_messages_streaming_from_scan_result(
     // ---- Claude Code JSONL (batched: parallel stage A, serial stage B) ----
     let claude_home = home_dir.to_path_buf();
     let claude_identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
-    let mut claude_seen: HashSet<String> = HashSet::new();
+    let mut claude_seen: HashSet<u128> = HashSet::new();
     // Retained messages (see `retain_observed_messages`) are buffered instead
     // of sunk immediately, so every live Claude message across every file
     // gets first claim on `claude_seen`. Without this, a retained partial
@@ -5246,16 +5377,111 @@ fn scan_messages_streaming_from_scan_result(
     // file iteration order irrelevant to that outcome. Retention lives
     // entirely in the serial stage B below: stage A stays a pure function of
     // one path and touches no shared state.
-    let mut deferred_retained: Vec<UnifiedMessage> = Vec::new();
+    let mut deferred_retained: Vec<(Option<u128>, UnifiedMessage)> = Vec::new();
     let claude_paths = scan_result.get(ClientId::Claude);
     let mut claude_duplicates = duplicate_path_counts(claude_paths.iter().map(PathBuf::as_path));
-    for chunk in claude_paths.chunks(PARSE_BATCH_SIZE) {
-        source_cache.ensure_namespace_loaded(claude_identity);
-        let stage_a: Vec<ClaudeStageA> = chunk
+    // A `modified_after` scan already reads only the shards it needs.
+    let hold = hot_store::is_enabled() && modified_after.is_none();
+    let cache_root = message_cache::resolved_cache_root(context);
+    let claude_held_lane = hot_store::Lane {
+        client: "claude",
+        home: home_dir.to_path_buf(),
+        cache_root: cache_root.clone(),
+    };
+    let claude_shards =
+        hold.then(|| message_cache::ShardStamps::read(cache_root.as_deref(), claude_identity));
+    let holdable = HeldClaude::new(home_dir);
+    // A scan for other clients has no paths here, which says nothing about them.
+    let claude_held = if hold && !claude_paths.is_empty() {
+        hot_store::lookup(
+            &claude_held_lane,
+            claude_paths,
+            claude_shards.as_ref(),
+            &|path| holdable.may_hold(path),
+        )
+    } else {
+        hot_store::Lookup {
+            held: vec![None; claude_paths.len()],
+            gone: Vec::new(),
+        }
+    };
+    let mut claude_cache = hold
+        .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
+        .flatten();
+    let has_own_cache = claude_cache.is_some();
+    let lane_cache: &mut message_cache::SourceMessageCache =
+        claude_cache.as_mut().unwrap_or(&mut source_cache);
+    for (chunk, held_chunk) in claude_paths
+        .chunks(PARSE_BATCH_SIZE)
+        .zip(claude_held.held.chunks(PARSE_BATCH_SIZE))
+    {
+        if !has_own_cache {
+            lane_cache.ensure_namespace_loaded(claude_identity);
+        }
+        let stage_a: Vec<(ClaudeStageA, Option<hot_store::HotSource>)> = chunk
             .par_iter()
-            .map(|path| claude_stage_a(path, &source_cache, &claude_home))
+            .zip(held_chunk)
+            .map(|(path, held)| {
+                if held.is_some() {
+                    return (ClaudeStageA::Hit, None);
+                }
+                let started = std::time::SystemTime::now();
+                let outcome = claude_stage_a(path, lane_cache, &claude_home);
+                let built = match &outcome {
+                    _ if !hold || !holdable.may_hold(path) => None,
+                    ClaudeStageA::Hit => lane_cache.get(claude_identity, path).and_then(|entry| {
+                        hot_store::HotSource::build(
+                            path,
+                            &entry.fingerprint,
+                            started,
+                            claude_shards.as_ref(),
+                            Some(entry),
+                        )
+                    }),
+                    // Not in the disk cache either, so every scan reads it whole.
+                    ClaudeStageA::Miss {
+                        messages,
+                        fingerprint: Some(fingerprint),
+                        cacheable: true,
+                        ..
+                    } if messages.is_empty()
+                        && lane_cache
+                            .retainable_history(claude_identity, path)
+                            .is_empty() =>
+                    {
+                        hot_store::HotSource::build(
+                            path,
+                            fingerprint,
+                            started,
+                            claude_shards.as_ref(),
+                            None,
+                        )
+                    }
+                    ClaudeStageA::Miss { .. } => None,
+                };
+                (outcome, built)
+            })
             .collect();
-        for (path, outcome) in chunk.iter().zip(stage_a) {
+        let mut to_hold = Vec::new();
+        for ((path, held), (outcome, built)) in chunk.iter().zip(held_chunk).zip(stage_a) {
+            if let Some(built) = built {
+                to_hold.push((path.clone(), built));
+            }
+            if let Some(held) = held {
+                replay_held(
+                    held,
+                    false,
+                    &passes_client,
+                    &mut claude_seen,
+                    &mut deferred_retained,
+                    &policy,
+                    &mut date_cache,
+                    &mut pricing_cache,
+                    filter,
+                    sink,
+                );
+                continue;
+            }
             match outcome {
                 ClaudeStageA::Hit => {
                     // Reconstructed from persisted provenance
@@ -5264,7 +5490,7 @@ fn scan_messages_streaming_from_scan_result(
                     // every file, exactly like the fresh parse below — see
                     // RET-CLAUDE-001.
                     if let Some(cached) = take_clean_if_last_use(
-                        &mut source_cache,
+                        lane_cache,
                         claude_identity,
                         path,
                         &mut claude_duplicates,
@@ -5279,12 +5505,10 @@ fn scan_messages_streaming_from_scan_result(
                                 .as_ref()
                                 .is_some_and(|k| retained_keys.contains(k));
                             if is_retained {
-                                deferred_retained.push(m);
+                                deferred_retained.push((message_key(&m), m));
                                 continue;
                             }
-                            let keep = m.dedup_key.as_ref().is_none_or(|k| {
-                                k.is_empty() || dedup_gate_passes(k, &mut claude_seen)
-                            });
+                            let keep = is_new_key(message_key(&m), &mut claude_seen);
                             if !keep || !policy.keeps_timestamp(m.timestamp) {
                                 continue;
                             }
@@ -5302,7 +5526,7 @@ fn scan_messages_streaming_from_scan_result(
                             }
                         }
                     } else {
-                        let cached = source_cache.get(claude_identity, path).expect(
+                        let cached = lane_cache.get(claude_identity, path).expect(
                             "stage A verified a cache hit for this path under the same cache snapshot",
                         );
                         for msg in cached.messages.iter() {
@@ -5314,12 +5538,10 @@ fn scan_messages_streaming_from_scan_result(
                                 .as_ref()
                                 .is_some_and(|k| cached.retained_keys.contains(k));
                             if is_retained {
-                                deferred_retained.push(msg.clone());
+                                deferred_retained.push((message_key(msg), msg.clone()));
                                 continue;
                             }
-                            let keep = msg.dedup_key.as_ref().is_none_or(|k| {
-                                k.is_empty() || dedup_gate_passes(k, &mut claude_seen)
-                            });
+                            let keep = is_new_key(message_key(msg), &mut claude_seen);
                             if !keep || !policy.keeps_timestamp(msg.timestamp) {
                                 continue;
                             }
@@ -5354,7 +5576,7 @@ fn scan_messages_streaming_from_scan_result(
                     if let Some(fingerprint) = fingerprint.filter(|_| cacheable) {
                         retained_keys = retain_observed_messages(
                             &mut msgs,
-                            source_cache.retainable_history(claude_identity, path),
+                            lane_cache.retainable_history(claude_identity, path),
                             sessions::claudecode::dedup_key_is_globally_stable,
                             &mut |message, live_agent| {
                                 sessions::claudecode::refresh_retained_message_context(
@@ -5366,7 +5588,7 @@ fn scan_messages_streaming_from_scan_result(
                             },
                         );
                         if !msgs.is_empty() {
-                            source_cache.insert(
+                            lane_cache.insert(
                                 message_cache::CachedSourceEntry::new(
                                     claude_identity,
                                     path,
@@ -5391,13 +5613,10 @@ fn scan_messages_streaming_from_scan_result(
                             .as_ref()
                             .is_some_and(|k| retained_keys.contains(k));
                         if is_retained {
-                            deferred_retained.push(m);
+                            deferred_retained.push((message_key(&m), m));
                             continue;
                         }
-                        let keep = m
-                            .dedup_key
-                            .as_ref()
-                            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
+                        let keep = is_new_key(message_key(&m), &mut claude_seen);
                         if !keep || !policy.keeps_timestamp(m.timestamp) {
                             continue;
                         }
@@ -5412,20 +5631,22 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
         }
+        hot_store::hold(&claude_held_lane, to_hold);
+    }
+    if has_own_cache {
+        lane_cache.save_if_dirty();
     }
     // Every Claude source has been read or re-parsed; drop clean Claude entries
     // from RAM before loading subsequent namespaces. Dirty entries stay for
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
-    source_cache.release_clean_namespace(claude_identity);
-    for mut m in deferred_retained {
+    lane_cache.release_clean_namespace(claude_identity);
+    drop(claude_cache);
+    for (key, mut m) in deferred_retained {
         if !passes_client(&m) {
             continue;
         }
-        let keep = m
-            .dedup_key
-            .as_ref()
-            .is_none_or(|k| k.is_empty() || dedup_gate_passes(k, &mut claude_seen));
+        let keep = is_new_key(key, &mut claude_seen);
         if !keep || !policy.keeps_timestamp(m.timestamp) {
             continue;
         }
@@ -5443,22 +5664,95 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Codex JSONL (batched: parallel stage A, serial stage B) ----
     let codex_identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
-    let mut codex_seen: HashSet<String> = HashSet::new();
+    let mut codex_seen: HashSet<u128> = HashSet::new();
     let codex_paths = scan_result.get(ClientId::Codex);
     let mut codex_duplicates = duplicate_path_counts(codex_paths.iter().map(PathBuf::as_path));
-    for chunk in codex_paths.chunks(PARSE_BATCH_SIZE) {
-        source_cache.ensure_namespace_loaded(codex_identity);
-        let stage_a: Vec<CodexStageA> = chunk
+    let codex_held_lane = hot_store::Lane {
+        client: "codex",
+        home: home_dir.to_path_buf(),
+        cache_root,
+    };
+    let codex_held = if hold && !codex_paths.is_empty() {
+        hot_store::lookup(&codex_held_lane, codex_paths, None, &|_| true)
+    } else {
+        hot_store::Lookup {
+            held: vec![None; codex_paths.len()],
+            gone: Vec::new(),
+        }
+    };
+    let mut codex_cache = hold
+        .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
+        .flatten();
+    let has_own_cache = codex_cache.is_some();
+    let lane_cache: &mut message_cache::SourceMessageCache =
+        codex_cache.as_mut().unwrap_or(&mut source_cache);
+    for (chunk, held_chunk) in codex_paths
+        .chunks(PARSE_BATCH_SIZE)
+        .zip(codex_held.held.chunks(PARSE_BATCH_SIZE))
+    {
+        if !has_own_cache {
+            lane_cache.ensure_namespace_loaded(codex_identity);
+        }
+        let stage_a: Vec<(CodexStageA, Option<hot_store::HotSource>)> = chunk
             .par_iter()
-            .map(|path| codex_stage_a(path, &source_cache))
+            .zip(held_chunk)
+            .map(|(path, held)| {
+                if held.is_some() {
+                    return (CodexStageA::Hit, None);
+                }
+                let started = std::time::SystemTime::now();
+                let outcome = codex_stage_a(path, lane_cache);
+                let built = match &outcome {
+                    _ if !hold => None,
+                    CodexStageA::Hit => lane_cache.get(codex_identity, path).and_then(|entry| {
+                        hot_store::HotSource::build(
+                            path,
+                            &entry.fingerprint,
+                            started,
+                            None,
+                            Some(entry),
+                        )
+                    }),
+                    CodexStageA::Parsed(raw) => match &raw.cache_entry {
+                        Some(entry) => hot_store::HotSource::build(
+                            path,
+                            &entry.fingerprint,
+                            started,
+                            None,
+                            Some(entry),
+                        ),
+                        None => None,
+                    },
+                };
+                (outcome, built)
+            })
             .collect();
-        for (path, outcome) in chunk.iter().zip(stage_a) {
+        let mut to_hold = Vec::new();
+        for ((path, held), (outcome, built)) in chunk.iter().zip(held_chunk).zip(stage_a) {
+            if let Some(built) = built {
+                to_hold.push((path.clone(), built));
+            }
+            if let Some(held) = held {
+                replay_held(
+                    held,
+                    is_headless_path(path, &headless_roots),
+                    &passes_client,
+                    &mut codex_seen,
+                    &mut Vec::new(),
+                    &policy,
+                    &mut date_cache,
+                    &mut pricing_cache,
+                    filter,
+                    sink,
+                );
+                continue;
+            }
             let raw = match outcome {
                 CodexStageA::Hit => {
                     let is_headless = is_headless_path(path, &headless_roots);
                     let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
                     if let Some(cached) = take_clean_if_last_use(
-                        &mut source_cache,
+                        lane_cache,
                         codex_identity,
                         path,
                         &mut codex_duplicates,
@@ -5468,9 +5762,7 @@ fn scan_messages_streaming_from_scan_result(
                             if !passes_client(&m) {
                                 continue;
                             }
-                            let keep = m.dedup_key.as_ref().is_none_or(|key| {
-                                key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
-                            });
+                            let keep = is_new_key(message_key(&m), &mut codex_seen);
                             let effective_ts = if fallback_timestamp_indices.contains(&index) {
                                 fallback_timestamp
                             } else {
@@ -5480,7 +5772,9 @@ fn scan_messages_streaming_from_scan_result(
                                 continue;
                             }
                             if policy.date_bounds.is_active()
-                                && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
+                                && !policy
+                                    .date_bounds
+                                    .matches(date_cache.date_for(effective_ts))
                             {
                                 continue;
                             }
@@ -5495,16 +5789,14 @@ fn scan_messages_streaming_from_scan_result(
                             }
                         }
                     } else {
-                        let cached = source_cache.get(codex_identity, path).expect(
+                        let cached = lane_cache.get(codex_identity, path).expect(
                             "stage A verified a cache hit for this path under the same cache snapshot",
                         );
                         for (index, msg) in cached.messages.iter().enumerate() {
                             if !passes_client(msg) {
                                 continue;
                             }
-                            let keep = msg.dedup_key.as_ref().is_none_or(|key| {
-                                key.is_empty() || dedup_gate_passes(key, &mut codex_seen)
-                            });
+                            let keep = is_new_key(message_key(msg), &mut codex_seen);
                             let effective_ts = if cached.fallback_timestamp_indices.contains(&index)
                             {
                                 fallback_timestamp
@@ -5515,7 +5807,9 @@ fn scan_messages_streaming_from_scan_result(
                                 continue;
                             }
                             if policy.date_bounds.is_active()
-                                && !policy.date_bounds.matches(date_cache.date_for(effective_ts))
+                                && !policy
+                                    .date_bounds
+                                    .matches(date_cache.date_for(effective_ts))
                             {
                                 continue;
                             }
@@ -5539,9 +5833,9 @@ fn scan_messages_streaming_from_scan_result(
                 }
             };
             if let Some(entry) = raw.cache_entry {
-                source_cache.insert(entry);
+                lane_cache.insert(entry);
             } else if raw.invalidate_cache {
-                source_cache.remove(codex_identity, path);
+                lane_cache.remove(codex_identity, path);
             }
 
             let is_headless = is_headless_path(path, &headless_roots);
@@ -5550,10 +5844,7 @@ fn scan_messages_streaming_from_scan_result(
                 if !passes_client(&message) {
                     continue;
                 }
-                let keep = message
-                    .dedup_key
-                    .as_ref()
-                    .is_none_or(|key| key.is_empty() || dedup_gate_passes(key, &mut codex_seen));
+                let keep = is_new_key(message_key(&message), &mut codex_seen);
                 let effective_ts = if raw.fallback_timestamp_indices.contains(&index) {
                     fallback_timestamp
                 } else {
@@ -5577,10 +5868,15 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
         }
+        hot_store::hold(&codex_held_lane, to_hold);
     }
 
+    if has_own_cache {
+        lane_cache.save_if_dirty();
+    }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
-    source_cache.release_clean_namespace(codex_identity);
+    lane_cache.release_clean_namespace(codex_identity);
+    drop(codex_cache);
 
     // ---- Simple file-backed lanes (per-lane dedup set, cache-aware) ----
     // Cache hit  → iterate cached.messages by reference (one clone per message),
@@ -6643,6 +6939,16 @@ fn scan_messages_streaming_from_scan_result(
     }
 
     source_cache.save_if_dirty();
+    if hold {
+        for (lane, paths, held) in [
+            (&claude_held_lane, claude_paths, &claude_held),
+            (&codex_held_lane, codex_paths, &codex_held),
+        ] {
+            if held.gone.is_empty() || source_cache.is_saved() {
+                hot_store::scanned(lane, paths, &held.gone);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -17394,6 +17700,357 @@ mod tests {
             assert_eq!(count, 3, "replayed parent rows must collapse to 3 messages");
             assert_eq!(input_sum, 140);
             assert_eq!(output_sum, 14);
+        }
+    }
+
+    /// Turns holding on, with every file counted as settled, until dropped.
+    #[cfg(target_os = "macos")]
+    struct HoldSources;
+
+    #[cfg(target_os = "macos")]
+    impl HoldSources {
+        fn on() -> Self {
+            crate::hot_store::TEST_SETTLED_FOR.store(10, std::sync::atomic::Ordering::Relaxed);
+            crate::hold_unchanged_sources(true);
+            Self
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for HoldSources {
+        fn drop(&mut self) {
+            crate::hold_unchanged_sources(false);
+            crate::hot_store::TEST_SETTLED_FOR.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// What a full scan of `home` hands its sink, in order, without the dedup
+    /// keys (a held row has none), and how many cache shards it read.
+    #[cfg(target_os = "macos")]
+    fn scan_and_count_shards(home: &Path, clients: &[&str]) -> (Vec<UnifiedMessage>, usize) {
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "gpt-5.5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.01),
+                    output_cost_per_token: Some(0.02),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let clients: Vec<String> = clients.iter().map(|client| client.to_string()).collect();
+        let mut messages = Vec::new();
+        message_cache::take_shard_reads();
+        scan_messages_streaming(
+            home.to_str().unwrap(),
+            &clients,
+            Some(&pricing),
+            false,
+            &scanner::ScannerSettings::default(),
+            &|_| true,
+            &mut |message| {
+                messages.push(UnifiedMessage {
+                    dedup_key: None,
+                    dedup_aliases: Vec::new(),
+                    ..message.clone()
+                })
+            },
+        );
+        (messages, message_cache::take_shard_reads().len())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn claude_turn(id: &str, input: i64) -> String {
+        format!(
+            r#"{{"type":"assistant","isSidechain":true,"sessionId":"parent","agentId":"1","timestamp":"2026-10-01T08:00:00.000Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#
+        ) + "\n"
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_give_the_same_messages_without_reading_the_cache() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+        ]);
+        let home = source_home.path();
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        // "gone" is rewritten away below and stays as a retained turn; "shared"
+        // is in both files, and the first one keeps it.
+        let first = project.join("a.jsonl");
+        std::fs::write(&first, claude_turn("gone", 1) + &claude_turn("shared", 2)).unwrap();
+        std::fs::write(
+            project.join("b.jsonl"),
+            claude_turn("shared", 2) + &claude_turn("own", 4),
+        )
+        .unwrap();
+        std::fs::write(project.join("no-usage.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+        write_codex_parent_replay_fixture(home);
+        let headless = home.join(".config/tokscale/headless/codex");
+        std::fs::create_dir_all(&headless).unwrap();
+        std::fs::write(
+            headless.join("run.jsonl"),
+            concat!(
+                r#"{"type":"turn.started","model":"gpt-5.5"}"#,
+                "\n",
+                r#"{"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"output_tokens":3}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let clients = ["claude", "codex"];
+        scan_and_count_shards(home, &clients);
+        std::fs::write(&first, claude_turn("shared", 2)).unwrap();
+        scan_and_count_shards(home, &clients);
+
+        let (expected, shards) = scan_and_count_shards(home, &clients);
+        assert!(shards > 0, "control: without holding, the cache is read");
+        let claude: Vec<i64> = expected
+            .iter()
+            .filter(|m| m.client == "claude")
+            .map(|m| m.tokens.input)
+            .collect();
+        assert_eq!(claude, [2, 4, 1], "control: one retained turn, last");
+        assert!(expected.iter().any(|m| m.client == "codex" && m.cost > 0.0));
+        assert!(
+            expected
+                .iter()
+                .any(|m| m.agent.as_deref() == Some("headless")),
+            "control: a headless session, dated by its file"
+        );
+
+        let _hold = HoldSources::on();
+        let (while_building, _) = scan_and_count_shards(home, &clients);
+        assert_eq!(while_building, expected);
+        for clients in [&clients[..], &["claude"], &["codex"]] {
+            let (held, shards) = scan_and_count_shards(home, clients);
+            let wanted: Vec<UnifiedMessage> = expected
+                .iter()
+                .filter(|m| clients.contains(&m.client.as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(held, wanted, "{clients:?}");
+            assert_eq!(shards, 0, "{clients:?}");
+        }
+    }
+
+    /// Turns that left the transcript are only in the cache folder, so held
+    /// rows belong to one folder and to what it held when they were read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_follow_the_retained_turns_of_their_cache_folder() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let home = dirs.path().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("a.jsonl");
+        let (with_turn, without) = (dirs.path().join("with"), dirs.path().join("without"));
+        let scan = |config: &Path| -> (Vec<i64>, usize) {
+            let _env = EnvGuard::set(&[
+                ("HOME", dirs.path().as_os_str()),
+                ("TOKSCALE_CONFIG_DIR", config.as_os_str()),
+            ]);
+            let (messages, shards) = scan_and_count_shards(&home, &["claude"]);
+            (messages.iter().map(|m| m.tokens.input).collect(), shards)
+        };
+        std::fs::write(&path, claude_turn("gone", 1) + &claude_turn("kept", 2)).unwrap();
+        scan(&with_turn);
+        std::fs::write(&path, claude_turn("kept", 2)).unwrap();
+        assert_eq!(scan(&with_turn).0, [2, 1], "control: retained");
+
+        let _hold = HoldSources::on();
+        scan(&without);
+        scan(&without);
+        assert_eq!(scan(&without), (vec![2], 0), "control: held");
+        assert_eq!(scan(&with_turn).0, [2, 1], "another cache folder");
+
+        // Another process saves the retained turn into the first folder.
+        let shard = |config: &Path| {
+            let index = message_cache::shard_index_for_test(
+                message_cache::CacheIdentity::for_client(ClientId::Claude),
+                &path,
+            );
+            config.join(format!(
+                "cache/source-message-cache-v2/claude/shard-{index:02x}.bin"
+            ))
+        };
+        let incoming = dirs.path().join("incoming");
+        std::fs::copy(shard(&with_turn), &incoming).unwrap();
+        std::fs::rename(&incoming, shard(&without)).unwrap();
+        assert_eq!(scan(&without).0, [2, 1], "a shard written by another process");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_changed_source_is_not_served_from_memory() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+        ]);
+        let home = source_home.path();
+        // Outside `~/.claude/projects`, where a cc-mirror variant can claim it.
+        let settings = scanner::ScannerSettings {
+            extra_scan_paths: std::collections::BTreeMap::from([(
+                "claude".to_string(),
+                vec![home.join("elsewhere/projects")],
+            )]),
+            ..Default::default()
+        };
+        let project = home.join("elsewhere/projects/p/subagents");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("agent-1.jsonl");
+        std::fs::write(&path, claude_turn("one", 1)).unwrap();
+        // Enough unchanged neighbours that the changed one's shard is all that
+        // is read.
+        for index in 0..20 {
+            let name = format!("n{index}");
+            std::fs::write(
+                project.join(format!("{name}.jsonl")),
+                claude_turn(&name, 100),
+            )
+            .unwrap();
+        }
+        let scan = || {
+            let mut own = Vec::new();
+            message_cache::take_shard_reads();
+            scan_messages_streaming(
+                home.to_str().unwrap(),
+                &["claude".to_string()],
+                None,
+                false,
+                &settings,
+                &|_| true,
+                &mut |m| {
+                    if m.tokens.input != 100 {
+                        own.push((m.client.clone(), m.agent.clone(), m.tokens.input));
+                    }
+                },
+            );
+            own.sort();
+            (own, message_cache::take_shard_reads().len())
+        };
+        let inputs = |own: &[(String, Option<String>, i64)]| -> Vec<i64> {
+            own.iter().map(|turn| turn.2).collect()
+        };
+        let _hold = HoldSources::on();
+        let settle = || {
+            scan();
+            scan();
+            let (own, shards) = scan();
+            assert_eq!(shards, 0, "control: everything is held");
+            own
+        };
+        assert_eq!(inputs(&settle()), [1]);
+
+        // Same size, and the old modification time put back.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, claude_turn("one", 2)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified - std::time::Duration::from_nanos(1))
+            .unwrap();
+        let (own, shards) = scan();
+        assert_eq!((inputs(&own), shards), (vec![2], 1));
+        assert_eq!(inputs(&settle()), [2]);
+
+        // Appended.
+        std::fs::write(&path, claude_turn("one", 2) + &claude_turn("two", 3)).unwrap();
+        assert_eq!(inputs(&scan().0), [2, 3]);
+        settle();
+
+        // A sidecar that names the agent, absent until now.
+        let before = settle();
+        std::fs::write(
+            project.join("agent-1.meta.json"),
+            r#"{"agentType":"reviewer"}"#,
+        )
+        .unwrap();
+        assert_ne!(scan().0, before);
+        settle();
+
+        // A variant that claims the folder.
+        let variant = home.join(".cc-mirror/mirror");
+        std::fs::create_dir_all(&variant).unwrap();
+        std::fs::write(
+            variant.join("variant.json"),
+            serde_json::json!({
+                "name": "mirror",
+                "provider": "zai",
+                "configDir": home.join("elsewhere"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (own, _) = scan();
+        assert!(
+            own.iter().all(|turn| turn.0.starts_with("cc-mirror/")),
+            "{own:?}"
+        );
+
+        // What was held before the variant came must not return with it gone.
+        std::fs::remove_dir_all(home.join(".cc-mirror")).unwrap();
+        assert!(scan().1 > 0, "read again");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(scan().0.is_empty());
+    }
+
+    /// A deleted transcript's cache entry goes with it, although its shard is
+    /// not read otherwise while the rest is held.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_new_file_does_not_inherit_the_turns_of_a_deleted_one() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        for index in 0..20 {
+            let name = format!("n{index}");
+            std::fs::write(
+                project.join(format!("{name}.jsonl")),
+                claude_turn(&name, 100),
+            )
+            .unwrap();
+        }
+        let path = project.join("a.jsonl");
+        let own = || -> Vec<i64> {
+            let (messages, _) = scan_and_count_shards(&home, &["claude"]);
+            let inputs = messages.iter().map(|m| m.tokens.input);
+            inputs.filter(|input| *input != 100).collect()
+        };
+        let _hold = HoldSources::on();
+        own();
+        own();
+        // Only ever parsed, never held; then held as well.
+        for scans in [1, 3] {
+            std::fs::write(&path, claude_turn("old", 1000)).unwrap();
+            for _ in 0..scans {
+                assert_eq!(own(), [1000]);
+            }
+            std::fs::remove_file(&path).unwrap();
+            scan_and_count_shards(&home, &["codex"]);
+            assert!(own().is_empty());
+            std::fs::write(&path, claude_turn("new", 1)).unwrap();
+            assert_eq!(own(), [1], "after {scans} scans");
+            assert_eq!(own(), [1], "after {scans} scans");
+            std::fs::remove_file(&path).unwrap();
+            own();
         }
     }
 
