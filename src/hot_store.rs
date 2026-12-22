@@ -247,13 +247,24 @@ struct Held {
     used: Instant,
 }
 
-#[derive(Default)]
 struct HeldLane {
+    used: Instant,
     sources: HashMap<PathBuf, Held>,
     /// The paths of the last scan.
     known: HashSet<PathBuf>,
-    /// See `Lookup::deleted`.
+    /// Paths that left the scan because their file was deleted.
     deleted: HashSet<PathBuf>,
+}
+
+impl HeldLane {
+    fn new() -> Self {
+        Self {
+            used: Instant::now(),
+            sources: HashMap::new(),
+            known: HashSet::new(),
+            deleted: HashSet::new(),
+        }
+    }
 }
 
 type Store = HashMap<Lane, HeldLane>;
@@ -271,9 +282,9 @@ fn lock() -> MutexGuard<'static, Store> {
 pub(crate) struct Lookup {
     /// For each path, its held source if every file it came from is unchanged.
     pub held: Vec<Option<Arc<HotSource>>>,
-    /// Paths of earlier scans that no longer exist. Their cache entries have
-    /// to go before a new file can take the path and inherit their history.
-    pub deleted: Vec<PathBuf>,
+    /// Paths whose file was deleted and that have a new one now. The cache may
+    /// still have the old file's entry, whose history the new one must not get.
+    pub replaced: Vec<PathBuf>,
 }
 
 /// All misses when holding is off. `shards` as for [`HotSource::build`]. What
@@ -291,11 +302,12 @@ pub(crate) fn lookup(
     if !is_enabled() {
         return Lookup {
             held: found,
-            deleted: Vec::new(),
+            replaced: Vec::new(),
         };
     }
     let now = Instant::now();
-    let this = store.entry(lane.clone()).or_default();
+    let this = store.entry(lane.clone()).or_insert_with(HeldLane::new);
+    this.used = now;
     for (path, slot) in paths.iter().zip(&mut found) {
         if !may_hold(path) {
             this.sources.remove(path);
@@ -305,41 +317,31 @@ pub(crate) fn lookup(
         }
     }
     let scanned: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let replaced: Vec<PathBuf> = this.deleted.intersection(&scanned).cloned().collect();
+    for path in &replaced {
+        this.deleted.remove(path);
+    }
     let unlisted: Vec<PathBuf> = this.known.difference(&scanned).cloned().collect();
     this.known = scanned;
-    store.retain(|key, held| {
-        held.sources
-            .retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
-        key == lane || !held.sources.is_empty()
-    });
+    this.sources
+        .retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
+    store.retain(|_, lane| now.duration_since(lane.used) < UNUSED_LIMIT);
     drop(store);
     // Not under the lock: a folder that is gone from the settings may be slow.
     let deleted: Vec<PathBuf> = unlisted
         .into_par_iter()
         .filter(|path| !path.exists())
         .collect();
+    if !deleted.is_empty() {
+        if let Some(this) = lock().get_mut(lane) {
+            this.deleted.extend(deleted);
+        }
+    }
     let held = found
         .into_par_iter()
         .map(|source| source.filter(|source| source.is_current(shards)))
         .collect();
-    let mut store = lock();
-    let this = store.entry(lane.clone()).or_default();
-    this.deleted.extend(deleted);
-    Lookup {
-        held,
-        deleted: this.deleted.iter().cloned().collect(),
-    }
-}
-
-/// Call once the cache entries of `Lookup::deleted` have been pruned and that
-/// is saved; until then every lookup returns them again.
-pub(crate) fn forget_deleted(lane: &Lane, deleted: &[PathBuf]) {
-    if let Some(this) = lock().get_mut(lane) {
-        for path in deleted {
-            this.deleted.remove(path);
-            this.sources.remove(path);
-        }
-    }
+    Lookup { held, replaced }
 }
 
 pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {
@@ -351,7 +353,7 @@ pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {
     if !is_enabled() {
         return;
     }
-    let held = store.entry(lane.clone()).or_default();
+    let held = store.entry(lane.clone()).or_insert_with(HeldLane::new);
     let used = Instant::now();
     held.sources.extend(built.into_iter().map(|(path, source)| {
         let source = Arc::new(source);

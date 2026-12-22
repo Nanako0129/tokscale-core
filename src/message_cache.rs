@@ -2643,15 +2643,6 @@ impl SourceMessageCache {
         self.prune_missing_files_in(None);
     }
 
-    /// Whether the shards it needed were read and everything is written.
-    pub(crate) fn is_settled(&self) -> bool {
-        !self.dirty && (self.lazy || self.bounded_shards.is_some())
-    }
-
-    pub(crate) fn prune_missing_files_of(&mut self, identity: CacheIdentity) {
-        self.prune_missing_files_in(Some(identity.namespace));
-    }
-
     /// Prunes entries whose source is gone, in one namespace or (`None`) all.
     fn prune_missing_files_in(&mut self, namespace: Option<&str>) {
         let removed_keys: Vec<CacheKey> = self
