@@ -3,7 +3,7 @@
 //! Uses walkdir with rayon for parallel directory traversal.
 
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -395,8 +395,8 @@ fn run_scan_tasks<P: Send>(
     tasks: Vec<(ClientId, P, &str)>,
     root: impl Fn(&P) -> &Path + Sync,
     exclusions: &ScanExclusions,
-) -> Vec<(ClientId, Vec<PathBuf>)> {
-    let scan = |tasks: Vec<(ClientId, P, &str)>| -> Vec<(ClientId, Vec<PathBuf>)> {
+) -> Vec<(ClientId, Vec<ScannedFile>)> {
+    let scan = |tasks: Vec<(ClientId, P, &str)>| -> Vec<(ClientId, Vec<ScannedFile>)> {
         tasks
             .into_par_iter()
             .map(|(client_id, path, pattern)| {
@@ -422,9 +422,55 @@ fn run_scan_tasks<P: Send>(
 /// Scan a single directory for session files
 pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
     scan_directory_path(Path::new(root), pattern, &[])
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
-fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) -> Vec<PathBuf> {
+/// A file found by the walk, and whether that entry is itself a symlink.
+type ScannedFile = (PathBuf, bool);
+
+/// The name one physical file is known by across overlapping scan roots: what
+/// `canonicalize(file)` returns. Only a symlink can resolve to something other
+/// than its resolved parent plus its own name, so each parent directory is
+/// resolved once and only symlinks are resolved on their own.
+#[derive(Default)]
+struct FileKeys {
+    /// `None` for a directory that did not resolve.
+    parents: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Paths this thread resolved for [`FileKeys`].
+    static KEY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl FileKeys {
+    fn resolve(path: &Path) -> Option<PathBuf> {
+        #[cfg(test)]
+        KEY_RESOLUTIONS.set(KEY_RESOLUTIONS.get() + 1);
+        std::fs::canonicalize(path).ok()
+    }
+
+    fn key(&mut self, file: &Path, is_symlink: bool) -> PathBuf {
+        if !is_symlink {
+            // A bare relative name has an empty parent, which does not resolve.
+            if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
+                if !self.parents.contains_key(parent) {
+                    let resolved = Self::resolve(parent);
+                    self.parents.insert(parent.to_path_buf(), resolved);
+                }
+                if let Some(dir) = &self.parents[parent] {
+                    return dir.join(name);
+                }
+            }
+        }
+        Self::resolve(file).unwrap_or_else(|| file.to_path_buf())
+    }
+}
+
+fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) -> Vec<ScannedFile> {
     if !root_path.exists() {
         return Vec::new();
     }
@@ -447,7 +493,7 @@ fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) ->
             std::fs::canonicalize(root_path).ok(),
         )
     });
-    let mut paths: Vec<PathBuf> = WalkDir::new(root_path)
+    let mut paths: Vec<ScannedFile> = WalkDir::new(root_path)
         .into_iter()
         .filter_entry(|e| {
             let Some((normalized_root, canonical_root)) = roots.as_ref() else {
@@ -588,7 +634,10 @@ fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) ->
                 _ => false,
             }
         })
-        .map(|e| e.path().to_path_buf())
+        .map(|e| {
+            let is_symlink = e.path_is_symlink();
+            (e.into_path(), is_symlink)
+        })
         .collect();
     // Sort for deterministic ordering. sort_unstable() is sufficient (no stability
     // requirement for PathBuf) and avoids allocation. Note: ordering is byte-lexical,
@@ -1868,10 +1917,10 @@ fn scan_all_clients_resolved_inner(
 
     let scan_results = run_scan_tasks(tasks, |path| path.as_path(), &exclusions);
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut file_keys = FileKeys::default();
     for (client_id, files) in scan_results {
-        for file in files {
-            let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-            if seen.insert(key) {
+        for (file, is_symlink) in files {
+            if seen.insert(file_keys.key(&file, is_symlink)) {
                 result.get_mut(client_id).push(file);
             }
         }
@@ -2394,10 +2443,10 @@ fn scan_all_clients_with_env_strategy_inner(
 
     // Aggregate results, deduplicating physical files across overlapping roots.
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut file_keys = FileKeys::default();
     for (client_id, files) in scan_results {
-        for file in files {
-            let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-            if seen.insert(key) {
+        for (file, is_symlink) in files {
+            if seen.insert(file_keys.key(&file, is_symlink)) {
                 result.get_mut(client_id).push(file);
             }
         }
@@ -7563,5 +7612,135 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ctx_filtered.get(ClientId::AntigravityCli), filtered_files);
+    }
+
+    /// A walk and the reference rule it replaced: every entry's key must be
+    /// exactly what `canonicalize` on that entry gives.
+    fn assert_keys_match_canonicalize(keys: &mut FileKeys, root: &Path) -> usize {
+        let files = scan_directory_path(root, "*.jsonl", &[]);
+        for (file, is_symlink) in &files {
+            let expected = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+            // Compare the bytes: `Path` equality ignores `.` components.
+            assert_eq!(
+                keys.key(file, *is_symlink).as_os_str(),
+                expected.as_os_str(),
+                "{}",
+                file.display()
+            );
+        }
+        files.len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_keys_match_canonicalize_for_links_and_aliases() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(base.join("Real/sub")).unwrap();
+        fs::create_dir_all(base.join("other")).unwrap();
+        File::create(base.join("Real/a.jsonl")).unwrap();
+        File::create(base.join("Real/sub/b.jsonl")).unwrap();
+        File::create(base.join("other/target.jsonl")).unwrap();
+        fs::hard_link(base.join("Real/a.jsonl"), base.join("Real/sub/hard.jsonl")).unwrap();
+        fs::hard_link(base.join("Real/a.jsonl"), base.join("Real/z-hard.jsonl")).unwrap();
+        symlink(
+            base.join("other/target.jsonl"),
+            base.join("Real/link.jsonl"),
+        )
+        .unwrap();
+        symlink(base.join("Real/a.jsonl"), base.join("Real/sub/again.jsonl")).unwrap();
+        symlink(base.join("Real"), base.join("alias")).unwrap();
+        symlink(base.join("Real/link.jsonl"), base.join("root-file.jsonl")).unwrap();
+
+        let mut keys = FileKeys::default();
+        let mut walked = 0;
+        for root in [
+            base.join("Real"),
+            base.join("Real/sub"),
+            base.join("alias"),
+            base.join("alias/./sub/.."),
+            base.join("root-file.jsonl"),
+            base.join("Real/a.jsonl"),
+        ] {
+            walked += assert_keys_match_canonicalize(&mut keys, &root);
+        }
+        // A case-insensitive volume (the macOS default) reaches the same
+        // files under another spelling.
+        if base.join("real").is_dir() {
+            walked += assert_keys_match_canonicalize(&mut keys, &base.join("real"));
+        }
+        assert!(walked >= 20, "walked {walked}");
+
+        // A broken link and a file under a directory that is gone keep the
+        // name they were found under.
+        for (path, is_symlink) in [
+            (base.join("Real/broken.jsonl"), true),
+            (base.join("gone/x.jsonl"), false),
+        ] {
+            assert_eq!(keys.key(&path, is_symlink), path);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_file_keys_match_canonicalize_on_windows_path_forms() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("Real/sub")).unwrap();
+        File::create(dir.path().join("Real/a.jsonl")).unwrap();
+        File::create(dir.path().join("Real/sub/b.jsonl")).unwrap();
+
+        let plain = dir.path().join("Real").to_string_lossy().to_string();
+        let mut keys = FileKeys::default();
+        for root in [
+            plain.clone(),
+            plain.replace('\\', "/"),
+            plain.to_uppercase(),
+            fs::canonicalize(&plain)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        ] {
+            assert_eq!(
+                assert_keys_match_canonicalize(&mut keys, Path::new(&root)),
+                2
+            );
+        }
+    }
+
+    /// Both scan paths resolve a directory once however many files it holds,
+    /// plus each symlink entry, and list every physical file once.
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_resolves_each_parent_once_and_symlinks_alone() {
+        let home = TempDir::new().unwrap();
+        let project = home.path().join(".claude/projects/p");
+        fs::create_dir_all(&project).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            File::create(project.join(format!("{name}.jsonl"))).unwrap();
+        }
+        std::os::unix::fs::symlink(project.join("a.jsonl"), project.join("e.jsonl")).unwrap();
+        let clients = ["claude".to_string()];
+        let expected: Vec<PathBuf> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| project.join(format!("{name}.jsonl")))
+            .collect();
+
+        let context = ResolvedLocalSourceContext::capture(
+            Some(home.path().to_path_buf()),
+            false,
+            ScannerSettings::default(),
+        )
+        .unwrap();
+        let scans: [&dyn Fn() -> ScanResult; 2] = [
+            &|| scan_all_clients_with_env_strategy(home.path().to_str().unwrap(), &clients, false),
+            &|| scan_all_clients_with_source_context(&context, &clients).unwrap(),
+        ];
+        for scan in scans {
+            KEY_RESOLUTIONS.set(0);
+            let result = scan();
+            assert_eq!(result.get(ClientId::Claude), &expected);
+            assert_eq!(KEY_RESOLUTIONS.get(), 2);
+        }
     }
 }
