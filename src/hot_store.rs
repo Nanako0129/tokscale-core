@@ -250,10 +250,8 @@ struct Held {
 struct HeldLane {
     used: Instant,
     sources: HashMap<PathBuf, Held>,
-    /// The paths of the last scan.
+    /// The paths of all scans, without those pruned since their file went.
     known: HashSet<PathBuf>,
-    /// Paths that left the scan because their file was deleted.
-    deleted: HashSet<PathBuf>,
 }
 
 impl HeldLane {
@@ -262,7 +260,6 @@ impl HeldLane {
             used: Instant::now(),
             sources: HashMap::new(),
             known: HashSet::new(),
-            deleted: HashSet::new(),
         }
     }
 }
@@ -282,9 +279,10 @@ fn lock() -> MutexGuard<'static, Store> {
 pub(crate) struct Lookup {
     /// For each path, its held source if every file it came from is unchanged.
     pub held: Vec<Option<Arc<HotSource>>>,
-    /// Paths whose file was deleted and that have a new one now. The cache may
-    /// still have the old file's entry, whose history the new one must not get.
-    pub replaced: Vec<PathBuf>,
+    /// Known paths whose file is gone. While there are any, the lane has to
+    /// load its whole namespace, which prunes their entries: a new file at such
+    /// a path would inherit the old one's history.
+    pub gone: Vec<PathBuf>,
 }
 
 /// All misses when holding is off. `shards` as for [`HotSource::build`]. What
@@ -302,7 +300,7 @@ pub(crate) fn lookup(
     if !is_enabled() {
         return Lookup {
             held: found,
-            replaced: Vec::new(),
+            gone: Vec::new(),
         };
     }
     let now = Instant::now();
@@ -316,32 +314,43 @@ pub(crate) fn lookup(
             *slot = Some(Arc::clone(&held.source));
         }
     }
-    let scanned: HashSet<PathBuf> = paths.iter().cloned().collect();
-    let replaced: Vec<PathBuf> = this.deleted.intersection(&scanned).cloned().collect();
-    for path in &replaced {
-        this.deleted.remove(path);
-    }
-    let unlisted: Vec<PathBuf> = this.known.difference(&scanned).cloned().collect();
-    this.known = scanned;
+    let scanned: HashSet<&PathBuf> = paths.iter().collect();
+    let unlisted: Vec<PathBuf> = this
+        .known
+        .iter()
+        .filter(|path| !scanned.contains(path))
+        .cloned()
+        .collect();
     this.sources
         .retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
     store.retain(|_, lane| now.duration_since(lane.used) < UNUSED_LIMIT);
     drop(store);
     // Not under the lock: a folder that is gone from the settings may be slow.
-    let deleted: Vec<PathBuf> = unlisted
+    let gone = unlisted
         .into_par_iter()
         .filter(|path| !path.exists())
         .collect();
-    if !deleted.is_empty() {
-        if let Some(this) = lock().get_mut(lane) {
-            this.deleted.extend(deleted);
-        }
-    }
     let held = found
         .into_par_iter()
         .map(|source| source.filter(|source| source.is_current(shards)))
         .collect();
-    Lookup { held, replaced }
+    Lookup { held, gone }
+}
+
+/// Call at the end of a scan of `paths`, with what `lookup` found gone if that
+/// is pruned and saved. Until then every lookup finds it again.
+pub(crate) fn scanned(lane: &Lane, paths: &[PathBuf], gone: &[PathBuf]) {
+    if let Some(this) = lock().get_mut(lane) {
+        for path in gone {
+            this.known.remove(path);
+            this.sources.remove(path);
+        }
+        for path in paths {
+            if !this.known.contains(path) {
+                this.known.insert(path.clone());
+            }
+        }
+    }
 }
 
 pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {

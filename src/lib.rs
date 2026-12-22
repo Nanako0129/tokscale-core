@@ -4368,14 +4368,14 @@ impl HeldClaude {
 }
 
 /// A cache with only the shards of the sources that are not held, or `None`
-/// when nothing is held yet or those shards are a large part of the namespace.
-/// The namespace load used then also prunes entries of deleted sources, and
-/// frees each one once its lane is done.
+/// when nothing is held yet, a source was deleted, or those shards are a large
+/// part of the namespace. The namespace load used then also prunes entries of
+/// deleted sources, and frees each one once its lane is done.
 fn cache_beside_held(
     context: Option<&ResolvedLocalSourceContext>,
     identity: message_cache::CacheIdentity,
     paths: &[PathBuf],
-    held: &[Option<Arc<hot_store::HotSource>>],
+    hot_store::Lookup { held, gone }: &hot_store::Lookup,
 ) -> Option<message_cache::SourceMessageCache> {
     let missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
         .iter()
@@ -4384,7 +4384,10 @@ fn cache_beside_held(
         .map(|(path, _)| (identity, path.as_path()))
         .collect();
     const MOST_SHARDS: usize = 64; // of 256
-    if missing.len() == paths.len() || message_cache::distinct_shards(&missing) > MOST_SHARDS {
+    if missing.len() == paths.len()
+        || !gone.is_empty()
+        || message_cache::distinct_shards(&missing) > MOST_SHARDS
+    {
         return None;
     }
     Some(match context {
@@ -4394,24 +4397,6 @@ fn cache_beside_held(
         ),
         None => message_cache::SourceMessageCache::load_for_sources(&missing),
     })
-}
-
-/// Removes what the cache has for the files that `replaced` ones took the
-/// path of. Saved at once: a save that also has the new file's entry would
-/// merge the old one's history into it.
-fn drop_replaced(
-    cache: &mut message_cache::SourceMessageCache,
-    identity: message_cache::CacheIdentity,
-    replaced: &[PathBuf],
-) {
-    if replaced.is_empty() {
-        return;
-    }
-    cache.ensure_namespace_loaded(identity);
-    for path in replaced {
-        cache.remove(identity, path);
-    }
-    cache.save_if_dirty();
 }
 
 /// Stage B for a held source: what the lane's cache-hit arm does to the
@@ -5417,16 +5402,15 @@ fn scan_messages_streaming_from_scan_result(
     } else {
         hot_store::Lookup {
             held: vec![None; claude_paths.len()],
-            replaced: Vec::new(),
+            gone: Vec::new(),
         }
     };
     let mut claude_cache = hold
-        .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held.held))
+        .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
         .flatten();
     let has_own_cache = claude_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
         claude_cache.as_mut().unwrap_or(&mut source_cache);
-    drop_replaced(lane_cache, claude_identity, &claude_held.replaced);
     for (chunk, held_chunk) in claude_paths
         .chunks(PARSE_BATCH_SIZE)
         .zip(claude_held.held.chunks(PARSE_BATCH_SIZE))
@@ -5693,16 +5677,15 @@ fn scan_messages_streaming_from_scan_result(
     } else {
         hot_store::Lookup {
             held: vec![None; codex_paths.len()],
-            replaced: Vec::new(),
+            gone: Vec::new(),
         }
     };
     let mut codex_cache = hold
-        .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held.held))
+        .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
         .flatten();
     let has_own_cache = codex_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
         codex_cache.as_mut().unwrap_or(&mut source_cache);
-    drop_replaced(lane_cache, codex_identity, &codex_held.replaced);
     for (chunk, held_chunk) in codex_paths
         .chunks(PARSE_BATCH_SIZE)
         .zip(codex_held.held.chunks(PARSE_BATCH_SIZE))
@@ -6956,6 +6939,16 @@ fn scan_messages_streaming_from_scan_result(
     }
 
     source_cache.save_if_dirty();
+    if hold {
+        for (lane, paths, held) in [
+            (&claude_held_lane, claude_paths, &claude_held),
+            (&codex_held_lane, codex_paths, &codex_held),
+        ] {
+            if held.gone.is_empty() || source_cache.is_saved() {
+                hot_store::scanned(lane, paths, &held.gone);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -18013,8 +18006,8 @@ mod tests {
         assert!(scan().0.is_empty());
     }
 
-    /// A deleted transcript's cache entry may outlive it, because its shard is
-    /// not read while the rest is held.
+    /// A deleted transcript's cache entry goes with it, although its shard is
+    /// not read otherwise while the rest is held.
     #[cfg(target_os = "macos")]
     #[test]
     #[serial_test::serial]

@@ -2643,6 +2643,10 @@ impl SourceMessageCache {
         self.prune_missing_files_in(None);
     }
 
+    pub(crate) fn is_saved(&self) -> bool {
+        !self.dirty
+    }
+
     /// Prunes entries whose source is gone, in one namespace or (`None`) all.
     fn prune_missing_files_in(&mut self, namespace: Option<&str>) {
         let removed_keys: Vec<CacheKey> = self
