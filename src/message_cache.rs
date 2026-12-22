@@ -13,8 +13,8 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 // CACHE_FORMAT_VERSION changes only when the serialized storage layout or a
 // cross-client type such as UnifiedMessage changes incompatibly. Parser-only
@@ -498,8 +498,8 @@ impl SourceFingerprint {
         cached: Option<&Self>,
         now: std::time::SystemTime,
     ) -> Option<FingerprintStatus> {
-        static VERIFIED: std::sync::LazyLock<Mutex<HashMap<PathBuf, VerifiedSource>>> =
-            std::sync::LazyLock::new(Mutex::default);
+        static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, VerifiedSource>>> =
+            LazyLock::new(Mutex::default);
         let check = || Self::check_grok_path_with_mode(path, cached, ContentHashMode::SamplesOnly);
         let Some(cached) = cached else {
             return check();
@@ -1578,6 +1578,21 @@ impl CachedSourceEntry {
         self
     }
 
+    /// Whether writing this entry can wait, given that `previous` is what the
+    /// cache held for the same source: what was sampled of the source is still
+    /// there (so it did not get shorter), and no turn has newly gone missing
+    /// from it. Anything else is a rewrite, and `previous` may then be all
+    /// that is left of what it held.
+    fn appends_to(&self, previous: &CachedSourceEntry) -> bool {
+        self.parser_namespace == previous.parser_namespace
+            && self.parser_version == previous.parser_version
+            && self.retained_keys.is_subset(&previous.retained_keys)
+            && samples_still_match(
+                &self.path.to_path_buf(),
+                &previous.fingerprint.sample_hashes,
+            )
+    }
+
     fn identity_is_current(&self) -> bool {
         CacheIdentity::current_for_namespace(&self.parser_namespace)
             .is_some_and(|identity| identity.parser_version == self.parser_version)
@@ -1848,6 +1863,146 @@ enum DeletionReason {
     Missing,
 }
 
+/// The longest a tick's append-only results stay unwritten while this process
+/// runs, whether or not a full refresh happens.
+const MAX_DEFER: Duration = Duration::from_secs(5 * 60);
+
+/// Entries a tick parsed but did not write, per cache folder. Every loader in
+/// this process lays them over what it reads, and any save that rewrites their
+/// shard merges them in.
+#[derive(Default)]
+struct PendingWrites {
+    roots: HashMap<PathBuf, PendingRoot>,
+    flusher_running: bool,
+}
+
+struct PendingRoot {
+    entries: HashMap<CacheKey, CachedSourceEntry>,
+    /// When the flusher thread writes them if nothing else has.
+    deadline: Instant,
+}
+
+static PENDING: LazyLock<Mutex<PendingWrites>> = LazyLock::new(Mutex::default);
+static PENDING_CHANGED: Condvar = Condvar::new();
+
+#[cfg(test)]
+thread_local! {
+    static DEFER_WINDOW: std::cell::Cell<Duration> = const { std::cell::Cell::new(MAX_DEFER) };
+}
+
+fn defer_window() -> Duration {
+    #[cfg(test)]
+    return DEFER_WINDOW.get();
+    #[cfg(not(test))]
+    MAX_DEFER
+}
+
+fn pending_writes() -> MutexGuard<'static, PendingWrites> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PendingWrites {
+    /// Starts the thread that enforces the time bound. `false` means it could
+    /// not be started, so nothing may be deferred.
+    fn ensure_flusher(&mut self) -> bool {
+        self.flusher_running = self.flusher_running
+            || std::thread::Builder::new()
+                .name("tokscale-cache-flush".to_string())
+                .spawn(flush_overdue_writes)
+                .is_ok();
+        self.flusher_running
+    }
+
+    fn hold(&mut self, root: &Path, key: CacheKey, mut entry: CachedSourceEntry) {
+        let pending = self
+            .roots
+            .entry(root.to_path_buf())
+            .or_insert_with(|| PendingRoot {
+                entries: HashMap::new(),
+                deadline: Instant::now() + defer_window(),
+            });
+        if let Some(older) = pending.entries.remove(&key) {
+            entry = merge_generations(entry, Some(older));
+        }
+        pending.entries.insert(key, entry);
+        PENDING_CHANGED.notify_all();
+    }
+
+    fn forget(&mut self, root: &Path, keys: impl Fn(&CacheKey, &CachedSourceEntry) -> bool) {
+        if let Some(pending) = self.roots.get_mut(root) {
+            pending.entries.retain(|key, entry| !keys(key, entry));
+            if pending.entries.is_empty() {
+                self.roots.remove(root);
+            }
+        }
+    }
+}
+
+/// One entry from two copies of the same source: the newer generation of the
+/// file is kept and absorbs whatever only the other one still holds.
+fn merge_generations(
+    mut ours: CachedSourceEntry,
+    other: Option<CachedSourceEntry>,
+) -> CachedSourceEntry {
+    let Some(mut other) = other else {
+        return ours;
+    };
+    if other.parser_version == ours.parser_version
+        && other.fingerprint.modified_ns > ours.fingerprint.modified_ns
+    {
+        other.absorb_retained_history(&ours);
+        other
+    } else {
+        ours.absorb_retained_history(&other);
+        ours
+    }
+}
+
+fn flush_overdue_writes() {
+    let mut pending = pending_writes();
+    loop {
+        let Some(next) = pending.roots.values().map(|root| root.deadline).min() else {
+            pending.flusher_running = false;
+            return;
+        };
+        let now = Instant::now();
+        if next > now {
+            pending = PENDING_CHANGED
+                .wait_timeout(pending, next - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            continue;
+        }
+        let due: Vec<PathBuf> = pending
+            .roots
+            .iter_mut()
+            .filter(|(_, root)| root.deadline <= now)
+            .map(|(path, root)| {
+                // A save that fails leaves the entries for the next window.
+                root.deadline = now + MAX_DEFER;
+                path.clone()
+            })
+            .collect();
+        drop(pending);
+        for root in due {
+            SourceMessageCache::open_from_root(Some(&root)).save_if_dirty();
+        }
+        pending = pending_writes();
+    }
+}
+
+/// Writes every result a tick is still holding in memory. Call it before the
+/// process exits normally; see [`MAX_DEFER`] for what happens without it.
+/// Returns `false` if something could not be written and is still held.
+pub fn flush_pending_cache_writes() -> bool {
+    let roots: Vec<PathBuf> = pending_writes().roots.keys().cloned().collect();
+    for root in &roots {
+        SourceMessageCache::open_from_root(Some(root)).save_if_dirty();
+    }
+    let pending = pending_writes();
+    roots.iter().all(|root| !pending.roots.contains_key(root))
+}
+
 #[derive(Default)]
 pub(crate) struct SourceMessageCache {
     pub entries: HashMap<CacheKey, CachedSourceEntry>,
@@ -1866,6 +2021,9 @@ pub(crate) struct SourceMessageCache {
     /// Set by [`Self::load_for_sources`]: the only shards it read. A lookup
     /// outside them would miss silently, so debug builds assert on it.
     bounded_shards: Option<HashSet<CacheShardKey>>,
+    /// Dirty keys of a bounded cache that were not plain appends, so their
+    /// shard is written by this save.
+    urgent_keys: HashSet<CacheKey>,
 }
 
 impl SourceMessageCache {
@@ -1904,6 +2062,14 @@ impl SourceMessageCache {
         let Some(root) = self.cache_root.clone() else {
             return;
         };
+        // Copied before reading, so a save in between is in the shard instead.
+        let pending = Self::pending_entries(&root, |key| key.namespace == identity.namespace);
+        self.read_namespace_locked(&root, identity);
+        self.overlay(pending);
+        self.prune_missing_files_in(Some(identity.namespace));
+    }
+
+    fn read_namespace_locked(&mut self, root: &Path, identity: CacheIdentity) {
         let shard_root = root.join(CACHE_SHARD_DIRNAME);
         let lock_path = root.join(CACHE_LOCK_FILENAME);
         if let Err(error) = ensure_cache_dir(&shard_root) {
@@ -1942,7 +2108,6 @@ impl SourceMessageCache {
             ClaudeCheckpointLoad::Skip,
         );
         drop(lock_file);
-        self.prune_missing_files_in(Some(identity.namespace));
     }
 
     /// Loads and decodes a single Claude source's checkpoint on demand from
@@ -2085,7 +2250,35 @@ impl SourceMessageCache {
     }
 
     /// `only`: `None` reads every namespace, `Some` just those sources' shards.
+    /// Unwritten entries are laid over the result, whether or not the disk
+    /// read worked.
     fn load_with_root_and_limit_for(
+        cache_root: Option<PathBuf>,
+        max_shard_bytes: u64,
+        cache_root_is_resolved: bool,
+        only: Option<&[(CacheIdentity, &Path)]>,
+    ) -> Self {
+        let wanted: Option<HashSet<CacheShardKey>> = only.map(|sources| {
+            sources
+                .iter()
+                .map(|(identity, path)| CacheKey::new(*identity, path).shard())
+                .collect()
+        });
+        // Copied before reading, so a save in between is in the shard instead.
+        let pending = cache_root.as_deref().map_or_else(Vec::new, |root| {
+            Self::pending_entries(root, |key| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|shards| shards.contains(&key.shard()))
+            })
+        });
+        let mut cache =
+            Self::read_from_disk(cache_root, max_shard_bytes, cache_root_is_resolved, only);
+        cache.overlay(pending);
+        cache
+    }
+
+    fn read_from_disk(
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,
         cache_root_is_resolved: bool,
@@ -2166,6 +2359,32 @@ impl SourceMessageCache {
 
         cache.dirty = !cache.rewrite_shards.is_empty();
         cache
+    }
+
+    fn pending_entries(
+        root: &Path,
+        wanted: impl Fn(&CacheKey) -> bool,
+    ) -> Vec<(CacheKey, CachedSourceEntry)> {
+        pending_writes()
+            .roots
+            .get(root)
+            .map_or_else(Vec::new, |pending| {
+                pending
+                    .entries
+                    .iter()
+                    .filter(|(key, _)| wanted(key))
+                    .map(|(key, entry)| (key.clone(), entry.clone()))
+                    .collect()
+            })
+    }
+
+    /// Lays unwritten entries over what was read from disk. They stay clean:
+    /// the pending store keeps owing the write.
+    fn overlay(&mut self, pending: Vec<(CacheKey, CachedSourceEntry)>) {
+        for (key, entry) in pending {
+            let entry = merge_generations(entry, self.entries.remove(&key));
+            self.entries.insert(key, entry);
+        }
     }
 
     /// Reads one namespace's shards into `entries`; the caller holds the shared
@@ -2283,6 +2502,16 @@ impl SourceMessageCache {
 
     pub(crate) fn insert(&mut self, entry: CachedSourceEntry) {
         let key = CacheKey::from_entry(&entry);
+        // Only a tick's cache defers, so only it pays for the comparison.
+        if self.bounded_shards.is_some()
+            && (self.deleted_keys.contains_key(&key)
+                || self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|previous| !entry.appends_to(previous)))
+        {
+            self.urgent_keys.insert(key.clone());
+        }
         self.entries.insert(key.clone(), entry);
         self.deleted_keys.remove(&key);
         self.dirty_keys.insert(key);
@@ -2378,8 +2607,11 @@ impl SourceMessageCache {
         self.save_if_dirty_with_limit(MAX_CACHE_SHARD_BYTES);
     }
 
+    /// A tick's cache (one from [`Self::load_for_sources`]) holds plain
+    /// appends back in [`PENDING`]; every other save also writes what is held.
     fn save_if_dirty_with_limit(&mut self, max_shard_bytes: u64) {
-        if !self.dirty {
+        let tick = self.bounded_shards.is_some();
+        if !self.dirty && tick {
             return;
         }
 
@@ -2391,6 +2623,31 @@ impl SourceMessageCache {
         let Some(root) = root else {
             return;
         };
+        // Held until the shards are written, so no other thread of this
+        // process adds to what this save is about to write and forget.
+        let mut pending = pending_writes();
+        if !self.dirty && !pending.roots.contains_key(&root) {
+            return;
+        }
+
+        // A removal also cancels the write that was owed.
+        pending.forget(&root, |key, entry| match self.deleted_keys.get(key) {
+            Some(DeletionReason::Missing) => !key.path.to_path_buf().exists(),
+            Some(DeletionReason::Invalidated(expected)) => entry.fingerprint == *expected,
+            None => false,
+        });
+
+        if tick {
+            self.defer_appends(&root, &mut pending);
+            if self.dirty_keys.is_empty()
+                && self.deleted_keys.is_empty()
+                && self.rewrite_shards.is_empty()
+            {
+                self.dirty = false;
+                return;
+            }
+        }
+
         let shard_root = root.join(CACHE_SHARD_DIRNAME);
         if let Err(error) = ensure_cache_dir(&shard_root) {
             warn_cache_failure_once(
@@ -2398,6 +2655,7 @@ impl SourceMessageCache {
                 &shard_root,
                 &error,
             );
+            self.keep_unsaved(&root, &mut pending);
             return;
         }
         let lock_path = root.join(CACHE_LOCK_FILENAME);
@@ -2415,11 +2673,13 @@ impl SourceMessageCache {
                     &lock_path,
                     &error,
                 );
+                self.keep_unsaved(&root, &mut pending);
                 return;
             }
         };
         if let Err(error) = fs2::FileExt::lock_exclusive(&lock_file) {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
+            self.keep_unsaved(&root, &mut pending);
             return;
         }
 
@@ -2448,6 +2708,20 @@ impl SourceMessageCache {
         let mut affected_shards = self.rewrite_shards.clone();
         affected_shards.extend(dirty_by_shard.keys().cloned());
         affected_shards.extend(deleted_by_shard.keys().cloned());
+
+        let mut pending_by_shard: HashMap<CacheShardKey, Vec<CacheKey>> = HashMap::new();
+        if let Some(held) = pending.roots.get(&root) {
+            for key in held.entries.keys() {
+                pending_by_shard
+                    .entry(key.shard())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        // A tick writes held entries only along with a shard it writes anyway.
+        if !tick {
+            affected_shards.extend(pending_by_shard.keys().cloned());
+        }
 
         let mut successful_shards = HashSet::new();
         for shard_key in affected_shards {
@@ -2499,6 +2773,18 @@ impl SourceMessageCache {
                     }
                 }
             }
+            if let Some(held) = pending_by_shard.get(&shard_key) {
+                for key in held {
+                    if let Some(entry) = pending
+                        .roots
+                        .get(&root)
+                        .and_then(|held| held.entries.get(key))
+                    {
+                        let entry = merge_generations(entry.clone(), merged_entries.remove(key));
+                        merged_entries.insert(key.clone(), entry);
+                    }
+                }
+            }
             if let Some(dirty) = dirty_by_shard.get(&shard_key) {
                 for key in dirty {
                     if let Some(entry) = self.entries.get(key) {
@@ -2531,6 +2817,10 @@ impl SourceMessageCache {
             }
         }
 
+        pending.forget(&root, |key, _| successful_shards.contains(&key.shard()));
+        self.keep_unsaved_keys(&root, &mut pending, |key| {
+            !successful_shards.contains(&key.shard())
+        });
         self.dirty_keys
             .retain(|key| !successful_shards.contains(&key.shard()));
         self.deleted_keys
@@ -2540,6 +2830,55 @@ impl SourceMessageCache {
         self.dirty = !(self.dirty_keys.is_empty()
             && self.deleted_keys.is_empty()
             && self.rewrite_shards.is_empty());
+    }
+
+    /// Moves the dirty entries whose shard nothing forces out of this save
+    /// into the pending store.
+    fn defer_appends(&mut self, root: &Path, pending: &mut PendingWrites) {
+        let written: HashSet<CacheShardKey> = self
+            .urgent_keys
+            .iter()
+            .chain(self.deleted_keys.keys())
+            .map(CacheKey::shard)
+            .chain(self.rewrite_shards.iter().cloned())
+            .collect();
+        let held: Vec<CacheKey> = self
+            .dirty_keys
+            .iter()
+            .filter(|key| !written.contains(&key.shard()))
+            .cloned()
+            .collect();
+        if held.is_empty() || !pending.ensure_flusher() {
+            return;
+        }
+        for key in held {
+            self.dirty_keys.remove(&key);
+            if let Some(entry) = self.entries.get(&key) {
+                pending.hold(root, key, entry.clone());
+            }
+        }
+    }
+
+    /// Keeps what a failed save could not write, for the next try.
+    fn keep_unsaved(&mut self, root: &Path, pending: &mut PendingWrites) {
+        self.keep_unsaved_keys(root, pending, |_| true);
+    }
+
+    fn keep_unsaved_keys(
+        &mut self,
+        root: &Path,
+        pending: &mut PendingWrites,
+        unsaved: impl Fn(&CacheKey) -> bool,
+    ) {
+        let keys: Vec<&CacheKey> = self.dirty_keys.iter().filter(|key| unsaved(key)).collect();
+        if keys.is_empty() || !pending.ensure_flusher() {
+            return;
+        }
+        for key in keys {
+            if let Some(entry) = self.entries.get(key) {
+                pending.hold(root, key.clone(), entry.clone());
+            }
+        }
     }
 }
 
@@ -3167,6 +3506,19 @@ fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> 
         .into_iter()
         .map(|(offset, len)| read_sample_hash_with_buf(&mut file, offset, len, &mut stack_buf))
         .collect()
+}
+
+/// Whether the bytes `samples` were taken from still read the same.
+fn samples_still_match(path: &Path, samples: &[FileSampleHash]) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut buffer = [0_u8; FINGERPRINT_SAMPLE_BYTES];
+    samples.iter().all(|sample| {
+        read_sample_hash_with_buf(&mut file, sample.offset, sample.len as usize, &mut buffer)
+            .as_ref()
+            == Some(sample)
+    })
 }
 
 fn sample_offsets(size: u64) -> Vec<(u64, usize)> {
@@ -8662,5 +9014,336 @@ mod tests {
         }
 
         restore_cache_env(prev_env);
+    }
+
+    /// Results a tick holds in memory. Serial because
+    /// `flush_pending_cache_writes` acts on every folder.
+    mod deferred_writes {
+        use super::*;
+        use serial_test::serial;
+
+        fn claude() -> CacheIdentity {
+            CacheIdentity::for_client(ClientId::Claude)
+        }
+
+        /// A cache folder and one transcript whose first turn is on disk.
+        struct Fixture {
+            _dir: TempDir,
+            root: PathBuf,
+            source: PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let dir = TempDir::new().unwrap();
+                let root = dir.path().join("cache");
+                let source = dir.path().join("session.jsonl");
+                std::fs::write(&source, b"turn-1\n").unwrap();
+                let fixture = Self {
+                    root,
+                    source,
+                    _dir: dir,
+                };
+                let mut cache = fixture.full();
+                cache.insert(fixture.entry(&["t1"], &[]));
+                cache.save_if_dirty();
+                assert_eq!(fixture.on_disk(), ["t1"]);
+                fixture
+            }
+
+            fn entry(&self, turns: &[&str], retained: &[&str]) -> CachedSourceEntry {
+                let messages = turns
+                    .iter()
+                    .map(|turn| {
+                        UnifiedMessage::new_with_dedup(
+                            "claude",
+                            "claude-sonnet-4",
+                            "anthropic",
+                            "s",
+                            1_700_000_000_000,
+                            crate::TokenBreakdown {
+                                input: 1,
+                                ..Default::default()
+                            },
+                            0.0,
+                            Some(turn.to_string()),
+                        )
+                    })
+                    .collect();
+                CachedSourceEntry::new(
+                    claude(),
+                    &self.source,
+                    SourceFingerprint::from_path_samples_only(&self.source).unwrap(),
+                    messages,
+                    Vec::new(),
+                    None,
+                )
+                .with_retained_keys(retained.iter().map(|key| key.to_string()).collect())
+            }
+
+            fn full(&self) -> SourceMessageCache {
+                let mut cache = SourceMessageCache::open_from_root(Some(&self.root));
+                cache.ensure_namespace_loaded(claude());
+                cache
+            }
+
+            fn tick(&self) -> SourceMessageCache {
+                SourceMessageCache::load_for_sources_from_root(
+                    Some(&self.root),
+                    &[(claude(), &self.source)],
+                )
+            }
+
+            /// A tick that parsed these turns out of the current file.
+            fn tick_saves(&self, turns: &[&str], retained: &[&str]) {
+                let mut cache = self.tick();
+                cache.insert(self.entry(turns, retained));
+                cache.save_if_dirty();
+            }
+
+            fn append(&self, line: &str) {
+                let mut file = OpenOptions::new().append(true).open(&self.source).unwrap();
+                std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+            }
+
+            fn on_disk(&self) -> Vec<String> {
+                let shard = CacheKey::new(claude(), &self.source).shard();
+                match read_shard_with_limit(
+                    &shard_path(&self.root.join(CACHE_SHARD_DIRNAME), &shard),
+                    claude(),
+                    MAX_CACHE_SHARD_BYTES,
+                ) {
+                    ShardReadStatus::Loaded(entries) => entries.iter().flat_map(turns_of).collect(),
+                    ShardReadStatus::Missing => Vec::new(),
+                    _ => panic!("unreadable shard"),
+                }
+            }
+
+            fn seen_by(&self, cache: &SourceMessageCache) -> Vec<String> {
+                cache
+                    .get(claude(), &self.source)
+                    .map(turns_of)
+                    .unwrap_or_default()
+            }
+
+            /// What another process's save does: this process's held entries
+            /// are out of its sight.
+            fn other_process(&self, write: impl FnOnce()) {
+                let held = pending_writes().roots.remove(&self.root);
+                write();
+                if let Some(held) = held {
+                    pending_writes().roots.insert(self.root.clone(), held);
+                }
+            }
+        }
+
+        fn turns_of(entry: &CachedSourceEntry) -> Vec<String> {
+            let mut turns: Vec<String> = entry
+                .messages
+                .iter()
+                .filter_map(|message| message.dedup_key.clone())
+                .collect();
+            turns.sort();
+            turns
+        }
+
+        #[test]
+        #[serial]
+        fn test_tick_holds_an_append_that_every_reader_sees() {
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+
+            assert_eq!(fixture.on_disk(), ["t1"], "the tick wrote the shard");
+            assert_eq!(fixture.seen_by(&fixture.tick()), ["t1", "t2"]);
+            assert_eq!(fixture.seen_by(&fixture.full()), ["t1", "t2"]);
+            let eager = SourceMessageCache::load_from_root(Some(&fixture.root));
+            assert_eq!(fixture.seen_by(&eager), ["t1", "t2"]);
+
+            assert!(flush_pending_cache_writes());
+            assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+            assert!(!pending_writes().roots.contains_key(&fixture.root));
+        }
+
+        #[test]
+        #[serial]
+        fn test_tick_holds_a_source_it_sees_for_the_first_time() {
+            let fixture = Fixture::new();
+            let other = fixture.source.with_file_name("new.jsonl");
+            std::fs::write(&other, b"turn-9\n").unwrap();
+            let fixture = Fixture {
+                source: other,
+                ..fixture
+            };
+            fixture.tick_saves(&["t9"], &[]);
+
+            assert!(fixture.on_disk().iter().all(|turn| turn != "t9"));
+            assert_eq!(fixture.seen_by(&fixture.tick()), ["t9"]);
+            assert!(flush_pending_cache_writes());
+            assert!(fixture.on_disk().iter().any(|turn| turn == "t9"));
+        }
+
+        #[test]
+        #[serial]
+        fn test_tick_writes_a_rewritten_source_at_once() {
+            // Shorter.
+            let fixture = Fixture::new();
+            std::fs::write(&fixture.source, b"t\n").unwrap();
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            assert_eq!(fixture.on_disk(), ["t1", "t2"], "shorter file");
+
+            // Longer, but what was there before changed.
+            let fixture = Fixture::new();
+            std::fs::write(&fixture.source, b"TURN-1\nturn-2\n").unwrap();
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            assert_eq!(fixture.on_disk(), ["t1", "t2"], "rewritten file");
+
+            // Only grown, but a turn is no longer in it.
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &["t1"]);
+            assert_eq!(fixture.on_disk(), ["t1", "t2"], "newly retained turn");
+        }
+
+        /// A turn the tick is holding, then a rewrite that drops it: the next
+        /// tick keeps it and writes it.
+        #[test]
+        #[serial]
+        fn test_rewrite_after_a_held_append_saves_the_held_turn() {
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            assert_eq!(fixture.on_disk(), ["t1"]);
+
+            std::fs::write(&fixture.source, b"s\n").unwrap();
+            let mut cache = fixture.tick();
+            assert_eq!(fixture.seen_by(&cache), ["t1", "t2"]);
+            cache.insert(fixture.entry(&["t1", "t2"], &["t1", "t2"]));
+            cache.save_if_dirty();
+
+            assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+            assert!(!pending_writes().roots.contains_key(&fixture.root));
+        }
+
+        #[test]
+        #[serial]
+        fn test_full_refresh_writes_what_ticks_held() {
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            // A full refresh that parsed nothing new still writes.
+            fixture.full().save_if_dirty();
+            assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+        }
+
+        #[test]
+        #[serial]
+        fn test_held_writes_keep_another_processes_turns() {
+            // The other process wrote the same generation of the file.
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            fixture.other_process(|| {
+                let mut cache = fixture.full();
+                cache.insert(fixture.entry(&["t1", "t3"], &[]));
+                cache.save_if_dirty();
+            });
+            assert_eq!(fixture.seen_by(&fixture.tick()), ["t1", "t2", "t3"]);
+            assert!(flush_pending_cache_writes());
+            assert_eq!(fixture.on_disk(), ["t1", "t2", "t3"]);
+
+            // It wrote a newer one, after the file dropped the held turn.
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&fixture.source, b"compacted\n").unwrap();
+            let newer = fixture.entry(&["t4"], &[]);
+            let newer_fingerprint = newer.fingerprint.clone();
+            fixture.other_process(|| {
+                let mut cache = fixture.full();
+                cache.insert(newer);
+                cache.save_if_dirty();
+            });
+            assert!(flush_pending_cache_writes());
+            assert_eq!(fixture.on_disk(), ["t1", "t2", "t4"]);
+            let cache = fixture.full();
+            let stored = cache.get(claude(), &fixture.source).unwrap();
+            assert_eq!(
+                stored.fingerprint, newer_fingerprint,
+                "the newer generation is the one kept"
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn test_failed_save_keeps_results_for_the_next_try() {
+            let fixture = Fixture::new();
+            let lock = fixture.root.join(CACHE_LOCK_FILENAME);
+            let block = || {
+                std::fs::remove_file(&lock).unwrap();
+                std::fs::create_dir(&lock).unwrap();
+            };
+            let unblock = || std::fs::remove_dir(&lock).unwrap();
+
+            // A held append whose flush fails.
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            block();
+            assert!(!flush_pending_cache_writes(), "reported as written");
+            // The disk cannot be read either; what is held is still seen.
+            assert_eq!(fixture.seen_by(&fixture.tick()), ["t1", "t2"]);
+            assert_eq!(fixture.seen_by(&fixture.full()), ["t1", "t2"]);
+            unblock();
+            assert!(flush_pending_cache_writes());
+            assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+
+            // An immediate write (a full refresh) that fails.
+            fixture.append("turn-3\n");
+            let mut cache = fixture.full();
+            cache.insert(fixture.entry(&["t1", "t2", "t3"], &[]));
+            block();
+            cache.save_if_dirty();
+            drop(cache);
+            unblock();
+            assert!(flush_pending_cache_writes());
+            assert_eq!(fixture.on_disk(), ["t1", "t2", "t3"]);
+
+            // One shard that cannot be written.
+            fixture.append("turn-4\n");
+            fixture.tick_saves(&["t1", "t2", "t3", "t4"], &[]);
+            fixture.full().save_if_dirty_with_limit(1);
+            assert!(pending_writes().roots.contains_key(&fixture.root));
+        }
+
+        #[test]
+        #[serial]
+        fn test_held_writes_are_written_within_the_time_bound() {
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            DEFER_WINDOW.set(Duration::from_millis(50));
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            DEFER_WINDOW.set(MAX_DEFER);
+
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while fixture.on_disk() != ["t1", "t2"] {
+                assert!(Instant::now() < give_up, "nothing wrote the held turn");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn test_removing_a_source_cancels_its_held_write() {
+            let fixture = Fixture::new();
+            fixture.append("turn-2\n");
+            fixture.tick_saves(&["t1", "t2"], &[]);
+            std::fs::remove_file(&fixture.source).unwrap();
+
+            // The full load prunes the missing source.
+            fixture.full().save_if_dirty();
+            assert!(fixture.on_disk().is_empty());
+            assert!(!pending_writes().roots.contains_key(&fixture.root));
+        }
     }
 }

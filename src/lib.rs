@@ -20,6 +20,7 @@ mod source_context;
 
 pub use aggregator::*;
 pub use clients::{ClientCounts, ClientDef, ClientId, PathRoot};
+pub use message_cache::flush_pending_cache_writes;
 pub use model_alias::{
     clear_model_aliases, model_alias_generation, model_aliases,
     register_usage_data_invalidation_hook, set_model_aliases, snapshot_grouping_aliases,
@@ -29904,6 +29905,10 @@ mod tests {
             .unwrap(),
             LocalTailScanOutcome::Unchanged { source_token } if source_token == tok_after_compact
         ));
+
+        // A tick holds appends back; a save over the isolated root writes them.
+        message_cache::SourceMessageCache::open_from_root(Some(isolated_cache.path()))
+            .save_if_dirty();
 
         // Cache shards must be written ONLY under isolated_cache, never global_home.
         assert!(
