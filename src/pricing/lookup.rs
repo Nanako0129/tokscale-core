@@ -82,6 +82,11 @@ const TIERED_PRICING_THRESHOLD_128K_TOKENS: f64 = 128_000.0;
 const TIERED_PRICING_THRESHOLD_200K_TOKENS: f64 = 200_000.0;
 const TIERED_PRICING_THRESHOLD_256K_TOKENS: f64 = 256_000.0;
 const TIERED_PRICING_THRESHOLD_272K_TOKENS: f64 = 272_000.0;
+/// Claude Haiku 5.5 bills a whole request at its long-prompt rates once the
+/// prompt, cache reads and writes included, is over this many tokens.
+const REQUEST_THRESHOLD_100K_TOKENS: i64 = 100_000;
+/// The model that rule belongs to, in the version-normalized spelling.
+const HAIKU_55_ID: &str = "claude-haiku-5.5";
 
 // Only these identities document one long-context rate tier for the whole
 // request. Other catalog `*_above_*` fields retain marginal semantics.
@@ -132,6 +137,8 @@ pub(crate) struct CachedResult {
     /// `pricing` at its off-peak rates, built once here so pricing a message
     /// never clones a row. `None` when the row publishes no off-peak rates.
     off_peak: Option<ModelPricing>,
+    /// `uses_above_100k_request_card` of this row, decided once likewise.
+    pub(crate) above_100k_request_card: bool,
 }
 
 impl CachedResult {
@@ -142,12 +149,14 @@ impl CachedResult {
             .off_peak_pricing
             .as_ref()
             .map(|block| block.applied_to(&result.pricing));
+        let above_100k_request_card = uses_above_100k_request_card(&result);
         Self {
             pricing: result.pricing,
             source: result.source,
             matched_key: result.matched_key,
             full_session_long_context,
             off_peak,
+            above_100k_request_card,
         }
     }
 
@@ -186,9 +195,9 @@ pub struct PricingLookup {
     openrouter_key_parts: Vec<KeyModelPart>,
     litellm_lower: HashMap<String, String>,
     /// LiteLLM keys whose whole id, after version-separator normalization, is
-    /// one of the request-wide 272K identities: the only rows
-    /// `canonical_tier_donor` may lend tiers from. Such a key has no provider
-    /// prefix by construction.
+    /// one of the request-wide identities (the 272K list, or Claude Haiku 5.5):
+    /// the only rows `canonical_tier_donor` may lend tiers from. Such a key has
+    /// no provider prefix by construction.
     litellm_canonical: HashMap<String, String>,
     openrouter_lower: HashMap<String, String>,
     openrouter_model_part: HashMap<String, String>,
@@ -244,7 +253,7 @@ impl PricingLookup {
         for key in &litellm_keys {
             let lower = key.to_lowercase();
             let id = normalize_version_separator(&lower).unwrap_or_else(|| lower.clone());
-            if is_request_wide_identity(&id) {
+            if is_request_wide_identity(&id) || id == HAIKU_55_ID {
                 let slot = litellm_canonical.entry(id).or_insert_with(|| key.clone());
                 if key < slot {
                     *slot = key.clone();
@@ -413,7 +422,13 @@ impl PricingLookup {
             provider_id,
             terminal_custom,
         )?;
-        if force_source.is_none() && normalize_provider_hint(provider_id).is_some() {
+        // The 272K borrow is for hinted lookups. The Haiku 5.5 card is borrowed
+        // either way: an unhinted dotted id elects the OpenRouter row, which
+        // quotes no long-prompt rate.
+        if force_source.is_none()
+            && (normalize_provider_hint(provider_id).is_some()
+                || is_haiku_55_key(&result.matched_key))
+        {
             self.borrow_canonical_long_context_tiers(&mut result);
         }
         Some(result)
@@ -451,7 +466,7 @@ impl PricingLookup {
             .to_lowercase();
         let id = normalize_version_separator(&terminal).unwrap_or(terminal);
         // `litellm_canonical` only holds the request-wide identities, so other
-        // vendors' tiers (Claude/Gemini 200K) are never borrowed.
+        // models' tiers (Claude/Gemini 200K) are never borrowed.
         let key = self.litellm_canonical.get(&id)?;
         if key.eq_ignore_ascii_case(matched_key) {
             return None;
@@ -758,7 +773,19 @@ impl PricingLookup {
                 }
 
                 if let Some(result) = exact_openrouter {
-                    return Some(result);
+                    // The vendor's bare LiteLLM row still supplies the cache
+                    // rates its OpenRouter listing omits.
+                    let vendor = result.matched_key.split('/').next().unwrap_or_default();
+                    // The LiteLLM match may be `gemini/<id>` or another spelling,
+                    // so its model segment names the bare row.
+                    let first_party = stripped_litellm.as_ref().and_then(|row| {
+                        let id = row.matched_key.rsplit('/').next()?.to_lowercase();
+                        self.first_party_litellm_row(&id, vendor)
+                    });
+                    return Some(match first_party {
+                        Some(donor) => backfill_cache_costs_from_same_card(result, &donor.pricing),
+                        None => result,
+                    });
                 }
                 if let Some(result) = stripped_litellm {
                     return Some(result);
@@ -1049,18 +1076,51 @@ impl PricingLookup {
         })
     }
 
+    /// The hinted LiteLLM row for `model_id`. The vendor's own bare row beats a
+    /// regional or reseller row; a row rooted at the hinted vendor (`gemini/`,
+    /// `openai/`) is the vendor's own too and keeps its place, taking from the
+    /// bare row only the cache rates it omits.
     fn exact_match_litellm_for_provider(
         &self,
         model_id: &str,
         provider_id: Option<&str>,
     ) -> Option<LookupResult> {
-        exact_match_with_provider_prefixes(
+        let hinted = exact_match_with_provider_prefixes(
             model_id,
             provider_id,
             &self.litellm_key_parts,
             &self.litellm,
             "LiteLLM",
-        )
+        );
+        let Some(hint) = provider_id else {
+            return hinted;
+        };
+        let Some(first_party) = self.first_party_litellm_row(model_id, hint) else {
+            return hinted;
+        };
+        match hinted {
+            Some(row) if key_root_matches_provider_hint(&row.matched_key, hint) => Some(
+                backfill_cache_costs_from_same_card(row, &first_party.pricing),
+            ),
+            _ => Some(first_party),
+        }
+    }
+
+    /// The vendor's own LiteLLM row for `model_id`, when `provider` names that
+    /// vendor. LiteLLM files it under the bare model id, which has no provider
+    /// segment for the hint match to see.
+    fn first_party_litellm_row(&self, model_id: &str, provider: &str) -> Option<LookupResult> {
+        let row = self.exact_match_litellm(model_id)?;
+        if row.matched_key.contains('/') {
+            return None;
+        }
+        let vendor = litellm_vendor(row.pricing.litellm_provider.as_deref()?)?;
+        let sold_to_hint = provider_identity::provider_tags(provider)
+            .iter()
+            .any(|tag| tag == vendor)
+            // `vertex_ai` folds to `anthropic` but is billed by Google Cloud.
+            && !key_root_is_cross_provider_alias(vendor, provider);
+        sold_to_hint.then_some(row)
     }
 
     fn exact_match_openrouter_for_provider(
@@ -1409,11 +1469,7 @@ impl PricingLookup {
         usage: &TokenBreakdown,
     ) -> Option<CostEstimate> {
         let entry = self.lookup_entry(model_id, provider_id)?;
-        Some(compute_cost_and_coverage(
-            &entry.pricing,
-            entry.full_session_long_context,
-            usage,
-        ))
+        Some(compute_cost_and_coverage_for_cached(&entry, usage, None))
     }
 
     pub fn calculate_cost_with_provider(
@@ -1435,6 +1491,7 @@ pub(crate) fn compute_cost_and_coverage_for_cached(
     compute_cost_and_coverage(
         entry.pricing_at(timestamp_ms),
         entry.full_session_long_context,
+        entry.above_100k_request_card,
         usage,
     )
 }
@@ -1447,6 +1504,7 @@ pub(crate) fn compute_cost_and_coverage_for_lookup_result(
     compute_cost_and_coverage(
         &result.pricing,
         uses_full_session_long_context_tier(result),
+        uses_above_100k_request_card(result),
         usage,
     )
 }
@@ -1454,8 +1512,17 @@ pub(crate) fn compute_cost_and_coverage_for_lookup_result(
 fn compute_cost_and_coverage(
     pricing: &ModelPricing,
     full_session_long_context: bool,
+    above_100k_request_card: bool,
     usage: &TokenBreakdown,
 ) -> CostEstimate {
+    // Pick the request's card first; the ordinary arithmetic then prices it.
+    let card;
+    let pricing = if above_100k_request_card {
+        card = request_card_100k(pricing, usage);
+        &card
+    } else {
+        pricing
+    };
     let cost = if full_session_long_context {
         compute_full_session_long_context_cost(
             pricing,
@@ -1503,6 +1570,60 @@ fn uses_full_session_long_context_tier(result: &LookupResult) -> bool {
     (result.source.eq_ignore_ascii_case("LiteLLM")
         || result.source.eq_ignore_ascii_case("OpenRouter"))
         && is_request_wide_identity(&id)
+}
+
+fn is_haiku_55_key(matched_key: &str) -> bool {
+    let lower = matched_key.to_lowercase();
+    let id = normalize_version_separator(&lower).unwrap_or(lower);
+    contains_delimited_fragment(&id, HAIKU_55_ID)
+}
+
+/// Whether a row is priced by one of two whole-request cards. Only catalog rows
+/// that carry the long-prompt card: a custom override keeps its own tiers.
+fn uses_above_100k_request_card(result: &LookupResult) -> bool {
+    (result.source.eq_ignore_ascii_case("LiteLLM")
+        || result.source.eq_ignore_ascii_case("OpenRouter"))
+        && result
+            .pricing
+            .input_cost_per_token_above_100k_tokens
+            .is_some_and(is_valid_price_value)
+        && is_haiku_55_key(&result.matched_key)
+}
+
+/// The card one request is billed at, as a flat row: the long-prompt rates when
+/// input plus cache reads and writes is over 100K, the base rates otherwise.
+/// One-hour writes follow the input rate chosen here (2x, as everywhere).
+fn request_card_100k(pricing: &ModelPricing, usage: &TokenBreakdown) -> ModelPricing {
+    let prompt = usage
+        .input
+        .max(0)
+        .saturating_add(usage.cache_read.max(0))
+        .saturating_add(usage.cache_write.max(0));
+    let long = prompt > REQUEST_THRESHOLD_100K_TOKENS;
+    let pick = |base: Option<f64>, above: Option<f64>| {
+        above
+            .filter(|rate| long && is_valid_price_value(*rate))
+            .or(base)
+    };
+    ModelPricing {
+        input_cost_per_token: pick(
+            pricing.input_cost_per_token,
+            pricing.input_cost_per_token_above_100k_tokens,
+        ),
+        output_cost_per_token: pick(
+            pricing.output_cost_per_token,
+            pricing.output_cost_per_token_above_100k_tokens,
+        ),
+        cache_creation_input_token_cost: pick(
+            pricing.cache_creation_input_token_cost,
+            pricing.cache_creation_input_token_cost_above_100k_tokens,
+        ),
+        cache_read_input_token_cost: pick(
+            pricing.cache_read_input_token_cost,
+            pricing.cache_read_input_token_cost_above_100k_tokens,
+        ),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2397,6 +2518,9 @@ fn has_any_valid_above_tier_value(pricing: &ModelPricing) -> bool {
     .any(is_valid_price_value)
 }
 
+/// The Haiku 5.5 100K card is left out on purpose, here and above: an OpenRouter
+/// row borrows it, and counting it would swap a half-price `:batch` row for the
+/// full-price LiteLLM row.
 fn has_meaningful_tier_support(pricing: &ModelPricing) -> bool {
     [
         (
@@ -3013,6 +3137,10 @@ fn backfill_cache_costs(mut winner: LookupResult, donor: &ModelPricing) -> Looku
     let p = &mut winner.pricing;
     if p.cache_read_input_token_cost.is_none() && donor.cache_read_input_token_cost.is_some() {
         p.cache_read_input_token_cost = donor.cache_read_input_token_cost;
+        if p.cache_read_input_token_cost_above_100k_tokens.is_none() {
+            p.cache_read_input_token_cost_above_100k_tokens =
+                donor.cache_read_input_token_cost_above_100k_tokens;
+        }
         if p.cache_read_input_token_cost_above_200k_tokens.is_none() {
             p.cache_read_input_token_cost_above_200k_tokens =
                 donor.cache_read_input_token_cost_above_200k_tokens;
@@ -3026,6 +3154,12 @@ fn backfill_cache_costs(mut winner: LookupResult, donor: &ModelPricing) -> Looku
         && donor.cache_creation_input_token_cost.is_some()
     {
         p.cache_creation_input_token_cost = donor.cache_creation_input_token_cost;
+        if p.cache_creation_input_token_cost_above_100k_tokens
+            .is_none()
+        {
+            p.cache_creation_input_token_cost_above_100k_tokens =
+                donor.cache_creation_input_token_cost_above_100k_tokens;
+        }
         if p.cache_creation_input_token_cost_above_200k_tokens
             .is_none()
         {
@@ -3044,11 +3178,48 @@ fn is_request_wide_identity(id: &str) -> bool {
         .any(|key| normalize_version_separator(key).as_deref().unwrap_or(key) == id)
 }
 
-/// Give `row` the donor's 272K tier rates, all at once or not at all. Every
-/// base rate `row` publishes must be paid and equal to the donor's (a tier
-/// means nothing relative to a different base, and a paid tier on a free
-/// bucket would invent spend), and `row` must publish an input base. A 272K
-/// rate `row` already publishes is kept.
+/// Whether two rows quote the same paid rate.
+fn same_paid_rate(own: f64, theirs: Option<f64>) -> bool {
+    own > 0.0 && theirs.is_some_and(|theirs| (own - theirs).abs() <= theirs.abs() * 1e-9)
+}
+
+/// Graft the cache rates `row` omits from `donor`, only when both quote the same
+/// paid input and output rates: a different base is a different price card.
+fn backfill_cache_costs_from_same_card(row: LookupResult, donor: &ModelPricing) -> LookupResult {
+    let same =
+        |own: Option<f64>, theirs: Option<f64>| own.is_some_and(|own| same_paid_rate(own, theirs));
+    if same(row.pricing.input_cost_per_token, donor.input_cost_per_token)
+        && same(
+            row.pricing.output_cost_per_token,
+            donor.output_cost_per_token,
+        )
+    {
+        backfill_cache_costs(row, donor)
+    } else {
+        row
+    }
+}
+
+/// The provider tag of the model vendor that sells a LiteLLM row of this
+/// `litellm_provider`, or `None` when it names a host or a reseller.
+fn litellm_vendor(litellm_provider: &str) -> Option<&'static str> {
+    match litellm_provider {
+        "anthropic" => Some("anthropic"),
+        "openai" | "text-completion-openai" => Some("openai"),
+        "gemini" | "vertex_ai-language-models" => Some("google"),
+        "xai" => Some("xai"),
+        "deepseek" => Some("deepseek"),
+        "mistral" => Some("mistralai"),
+        "moonshot" => Some("moonshotai"),
+        _ => None,
+    }
+}
+
+/// Give `row` the donor's 100K or 272K tier rates, all at once or not at all.
+/// Every base rate `row` publishes must be paid and equal to the donor's (a tier
+/// means nothing relative to a different base, and a paid tier on a free bucket
+/// would invent spend), and `row` must publish an input base. A tier rate `row`
+/// already publishes is kept.
 fn borrow_missing_long_context_tiers(row: &mut ModelPricing, donor: &ModelPricing) {
     let valid = |rate: Option<f64>| rate.is_some_and(is_valid_price_value);
     let bases = [
@@ -3063,9 +3234,6 @@ fn borrow_missing_long_context_tiers(row: &mut ModelPricing, donor: &ModelPricin
             donor.cache_creation_input_token_cost,
         ),
     ];
-    let same_paid_base = |own: f64, theirs: Option<f64>| {
-        own > 0.0 && theirs.is_some_and(|theirs| (own - theirs).abs() <= theirs.abs() * 1e-9)
-    };
     if !valid(row.input_cost_per_token)
         || !bases
             .iter()
@@ -3073,7 +3241,7 @@ fn borrow_missing_long_context_tiers(row: &mut ModelPricing, donor: &ModelPricin
                 own.filter(|own| is_valid_price_value(*own))
                     .map(|own| (own, *theirs))
             })
-            .all(|(own, theirs)| same_paid_base(own, theirs))
+            .all(|(own, theirs)| same_paid_rate(own, theirs))
     {
         return;
     }
@@ -3082,6 +3250,22 @@ fn borrow_missing_long_context_tiers(row: &mut ModelPricing, donor: &ModelPricin
             *own = theirs;
         }
     };
+    fill(
+        &mut row.input_cost_per_token_above_100k_tokens,
+        donor.input_cost_per_token_above_100k_tokens,
+    );
+    fill(
+        &mut row.output_cost_per_token_above_100k_tokens,
+        donor.output_cost_per_token_above_100k_tokens,
+    );
+    fill(
+        &mut row.cache_read_input_token_cost_above_100k_tokens,
+        donor.cache_read_input_token_cost_above_100k_tokens,
+    );
+    fill(
+        &mut row.cache_creation_input_token_cost_above_100k_tokens,
+        donor.cache_creation_input_token_cost_above_100k_tokens,
+    );
     fill(
         &mut row.input_cost_per_token_above_272k_tokens,
         donor.input_cost_per_token_above_272k_tokens,
@@ -8538,5 +8722,261 @@ mod tests {
             .lookup_with_provider("gemini-3.8-flash", Some("google"))
             .unwrap();
         assert_eq!(result.matched_key, "gemini/gemini-3.8-flash");
+    }
+
+    /// LiteLLM's Claude Haiku 5.5 card: Anthropic's rates up to 100K and above.
+    fn haiku_55_card() -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(1e-7),
+            output_cost_per_token: Some(5e-7),
+            cache_read_input_token_cost: Some(1e-8),
+            cache_creation_input_token_cost: Some(1.25e-7),
+            input_cost_per_token_above_100k_tokens: Some(5e-7),
+            output_cost_per_token_above_100k_tokens: Some(2.5e-6),
+            cache_read_input_token_cost_above_100k_tokens: Some(5e-8),
+            cache_creation_input_token_cost_above_100k_tokens: Some(6.25e-7),
+            litellm_provider: Some("anthropic".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The same rates with no long-prompt card, as OpenRouter lists the model.
+    fn haiku_55_base_only() -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(1e-7),
+            output_cost_per_token: Some(5e-7),
+            cache_read_input_token_cost: Some(1e-8),
+            cache_creation_input_token_cost: Some(1.25e-7),
+            ..Default::default()
+        }
+    }
+
+    /// A request whose prompt is `60_000 + 20_000 + input` tokens, so `input`
+    /// of 20_000 is exactly 100K.
+    fn haiku_request(input: i64) -> TokenBreakdown {
+        TokenBreakdown {
+            input,
+            output: 2_000,
+            cache_read: 60_000,
+            cache_write: 20_000,
+            cache_write_1h: 10_000,
+            reasoning: 500,
+        }
+    }
+
+    // Anthropic's price page per million: $0.10 / $0.50 / $0.01 read / $0.125
+    // and $0.20 writes up to 100K; $0.50 / $2.50 / $0.05 / $0.625 / $1 above.
+    const HAIKU_AT_100K: f64 =
+        20_000.0 * 1e-7 + 2_500.0 * 5e-7 + 60_000.0 * 1e-8 + 10_000.0 * 1.25e-7 + 10_000.0 * 2e-7;
+    const HAIKU_AT_100K_PLUS_1: f64 =
+        20_001.0 * 5e-7 + 2_500.0 * 2.5e-6 + 60_000.0 * 5e-8 + 10_000.0 * 6.25e-7 + 10_000.0 * 1e-6;
+
+    fn assert_cost(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    /// The whole request moves to the long-prompt rates at 100_001 prompt
+    /// tokens, cache reads and writes counted.
+    #[test]
+    fn haiku_55_bills_the_whole_request_above_100k_prompt_tokens() {
+        let mut litellm = HashMap::new();
+        litellm.insert("claude-haiku-5-5".into(), haiku_55_card());
+        let lookup = PricingLookup::new(litellm, HashMap::new(), HashMap::new());
+        let cost = |input| {
+            lookup.calculate_cost_with_provider(
+                "claude-haiku-5-5",
+                Some("anthropic"),
+                &haiku_request(input),
+            )
+        };
+
+        assert_cost(cost(20_000), HAIKU_AT_100K);
+        assert_cost(cost(20_001), HAIKU_AT_100K_PLUS_1);
+        let estimate = lookup
+            .estimate_cost_with_provider(
+                "claude-haiku-5-5",
+                Some("anthropic"),
+                &haiku_request(20_001),
+            )
+            .unwrap();
+        assert_eq!(estimate.coverage, EstimateCoverage::Complete);
+    }
+
+    /// OpenRouter lists no long-prompt rate. The row it wins with, hinted or by
+    /// an unhinted dotted id, takes the card from Anthropic's LiteLLM row.
+    #[test]
+    fn haiku_55_openrouter_row_borrows_the_long_prompt_card() {
+        let mut litellm = HashMap::new();
+        litellm.insert("claude-haiku-5-5".into(), haiku_55_card());
+        let mut openrouter = HashMap::new();
+        openrouter.insert("anthropic/claude-haiku-5.5".into(), haiku_55_base_only());
+        let lookup = PricingLookup::new(litellm, openrouter, HashMap::new());
+
+        for (model, hint) in [
+            ("claude-haiku-5-5", Some("anthropic")),
+            ("claude-haiku-5.5", None),
+            ("anthropic/claude-haiku-5.5", Some("anthropic")),
+        ] {
+            let row = lookup.lookup_with_provider(model, hint).unwrap();
+            assert_eq!(row.matched_key, "anthropic/claude-haiku-5.5", "{model}");
+            assert_cost(
+                lookup.calculate_cost_with_provider(model, hint, &haiku_request(20_001)),
+                HAIKU_AT_100K_PLUS_1,
+            );
+        }
+    }
+
+    /// OpenRouter's batch listing is half price. It must not be swapped for the
+    /// full-price LiteLLM row because that row has a long-prompt card.
+    #[test]
+    fn haiku_55_batch_id_keeps_its_batch_rates() {
+        let mut litellm = HashMap::new();
+        litellm.insert("claude-haiku-5-5".into(), haiku_55_card());
+        let mut openrouter = HashMap::new();
+        openrouter.insert(
+            "anthropic/claude-haiku-5.5:batch".into(),
+            priced(5e-8, 2.5e-7),
+        );
+        let lookup = PricingLookup::new(litellm, openrouter, HashMap::new());
+
+        let row = lookup
+            .lookup_with_provider("anthropic/claude-haiku-5.5:batch", Some("anthropic"))
+            .unwrap();
+        assert_eq!(row.matched_key, "anthropic/claude-haiku-5.5:batch");
+        assert_eq!(row.pricing.input_cost_per_token, Some(5e-8));
+    }
+
+    /// A row at another base price is another card, so nothing is borrowed.
+    #[test]
+    fn haiku_55_card_is_not_borrowed_across_base_rates() {
+        let mut litellm = HashMap::new();
+        litellm.insert("claude-haiku-5-5".into(), haiku_55_card());
+        let mut own = haiku_55_base_only();
+        own.input_cost_per_token = Some(2e-7);
+        let mut openrouter = HashMap::new();
+        openrouter.insert("anthropic/claude-haiku-5.5".into(), own);
+        let lookup = PricingLookup::new(litellm, openrouter, HashMap::new());
+
+        let row = lookup
+            .lookup_with_provider("claude-haiku-5-5", Some("anthropic"))
+            .unwrap();
+        assert_eq!(row.matched_key, "anthropic/claude-haiku-5.5");
+        assert_eq!(row.pricing.input_cost_per_token_above_100k_tokens, None);
+    }
+
+    /// The vendor's bare row beats a regional one under the vendor's hint, and
+    /// only under it: a Vertex hint keeps Vertex's row.
+    #[test]
+    fn hinted_lookup_prefers_the_vendors_bare_row_over_a_regional_row() {
+        let row = |input: f64, seller: &str| ModelPricing {
+            litellm_provider: Some(seller.into()),
+            ..priced(input, 5.0 * input)
+        };
+        let mut litellm = HashMap::new();
+        litellm.insert("claude-mythos-9".into(), row(1e-5, "anthropic"));
+        litellm.insert(
+            "bedrock/us-gov-east-1/anthropic.claude-mythos-9".into(),
+            row(1.2e-5, "bedrock"),
+        );
+        litellm.insert(
+            "vertex_ai/claude-mythos-9".into(),
+            row(1.1e-5, "vertex_ai-anthropic_models"),
+        );
+        // A Vertex-hosted row that is not rooted at Vertex.
+        litellm.insert("claude-mythos-8".into(), row(1e-5, "anthropic"));
+        litellm.insert(
+            "gateway/vertex_ai/claude-mythos-8".into(),
+            row(1.1e-5, "gateway"),
+        );
+        let lookup = PricingLookup::new(litellm, HashMap::new(), HashMap::new());
+        let key = |model, hint| {
+            lookup
+                .lookup_with_provider(model, Some(hint))
+                .unwrap()
+                .matched_key
+        };
+
+        assert_eq!(key("claude-mythos-9", "anthropic"), "claude-mythos-9");
+        assert_eq!(
+            key("claude-mythos-9", "vertex_ai"),
+            "vertex_ai/claude-mythos-9"
+        );
+        assert_eq!(
+            key("claude-mythos-9", "bedrock"),
+            "bedrock/us-gov-east-1/anthropic.claude-mythos-9"
+        );
+        assert_eq!(
+            key("claude-mythos-8", "vertex_ai"),
+            "gateway/vertex_ai/claude-mythos-8"
+        );
+    }
+
+    /// `perplexity/` counts as an original provider, but it resells OpenAI.
+    #[test]
+    fn hinted_lookup_prefers_the_vendors_bare_row_over_a_reseller_row() {
+        let mut litellm = HashMap::new();
+        let mut bare = priced(1.75e-6, 1.4e-5);
+        bare.litellm_provider = Some("openai".into());
+        litellm.insert("gpt-9-codex".into(), bare);
+        litellm.insert(
+            "perplexity/openai/gpt-9-codex".into(),
+            priced(3.5e-6, 2.8e-5),
+        );
+        let lookup = PricingLookup::new(litellm, HashMap::new(), HashMap::new());
+
+        let row = lookup
+            .lookup_with_provider("gpt-9-codex", Some("openai"))
+            .unwrap();
+        assert_eq!(row.matched_key, "gpt-9-codex");
+    }
+
+    /// Google's `gemini/` row stays the price under a `google` hint and takes
+    /// the cache rate it omits from the bare row, when both quote one card.
+    #[test]
+    fn hinted_vendor_row_takes_missing_cache_rates_from_the_bare_row() {
+        for (bare_input, expected) in [(5e-7, Some(5e-8)), (6e-7, None)] {
+            let mut bare = priced(bare_input, 3e-6);
+            bare.cache_read_input_token_cost = Some(5e-8);
+            bare.litellm_provider = Some("vertex_ai-language-models".into());
+            let mut own = priced(5e-7, 3e-6);
+            own.litellm_provider = Some("gemini".into());
+            let mut litellm = HashMap::new();
+            litellm.insert("gemini-9-flash-image".into(), bare);
+            litellm.insert("gemini/gemini-9-flash-image".into(), own);
+            let lookup = PricingLookup::new(litellm, HashMap::new(), HashMap::new());
+
+            let row = lookup
+                .lookup_with_provider("gemini-9-flash-image", Some("google"))
+                .unwrap();
+            assert_eq!(row.matched_key, "gemini/gemini-9-flash-image");
+            assert_eq!(
+                row.pricing.cache_read_input_token_cost, expected,
+                "{bare_input}"
+            );
+        }
+    }
+
+    /// An OpenRouter listing with no cache rates takes the vendor's from the
+    /// bare LiteLLM row, both by the plain id and by the provider-prefixed one.
+    #[test]
+    fn openrouter_row_takes_missing_cache_rates_from_the_bare_row() {
+        let mut bare = priced(1.25e-6, 1e-5);
+        bare.cache_read_input_token_cost = Some(1.25e-7);
+        bare.litellm_provider = Some("openai".into());
+        let mut litellm = HashMap::new();
+        litellm.insert("gpt-9.1-codex".into(), bare);
+        let mut openrouter = HashMap::new();
+        openrouter.insert("openai/gpt-9.1-codex".into(), priced(1.25e-6, 1e-5));
+        let lookup = PricingLookup::new(litellm, openrouter, HashMap::new());
+
+        for model in ["gpt-9.1-codex", "openai/gpt-9.1-codex"] {
+            let row = lookup.lookup_with_provider(model, Some("openai")).unwrap();
+            assert_eq!(row.matched_key, "openai/gpt-9.1-codex", "{model}");
+            assert_eq!(
+                row.pricing.cache_read_input_token_cost,
+                Some(1.25e-7),
+                "{model}"
+            );
+        }
     }
 }

@@ -101,6 +101,35 @@ static MODEL_ALIASES: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
     m.insert("gemini-3-flash-b", "gemini-3.5-flash-high");
     m.insert("gemini-3.5-flash-low", "gemini-3.5-flash-medium");
     m.insert("model_placeholder_m47", "gemini-3-flash-preview");
+    // Antigravity's Gemini 4 orchestrator, delegated worker and placeholder
+    // ids. Ported from upstream `junhoyeo/tokscale` #1679 (5a69bd8e), whose
+    // commit records the sources for each identity. Parsers that resolve aliases
+    // while parsing keep their cached raw ids until a file is parsed again; the
+    // price is right either way, because lookup resolves aliases too.
+    m.insert("gemini-flash-worker-agy", "gemini-4-hydrogen");
+    m.insert("gemini-pro-orchestrator-neon", "gemini-4-neon");
+    m.insert("gemini-pro-orchestrator-g1-pro", "gemini-4-argon");
+    m.insert("gemini-pro-orchestrator-argon", "gemini-4-argon");
+    m.insert("gemini-pro-orchestrator", "gemini-4-carbon");
+    m.insert("model_placeholder_m669", "gemini-4-hydrogen");
+    m.insert("model_placeholder_m537", "gemini-4-neon");
+    m.insert("model_placeholder_m668", "gemini-4-argon");
+    m.insert("model_placeholder_m681", "gemini-4-argon");
+    m.insert("model_placeholder_m667", "gemini-4-carbon");
+    m.insert("model_placeholder_m532", "gemini-4-neon");
+    m.insert("model_placeholder_m533", "gemini-4-neon");
+    m.insert("model_placeholder_m534", "gemini-4-neon");
+    m.insert("model_placeholder_m535", "gemini-4-neon");
+    m.insert("model_placeholder_m525", "gemini-4-hydrogen");
+    m.insert("model_placeholder_m526", "gemini-4-hydrogen");
+    m.insert("model_placeholder_m527", "gemini-4-hydrogen");
+    m.insert("model_placeholder_m528", "gemini-4-hydrogen");
+    m.insert("model_placeholder_m427", "gemini-4-carbon");
+    m.insert("model_placeholder_m437", "gemini-4-carbon");
+    m.insert("model_placeholder_m438", "gemini-4-carbon");
+    m.insert("model_placeholder_m417", "gemini-4-argon");
+    m.insert("model_placeholder_m418", "gemini-4-argon");
+    m.insert("model_placeholder_m419", "gemini-4-argon");
     m.insert("model_openai_gpt_oss_120b_medium", "gpt-oss-120b-medium");
     m.insert("claude-opus-4-6-thinking", "claude-opus-4-6");
     m.insert("claude-sonnet-4-6-thinking", "claude-sonnet-4-6");
@@ -509,6 +538,42 @@ mod tests {
             "gemini-3.8-live",
         ] {
             assert_eq!(resolve_alias(id), None, "id: {id}");
+        }
+    }
+
+    #[test]
+    fn resolves_antigravity_gemini_4_aliases() {
+        let cases = [
+            ("gemini-flash-worker-agy", "gemini-4-hydrogen"),
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-g1-pro", "gemini-4-argon"),
+            ("gemini-pro-orchestrator-argon", "gemini-4-argon"),
+            ("gemini-pro-orchestrator", "gemini-4-carbon"),
+            ("MODEL_PLACEHOLDER_M669", "gemini-4-hydrogen"),
+            ("MODEL_PLACEHOLDER_M537", "gemini-4-neon"),
+            ("MODEL_PLACEHOLDER_M668", "gemini-4-argon"),
+            ("MODEL_PLACEHOLDER_M681", "gemini-4-argon"),
+            ("MODEL_PLACEHOLDER_M667", "gemini-4-carbon"),
+            ("MODEL_PLACEHOLDER_M532", "gemini-4-neon"),
+            ("MODEL_PLACEHOLDER_M533", "gemini-4-neon"),
+            ("MODEL_PLACEHOLDER_M534", "gemini-4-neon"),
+            ("MODEL_PLACEHOLDER_M535", "gemini-4-neon"),
+            ("MODEL_PLACEHOLDER_M525", "gemini-4-hydrogen"),
+            ("MODEL_PLACEHOLDER_M526", "gemini-4-hydrogen"),
+            ("MODEL_PLACEHOLDER_M527", "gemini-4-hydrogen"),
+            ("MODEL_PLACEHOLDER_M528", "gemini-4-hydrogen"),
+            ("MODEL_PLACEHOLDER_M427", "gemini-4-carbon"),
+            ("MODEL_PLACEHOLDER_M437", "gemini-4-carbon"),
+            ("MODEL_PLACEHOLDER_M438", "gemini-4-carbon"),
+            ("MODEL_PLACEHOLDER_M417", "gemini-4-argon"),
+            ("MODEL_PLACEHOLDER_M418", "gemini-4-argon"),
+            ("MODEL_PLACEHOLDER_M419", "gemini-4-argon"),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(resolve_alias(raw), Some(expected), "raw model: {raw}");
+            // The targets are catalog keys, not aliases: resolution is one hop.
+            assert_eq!(resolve_alias(expected), None, "target: {expected}");
         }
     }
 }

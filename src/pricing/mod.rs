@@ -1927,4 +1927,33 @@ mod tests {
             "RemotePricingSnapshot must never inherit local custom-pricing.json"
         );
     }
+
+    /// A custom override outranks both the Haiku 5.5 long-prompt card and the
+    /// vendor's bare LiteLLM row.
+    #[test]
+    fn custom_override_keeps_precedence_over_vendor_rows_and_the_long_prompt_card() {
+        let vendor_row = ModelPricing {
+            input_cost_per_token_above_100k_tokens: Some(5e-7),
+            litellm_provider: Some("anthropic".into()),
+            ..model_pricing(1e-7, 5e-7)
+        };
+        let id = "claude-haiku-5-5".to_string();
+        let service = custom_service(
+            HashMap::from([(id.clone(), model_pricing(3e-6, 4e-6))]),
+            HashMap::from([(id.clone(), vendor_row)]),
+            HashMap::new(),
+        );
+        let usage = TokenBreakdown {
+            input: 150_000,
+            output: 1_000,
+            ..Default::default()
+        };
+
+        let cost = service.calculate_cost_with_provider(&id, Some("anthropic"), &usage);
+
+        assert!(
+            (cost - (150_000.0 * 3e-6 + 1_000.0 * 4e-6)).abs() < 1e-12,
+            "{cost}"
+        );
+    }
 }
