@@ -1030,6 +1030,13 @@ fn record_discovery_failures(
     }
 }
 
+/// Whether a parse that met a read error is still the one to use. Droid's
+/// totals come from its settings file, so messages mean that file was read and
+/// only the transcript, which dates them, was not.
+fn keeps_fresh_parse(identity: message_cache::CacheIdentity, messages: &[UnifiedMessage]) -> bool {
+    identity.namespace() == ClientId::Droid.as_str() && !messages.is_empty()
+}
+
 /// The failure to report for a source that has no fingerprint though its file
 /// is still there and the cache can answer for it. A transcript's sidecar can
 /// fail where the transcript itself reads.
@@ -1057,7 +1064,10 @@ fn settle_parse(
         return (parsed.0, true);
     };
     source_cache.reads.record(identity.namespace(), path, error);
-    let Some(cached) = source_cache.fallback(identity, path) else {
+    let cached = source_cache
+        .fallback(identity, path)
+        .filter(|_| !keeps_fresh_parse(identity, &messages));
+    let Some(cached) = cached else {
         return (messages, false);
     };
     let mut messages = cached.messages.clone();
@@ -1413,22 +1423,40 @@ fn parse_all_messages_with_health(
             fingerprint_from_path(path, cached.map(|entry| &entry.fingerprint))
         else {
             let (parsed, error) = source_health::watch(|| parse(path));
-            // Claude alone fingerprints sidecars its parse does not open.
-            let error = error.or_else(|| {
-                (identity.namespace() == ClientId::Claude.as_str())
-                    .then(|| unfingerprinted_error(source_cache, identity, path))
-                    .flatten()
-            });
-            if let Some(outcome) = error.and_then(stand_in) {
-                return outcome;
-            }
             let mut messages = parsed.messages;
+            let mut retained_keys = HashSet::new();
+            if let Some(error) = error {
+                if keeps_fresh_parse(identity, &messages) {
+                    source_cache.reads.record(identity.namespace(), path, error);
+                } else if let Some(outcome) = stand_in(error) {
+                    return outcome;
+                }
+            } else if let Some(error) = (identity.namespace() == ClientId::Claude.as_str())
+                .then(|| unfingerprinted_error(source_cache, identity, path))
+                .flatten()
+            {
+                // Claude alone fingerprints sidecars its parse does not open.
+                // The transcript was read, so it counts, beside what only the
+                // cache still has.
+                source_cache.reads.record(identity.namespace(), path, error);
+                if let HistoryRetention::RetainObserved {
+                    key_is_globally_stable,
+                } = history
+                {
+                    retained_keys = retain_observed_messages(
+                        &mut messages,
+                        source_cache.retainable_history(identity, path),
+                        key_is_globally_stable,
+                        refresh_retained,
+                    );
+                }
+            }
             apply_pricing_to_messages(&mut messages, pricing);
             return CachedParseOutcome {
                 messages,
                 cache_entry: None,
                 invalidate_cache: false,
-                retained_keys: HashSet::new(),
+                retained_keys,
             };
         };
 
@@ -1475,8 +1503,12 @@ fn parse_all_messages_with_health(
             Some(parsed) => (parsed, resume_error),
             None => source_health::watch(|| parse(path)),
         };
-        if let Some(outcome) = error.and_then(stand_in) {
-            return outcome;
+        if let Some(error) = error {
+            if keeps_fresh_parse(identity, &parsed.messages) {
+                source_cache.reads.record(identity.namespace(), path, error);
+            } else if let Some(outcome) = stand_in(error) {
+                return outcome;
+            }
         }
         let SourceParse {
             mut messages,
@@ -4506,18 +4538,18 @@ fn claude_stage_a(
             sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
         }),
     };
-    // No fingerprint and no failed parse: a sidecar could not be read.
-    let error = error.or_else(|| {
-        fingerprint
-            .is_none()
-            .then(|| unfingerprinted_error(source_cache, identity, path))
-            .flatten()
-    });
     if let Some(error) = error {
         source_cache.reads.record(identity.namespace(), path, error);
         // Stage B replays the entry exactly as for an unchanged transcript.
         if source_cache.fallback(identity, path).is_some() {
             return ClaudeStageA::Hit;
+        }
+    }
+    // No fingerprint and no failed parse: a sidecar could not be read. The
+    // transcript was, so stage B counts it and keeps the retained turns.
+    if error.is_none() && fingerprint.is_none() {
+        if let Some(error) = unfingerprinted_error(source_cache, identity, path) {
+            source_cache.reads.record(identity.namespace(), path, error);
         }
     }
     ClaudeStageA::Miss {
@@ -5666,6 +5698,8 @@ fn scan_messages_streaming_from_scan_result(
                     _ if !hold || !holdable.may_hold(path) => None,
                     // The cached entry stood in for a file that was not read.
                     _ if lane_cache.reads.has(claude_identity.namespace(), path) => None,
+                    // What the cache has for it was not loaded.
+                    _ if lane_cache.lacks(claude_identity, path) => None,
                     ClaudeStageA::Hit => lane_cache.get(claude_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,
@@ -5809,8 +5843,11 @@ fn scan_messages_streaming_from_scan_result(
                     let _ = can_take_clean_for_path(&mut claude_duplicates, path);
                     let mut retained_keys: HashSet<String> = HashSet::new();
                     // A truncated parse is neither retained against nor cached
-                    // (the materialized lane does the same).
-                    if let Some(fingerprint) = fingerprint.filter(|_| cacheable) {
+                    // (the materialized lane does the same). One with an
+                    // unreadable sidecar has no fingerprint: retained only.
+                    let sidecar_failed = fingerprint.is_none()
+                        && lane_cache.reads.has(claude_identity.namespace(), path);
+                    if cacheable && (fingerprint.is_some() || sidecar_failed) {
                         retained_keys = retain_observed_messages(
                             &mut msgs,
                             lane_cache.retainable_history(claude_identity, path),
@@ -5824,7 +5861,7 @@ fn scan_messages_streaming_from_scan_result(
                                 )
                             },
                         );
-                        if !msgs.is_empty() {
+                        if let Some(fingerprint) = fingerprint.filter(|_| !msgs.is_empty()) {
                             lane_cache.insert(
                                 message_cache::CachedSourceEntry::new(
                                     claude_identity,
@@ -5944,6 +5981,7 @@ fn scan_messages_streaming_from_scan_result(
                 let built = match &outcome {
                     _ if !hold => None,
                     _ if lane_cache.reads.has(codex_identity.namespace(), path) => None,
+                    _ if lane_cache.lacks(codex_identity, path) => None,
                     CodexStageA::Hit => lane_cache.get(codex_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,

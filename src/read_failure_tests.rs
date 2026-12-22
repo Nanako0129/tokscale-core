@@ -749,6 +749,7 @@ fn a_shard_that_failed_to_load_is_not_saved() {
         let _looped = Looped::new(&shard);
         message_cache::SourceMessageCache::load()
     };
+    assert!(cache.lacks(identity, &path), "nor held as empty");
     // Readable again by the time of the save.
     cache.insert(entry);
     cache.save_if_dirty();
@@ -882,13 +883,18 @@ fn a_kiro_session_whose_messages_cannot_be_looked_at_is_kept() {
 
 #[test]
 #[serial]
-fn an_unreadable_droid_transcript_keeps_the_cached_spread() {
+fn an_unreadable_droid_transcript_leaves_the_fresh_total() {
     for &lane in LANES {
         let sandbox = Sandbox::new();
-        sandbox.write(
-            ".factory/sessions/s.settings.json",
-            r#"{"model":"claude-opus-4-5","tokenUsage":{"inputTokens":900,"outputTokens":100}}"#,
-        );
+        let settings = |output: u32| {
+            sandbox.write(
+                ".factory/sessions/s.settings.json",
+                &format!(
+                    r#"{{"model":"claude-opus-4-5","tokenUsage":{{"inputTokens":900,"outputTokens":{output}}}}}"#
+                ),
+            )
+        };
+        settings(100);
         let reply = |day: u32| {
             format!(
                 r#"{{"type":"message","timestamp":"2026-08-0{day}T12:00:00Z","message":{{"role":"assistant","content":"a reply"}}}}"#
@@ -897,10 +903,11 @@ fn an_unreadable_droid_transcript_keeps_the_cached_spread() {
         let transcript = sandbox.write(".factory/sessions/s.jsonl", &(reply(5) + &reply(7)));
         let home = sandbox.home.path();
         assert_eq!(scan(lane, home, "droid"), (100, vec![]), "{lane:?}");
+        settings(150);
         let _locked = Locked::new(&transcript);
         assert_eq!(
             scan(lane, home, "droid"),
-            (100, denied("droid")),
+            (150, denied("droid")),
             "{lane:?}"
         );
     }
@@ -917,4 +924,91 @@ fn a_lasting_read_error_ends_the_parse() {
         finished.recv_timeout(std::time::Duration::from_secs(20)),
         Ok(0)
     );
+}
+
+#[test]
+#[serial]
+fn an_unreadable_sidecar_does_not_hold_back_a_grown_transcript() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        let meta = sandbox.write(".claude/projects/p/s.meta.json", "{}");
+        let path = sandbox.write(
+            ".claude/projects/p/s.jsonl",
+            &(claude_turn(1, 5) + &claude_turn(2, 1)),
+        );
+        let home = sandbox.home.path();
+        assert_eq!(scan(lane, home, "claude"), (6, vec![]), "{lane:?}");
+        // Turn 1 is compacted away, turns 3 and 4 are new.
+        fs::write(
+            &path,
+            claude_turn(2, 1) + &claude_turn(3, 7) + &claude_turn(4, 2),
+        )
+        .unwrap();
+        {
+            let _locked = Locked::new(&meta);
+            assert_eq!(
+                scan(lane, home, "claude"),
+                (15, vec![("claude", ReadErrorClass::Io, 1)]),
+                "{lane:?}"
+            );
+        }
+        assert_eq!(scan(lane, home, "claude"), (15, vec![]), "{lane:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial]
+fn a_source_whose_cache_failed_to_load_is_not_held_as_empty() {
+    let sandbox = Sandbox::new();
+    let path = compacted(&sandbox, Lane::Streaming);
+    let home = sandbox.home.path();
+    // Compacted to nothing: only the cache has its usage.
+    fs::write(
+        &path,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-10-01T10:30:00.000Z","message":{"role":"user","content":"summary"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(scan(Lane::Streaming, home, "claude"), (13, vec![]));
+    // The lock, not the shard: a shard that cannot be looked at has no stamp,
+    // and nothing is held without one.
+    let lock = cache_files(&sandbox, |path| {
+        path.extension().is_some_and(|ext| ext == "lock")
+    })
+    .remove(0);
+    {
+        let _locked = Locked::new(&lock);
+        assert_eq!(scan(Lane::Held, home, "claude"), (0, denied("claude")));
+    }
+    assert_eq!(scan(Lane::Held, home, "claude"), (13, vec![]));
+}
+
+#[test]
+#[serial]
+fn an_excluded_unreadable_profile_database_is_not_reported() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.write(".hermes/profiles/work/state.db", "");
+    let profile = db.parent().unwrap();
+    let _locked = Locked::new(profile);
+    let mut settings = scanner::ScannerSettings::default();
+    let complete = |settings: &scanner::ScannerSettings| {
+        scan_messages_streaming(
+            sandbox.home.path().to_str().unwrap(),
+            &["hermes".to_string()],
+            None,
+            false,
+            settings,
+            &|_| true,
+            &mut |_| {},
+        )
+        .is_complete()
+    };
+    assert!(!complete(&settings), "control");
+    settings
+        .excluded_scan_paths
+        .insert("hermes".to_string(), vec![profile.to_path_buf()]);
+    assert!(complete(&settings));
 }

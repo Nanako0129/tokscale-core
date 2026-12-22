@@ -338,7 +338,7 @@ fn parse_antigravity_db_file_uncached(
 
     let mut messages = Vec::new();
     let mut seen_response_ids: HashSet<String> = HashSet::new();
-    for row in rows {
+    for row in rows.map(NoteSqlite::noted) {
         let (gen_idx, blob) = match row {
             Ok(pair) => pair,
             Err(err) if is_row_value_error(&err) => continue,
@@ -572,7 +572,7 @@ fn read_step_timestamps(conn: &Connection) -> Option<StepTimestamps> {
         Err(_) => return None,
     };
 
-    for row in rows {
+    for row in rows.map(NoteSqlite::noted) {
         let metadata = match row {
             Ok(metadata) => metadata,
             Err(err) if is_row_value_error(&err) => continue,

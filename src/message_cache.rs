@@ -2095,6 +2095,8 @@ pub(crate) struct SourceMessageCache {
     /// Shards that failed to load. This cache never saves them: what it holds
     /// for them lacks what only the file has.
     unreadable_shards: HashSet<CacheShardKey>,
+    /// Namespaces whose lock or directory could not be read.
+    unloaded_namespaces: HashSet<&'static str>,
 }
 
 /// Whether a cached source was deleted, as opposed to being out of reach: an
@@ -2413,7 +2415,7 @@ impl SourceMessageCache {
             ..Self::default()
         };
         let failed_load = |path: &Path, error: &std::io::Error| {
-            let cache = unloaded();
+            let mut cache = unloaded();
             match only {
                 Some(sources) => {
                     for (identity, _) in sources {
@@ -2424,6 +2426,9 @@ impl SourceMessageCache {
                 None => {
                     if let Some(class) = classify_io(error) {
                         cache.reads.record("cache", path, class);
+                        cache
+                            .unloaded_namespaces
+                            .extend(CacheIdentity::all().map(|identity| identity.namespace));
                     }
                 }
             }
@@ -2498,10 +2503,19 @@ impl SourceMessageCache {
     }
 
     /// Notes that `identity`'s entries could not be loaded.
-    fn record_unloaded(&self, identity: CacheIdentity, path: &Path, error: &std::io::Error) {
+    fn record_unloaded(&mut self, identity: CacheIdentity, path: &Path, error: &std::io::Error) {
         if let Some(class) = classify_io(error) {
             self.reads.record(identity.namespace, path, class);
+            self.unloaded_namespaces.insert(identity.namespace);
         }
+    }
+
+    /// Whether entries of `path` may be on disk but failed to load.
+    pub(crate) fn lacks(&self, identity: CacheIdentity, path: &Path) -> bool {
+        self.unloaded_namespaces.contains(identity.namespace)
+            || self
+                .unreadable_shards
+                .contains(&CacheKey::new(identity, path).shard())
     }
 
     fn pending_entries(

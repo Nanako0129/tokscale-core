@@ -850,7 +850,10 @@ pub fn built_in_extra_scan_paths_for(
 ///
 /// `read_dir` keeps discovery intentionally shallow: only immediate children
 /// of the root home's `profiles/` directory are considered.
-pub(crate) fn discover_hermes_profile_state_dbs(hermes_home: &Path) -> Vec<PathBuf> {
+pub(crate) fn discover_hermes_profile_state_dbs(
+    hermes_home: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     let is_profile_scoped = |path: &Path| {
         path.parent()
             .and_then(Path::file_name)
@@ -868,7 +871,7 @@ pub(crate) fn discover_hermes_profile_state_dbs(hermes_home: &Path) -> Vec<PathB
         .flat_map(|entries| entries.filter_map(|entry| entry.inspect_err(note_io).ok()))
         .filter_map(|entry| {
             let state_db = entry.path().join("state.db");
-            is_listed_file(&state_db).then_some(state_db)
+            (allowed(&state_db) && is_listed_file(&state_db)).then_some(state_db)
         })
         .collect();
     dbs.sort_unstable();
@@ -1041,9 +1044,9 @@ fn is_opencode_db_filename(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn crush_db_path(data_dir: &Path) -> Option<PathBuf> {
+fn crush_db_path(data_dir: &Path, allowed: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let candidate = data_dir.join("crush.db");
-    is_listed_file(&candidate).then_some(candidate)
+    (allowed(&candidate) && is_listed_file(&candidate)).then_some(candidate)
 }
 
 /// `Path::is_file` for a candidate source: one that cannot be looked at is noted
@@ -1068,7 +1071,11 @@ fn resolve_crush_data_dir(project: &CrushProject, relative_base: Option<&Path>) 
     }
 }
 
-fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Vec<CrushDbSource> {
+fn scan_crush_registry(
+    registry_path: &Path,
+    relative_base: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<CrushDbSource> {
     let registry = match crate::source_health::read_to_string(registry_path) {
         Ok(contents) => contents,
         Err(_) => return Vec::new(),
@@ -1083,7 +1090,8 @@ fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Ve
         .into_iter()
         .filter_map(|project| serde_json::from_value::<CrushProject>(project).ok())
         .filter_map(|project| {
-            let db_path = crush_db_path(&resolve_crush_data_dir(&project, relative_base))?;
+            let data_dir = resolve_crush_data_dir(&project, relative_base);
+            let db_path = crush_db_path(&data_dir, allowed)?;
             let workspace_key = normalize_workspace_key(&project.path);
             let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
             Some(CrushDbSource {
@@ -1095,13 +1103,17 @@ fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Ve
         .collect()
 }
 
-fn discover_crush_dbs(home_dir: &str, use_env_roots: bool) -> Vec<CrushDbSource> {
+fn discover_crush_dbs(
+    home_dir: &str,
+    use_env_roots: bool,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<CrushDbSource> {
     let registry_path = PathBuf::from(
         ClientId::Crush
             .data()
             .resolve_path_with_env_strategy(home_dir, use_env_roots),
     );
-    let mut dbs = scan_crush_registry(&registry_path, None);
+    let mut dbs = scan_crush_registry(&registry_path, None, allowed);
     dbs.sort_by(|a, b| a.db_path.cmp(&b.db_path));
     dbs.dedup_by(|a, b| a.db_path == b.db_path);
     dbs
@@ -1974,7 +1986,11 @@ fn scan_all_clients_resolved_inner(
                 ClientId::Hermes,
                 &hermes_home.join("profiles"),
                 &exclusions,
-                || discover_hermes_profile_state_dbs(&hermes_home),
+                || {
+                    discover_hermes_profile_state_dbs(&hermes_home, &|db| {
+                        context.admits_scan_root(db) && !exclusions.excludes(ClientId::Hermes, db)
+                    })
+                },
             ));
         }
         extra_dbs.retain(|path| !exclusions.excludes(ClientId::Hermes, path));
@@ -2032,7 +2048,14 @@ fn scan_all_clients_resolved_inner(
 
     if enabled.contains(&ClientId::Crush) {
         let path = context.resolve_client_path(ClientId::Crush)?;
-        let (mut dbs, error) = watch(|| scan_crush_registry(&path, Some(context.capture_cwd())));
+        // Crush databases bypass `push`, and a registry entry's `data_dir` is
+        // file content that may be absolute, so each is checked before it is
+        // looked at.
+        let allowed = |db: &Path| {
+            context.admits_scan_root(db) && !exclusions.excludes(ClientId::Crush, db)
+        };
+        let (mut dbs, error) =
+            watch(|| scan_crush_registry(&path, Some(context.capture_cwd()), &allowed));
         if let Some(error) = error {
             result.read_failures.push(ReadFailure {
                 client: ClientId::Crush,
@@ -2040,10 +2063,6 @@ fn scan_all_clients_resolved_inner(
                 error,
             });
         }
-        // Crush databases bypass `push`, and a registry entry's `data_dir` is
-        // file content that may be absolute, so it needs the same check.
-        dbs.retain(|db| context.admits_scan_root(&db.db_path));
-        dbs.retain(|db| !exclusions.excludes(ClientId::Crush, &db.db_path));
         dbs.sort_by(|a, b| a.db_path.cmp(&b.db_path));
         dbs.dedup_by(|a, b| a.db_path == b.db_path);
         result.crush_dbs = dbs;
@@ -2485,7 +2504,11 @@ fn scan_all_clients_with_env_strategy_inner(
                 ClientId::Hermes,
                 &hermes_home.join("profiles"),
                 &exclusions,
-                || discover_hermes_profile_state_dbs(&hermes_home),
+                || {
+                    discover_hermes_profile_state_dbs(&hermes_home, &|db| {
+                        !exclusions.excludes(ClientId::Hermes, db)
+                    })
+                },
             ));
         }
         extra_dbs.retain(|path| !exclusions.excludes(ClientId::Hermes, path));
@@ -2572,7 +2595,9 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::Crush) {
-        let (crush_dbs, error) = watch(|| discover_crush_dbs(home_dir, use_env_roots));
+        let allowed = |db: &Path| !exclusions.excludes(ClientId::Crush, db);
+        let (crush_dbs, error) =
+            watch(|| discover_crush_dbs(home_dir, use_env_roots, &allowed));
         result.crush_dbs = crush_dbs;
         if let Some(error) = error {
             result.read_failures.push(ReadFailure {
@@ -2585,9 +2610,6 @@ fn scan_all_clients_with_env_strategy_inner(
                 error,
             });
         }
-        result
-            .crush_dbs
-            .retain(|db| !exclusions.excludes(ClientId::Crush, &db.db_path));
     }
 
     if enabled.contains(&ClientId::Kiro) {
@@ -6158,7 +6180,7 @@ mod tests {
         .to_string();
         setup_mock_crush_registry(&registry_path, &projects_json);
 
-        let result = scan_crush_registry(&registry_path, None);
+        let result = scan_crush_registry(&registry_path, None, &|_| true);
         assert_eq!(
             result,
             vec![
@@ -6197,7 +6219,7 @@ mod tests {
         .to_string();
         setup_mock_crush_registry(&registry_path, &projects_json);
 
-        let result = scan_crush_registry(&registry_path, None);
+        let result = scan_crush_registry(&registry_path, None, &|_| true);
         assert_eq!(
             result,
             vec![CrushDbSource {
@@ -6232,7 +6254,7 @@ mod tests {
         _xdg.set("XDG_DATA_HOME", &xdg);
         let _cwd = CwdGuard::change(&nested);
 
-        let result = discover_crush_dbs(home.to_str().unwrap(), false);
+        let result = discover_crush_dbs(home.to_str().unwrap(), false, &|_| true);
         assert!(result.is_empty());
     }
 
