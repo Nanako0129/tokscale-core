@@ -7519,7 +7519,7 @@ fn copilot_desktop_source_mtime_ms(db_path: &Path) -> Option<u64> {
     source_with_related_mtime_ms(db_path, std::iter::once(wal).chain(events))
 }
 
-/// Newest mtime of an Antigravity CLI db and its `<db>-wal` (a missing `-wal` is
+/// Newest mtime of an Antigravity CLI or OpenCode db and its `<db>-wal` (a missing `-wal` is
 /// ignored), or `None` to keep the db without a decision: a symlinked db, whose
 /// WAL sits beside the link or the target depending on the writer's SQLite
 /// build, or any other stat failure. `-wal` is read before the db because a
@@ -7717,6 +7717,19 @@ fn prune_scan_result_by_mtime(scan_result: &mut scanner::ScanResult, threshold_m
             };
             duration.as_millis() as u64 >= threshold_ms
         });
+    }
+
+    // OpenCode's databases and legacy JSON are one cohort: while any of them is
+    // fresh every database stays, so provider-cost authority and the duplicate
+    // that wins match a full scan. Unpruned on Windows, as for Antigravity.
+    if !cfg!(windows)
+        && scan_result.get(ClientId::OpenCode).is_empty()
+        && scan_result
+            .opencode_dbs
+            .iter()
+            .all(|db| antigravity_cli_db_mtime_ms(db).is_some_and(|mtime| mtime < threshold_ms))
+    {
+        scan_result.opencode_dbs.clear();
     }
 }
 
@@ -22601,6 +22614,91 @@ mod tests {
             parse().messages.is_empty(),
             "db and -wal both older than the threshold are not parsed"
         );
+    }
+
+    /// OpenCode writes in WAL mode, so a turn can sit in `-wal` while the db's
+    /// mtime stays old. The writer stays open with automatic checkpoints off.
+    #[cfg(not(windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_modified_after_parses_opencode_db_only_when_db_or_wal_is_fresh() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        let data_dir = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = data_dir.join("opencode.db");
+        let writer = create_opencode_sqlite_db(&db);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "INSERT INTO message (id, session_id, data) VALUES ('m1', 's1', ?1)",
+                [r#"{"role":"assistant","modelID":"claude-sonnet-4","providerID":"anthropic","tokens":{"input":100,"output":50,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1700000000500}}"#],
+            )
+            .unwrap();
+        let wal = data_dir.join("opencode.db-wal");
+        assert!(
+            wal.metadata().unwrap().len() > 0,
+            "the row is held in WAL frames"
+        );
+        set_mtime_relative_to_agy_threshold(&db, -2_000);
+
+        let parse = || {
+            parse_local_clients(LocalParseOptions {
+                home_dir: Some(home.path().to_str().unwrap().to_string()),
+                use_env_roots: false,
+                clients: Some(vec!["opencode".to_string()]),
+                since: None,
+                until: None,
+                year: None,
+                scanner_settings: scanner::ScannerSettings::default(),
+                modified_after: Some(AGY_PRUNE_THRESHOLD_MS),
+            })
+            .unwrap()
+        };
+
+        set_mtime_relative_to_agy_threshold(&wal, 1_000);
+        assert_eq!(parse().messages.len(), 1, "fresh -wal keeps the db parsed");
+
+        set_mtime_relative_to_agy_threshold(&wal, -1_000);
+        assert!(
+            parse().messages.is_empty(),
+            "db and -wal both older than the threshold are not parsed"
+        );
+    }
+
+    /// Databases and legacy JSON decide duplicates and cost authority together,
+    /// so one fresh source keeps every database.
+    #[cfg(not(windows))]
+    #[test]
+    fn test_modified_after_keeps_opencode_dbs_as_one_cohort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = |name: &str, offset_ms: i64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap();
+            set_mtime_relative_to_agy_threshold(&path, offset_ms);
+            path
+        };
+        let old = file("opencode.db", -1_000);
+        let fresh = file("opencode-nightly.db", 1_000);
+        let survivors = |dbs: &[&PathBuf], json: Option<PathBuf>| {
+            let mut scan_result = scanner::ScanResult {
+                opencode_dbs: dbs.iter().map(|path| (*path).clone()).collect(),
+                ..Default::default()
+            };
+            scan_result.get_mut(ClientId::OpenCode).extend(json);
+            crate::prune_scan_result_by_mtime(&mut scan_result, AGY_PRUNE_THRESHOLD_MS);
+            scan_result.opencode_dbs.len()
+        };
+
+        assert_eq!(survivors(&[&old], None), 0);
+        assert_eq!(survivors(&[&old], Some(file("old.json", -1_000))), 0);
+        assert_eq!(survivors(&[&old, &fresh], None), 2);
+        assert_eq!(survivors(&[&old], Some(file("new.json", 1_000))), 1);
     }
 
     /// Write a minimal Antigravity CLI conversation DB (one priced

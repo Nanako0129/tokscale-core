@@ -483,11 +483,51 @@ impl SourceFingerprint {
         status
     }
 
+    /// As the other samples-only checks, except that a session this process
+    /// has already verified is not read again while its files' [`FileStamp`]s
+    /// are unchanged.
     pub(crate) fn check_grok_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
-        Self::check_grok_path_with_mode(path, cached, ContentHashMode::SamplesOnly)
+        Self::check_grok_path_at(path, cached, std::time::SystemTime::now())
+    }
+
+    fn check_grok_path_at(
+        path: &Path,
+        cached: Option<&Self>,
+        now: std::time::SystemTime,
+    ) -> Option<FingerprintStatus> {
+        static VERIFIED: std::sync::LazyLock<Mutex<HashMap<PathBuf, VerifiedSource>>> =
+            std::sync::LazyLock::new(Mutex::default);
+        let check = || Self::check_grok_path_with_mode(path, cached, ContentHashMode::SamplesOnly);
+        let Some(cached) = cached else {
+            return check();
+        };
+        // Stamped before any read, so a write during the read moves them.
+        let Some(stamps) = grok_file_stamps(path) else {
+            return check();
+        };
+        if VERIFIED.lock().is_ok_and(|verified| {
+            verified
+                .get(path)
+                .is_some_and(|known| known.stamps == stamps && known.fingerprint == *cached)
+        }) {
+            return Some(FingerprintStatus::Unchanged);
+        }
+        let status = check();
+        if status == Some(FingerprintStatus::Unchanged) && stamps_are_reliable(path, &stamps, now) {
+            if let Ok(mut verified) = VERIFIED.lock() {
+                verified.insert(
+                    path.to_path_buf(),
+                    VerifiedSource {
+                        stamps,
+                        fingerprint: cached.clone(),
+                    },
+                );
+            }
+        }
+        status
     }
 
     fn check_grok_path_with_mode(
@@ -644,6 +684,111 @@ impl SourceFingerprint {
             related_files,
         })
     }
+}
+
+/// Identity and change times of one file. Every content write moves the change
+/// time, which no API can set back, and a rename over the path changes the
+/// inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+struct VerifiedSource {
+    stamps: Vec<Option<FileStamp>>,
+    fingerprint: SourceFingerprint,
+}
+
+/// A change time younger than this is not remembered: a second write within
+/// the file system's timestamp granularity would leave it as it is.
+const STAMP_SETTLE_SECS: i64 = 2;
+
+/// The files a Grok fingerprint reads, `None` per absent sibling. `None`
+/// overall (always, outside macOS) means nothing can be remembered.
+fn grok_file_stamps(path: &Path) -> Option<Vec<Option<FileStamp>>> {
+    grok_fingerprint_files(path)
+        .iter()
+        .map(|file| file_stamp(file))
+        .collect()
+}
+
+fn grok_fingerprint_files(path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_path_buf()];
+    if path.file_name().and_then(|name| name.to_str()) != Some("unified.jsonl") {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        files.extend(GROK_METADATA_SIBLINGS.map(|name| parent.join(name)));
+    }
+    files
+}
+
+/// `Some(None)` for a file that does not exist.
+#[cfg(target_os = "macos")]
+fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => Some(Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
+    None
+}
+
+/// Whether unchanged stamps will keep meaning unchanged content: every change
+/// time is settled, and every file is on a local APFS volume, which keeps a
+/// real change time (FAT and network file systems need not).
+fn stamps_are_reliable(
+    path: &Path,
+    stamps: &[Option<FileStamp>],
+    now: std::time::SystemTime,
+) -> bool {
+    let Ok(now) = now.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let settled_before = now.as_secs() as i64 - STAMP_SETTLE_SECS;
+    grok_fingerprint_files(path)
+        .iter()
+        .zip(stamps)
+        .all(|(file, stamp)| {
+            stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn on_local_apfs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path` is NUL-terminated and `stats` is a writable `statfs`.
+    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: a successful `statfs` initialised it, and `f_fstypename` is
+    // NUL-terminated.
+    let stats = unsafe { stats.assume_init() };
+    let name = unsafe { std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()) };
+    stats.f_flags & libc::MNT_LOCAL as u32 != 0 && name.to_bytes() == b"apfs"
+}
+
+#[cfg(not(target_os = "macos"))]
+fn on_local_apfs(_path: &Path) -> bool {
+    false
 }
 
 fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> {
@@ -3003,7 +3148,14 @@ fn read_sample_hash_with_buf(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAMPLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> {
+    #[cfg(test)]
+    SAMPLE_READS.set(SAMPLE_READS.get() + 1);
     if size == 0 {
         return Some(Vec::new());
     }
@@ -4298,6 +4450,104 @@ mod tests {
         .unwrap();
         let updated_journal = SourceFingerprint::from_jcode_path(&session_path).unwrap();
         assert_ne!(with_journal, updated_journal);
+    }
+
+    /// A check of a Grok session with `now` moved past the settle window, and
+    /// the number of files it sampled.
+    #[cfg(target_os = "macos")]
+    fn grok_check_counting_reads(
+        updates: &Path,
+        cached: &SourceFingerprint,
+        settled_for: u64,
+    ) -> (FingerprintStatus, usize) {
+        let now = std::time::SystemTime::now() + std::time::Duration::from_secs(settled_for);
+        SAMPLE_READS.set(0);
+        let status = SourceFingerprint::check_grok_path_at(updates, Some(cached), now).unwrap();
+        (status, SAMPLE_READS.get())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_grok_verified_session_is_not_read_again() {
+        let dir = TempDir::new().unwrap();
+        let updates = dir.path().join("updates.jsonl");
+        std::fs::write(&updates, b"update-1\n").unwrap();
+        std::fs::write(dir.path().join("signals.json"), b"{}").unwrap();
+        let cached = SourceFingerprint::from_grok_path(&updates).unwrap();
+
+        // Just written: verified by reading, and not remembered.
+        for _ in 0..2 {
+            let (status, reads) = grok_check_counting_reads(&updates, &cached, 0);
+            assert_eq!((status, reads), (FingerprintStatus::Unchanged, 2));
+        }
+        // Settled: the first check reads and remembers, the next one does not.
+        let (_, reads) = grok_check_counting_reads(&updates, &cached, 10);
+        assert_eq!(reads, 2);
+        let (status, reads) = grok_check_counting_reads(&updates, &cached, 10);
+        assert_eq!((status, reads), (FingerprintStatus::Unchanged, 0));
+
+        // Another cached fingerprint for the same files is verified afresh.
+        let mut other = cached.clone();
+        other.sample_hashes[0].hash ^= 1;
+        let (status, _) = grok_check_counting_reads(&updates, &other, 10);
+        assert!(
+            matches!(status, FingerprintStatus::Changed(_)),
+            "{status:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_grok_memory_does_not_hide_a_change() {
+        let dir = TempDir::new().unwrap();
+        let updates = dir.path().join("updates.jsonl");
+        std::fs::write(&updates, b"update-1\n").unwrap();
+        let remember = || {
+            let cached = SourceFingerprint::from_grok_path(&updates).unwrap();
+            grok_check_counting_reads(&updates, &cached, 10);
+            assert_eq!(grok_check_counting_reads(&updates, &cached, 10).1, 0);
+            cached
+        };
+        let changed = |cached: &SourceFingerprint| {
+            matches!(
+                grok_check_counting_reads(&updates, cached, 10).0,
+                FingerprintStatus::Changed(_)
+            )
+        };
+        let rewrite_keeping_size_and_mtime = |bytes: &[u8]| {
+            let modified = std::fs::metadata(&updates).unwrap().modified().unwrap();
+            std::fs::write(&updates, bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&updates)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+
+        // In place, same size, mtime restored: only the change time moves.
+        let cached = remember();
+        rewrite_keeping_size_and_mtime(b"update-2\n");
+        assert!(changed(&cached), "same-size rewrite with a restored mtime");
+
+        // Renamed over, same size and mtime.
+        let cached = remember();
+        let modified = std::fs::metadata(&updates).unwrap().modified().unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"update-3\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&replacement, &updates).unwrap();
+        assert!(changed(&cached), "replaced file");
+
+        // A sibling that appears.
+        let cached = remember();
+        std::fs::write(dir.path().join("summary.json"), b"{}").unwrap();
+        assert!(changed(&cached), "new sibling");
     }
 
     #[test]
