@@ -788,12 +788,14 @@ const CLAUDE_READ_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const CLAUDE_CHECKPOINTS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
 
 /// Opens a transcript; the test seam can make it fail (`ReadFault::Open`).
-fn open_transcript(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_transcript(path: &Path) -> std::io::Result<crate::source_health::SourceFile> {
     #[cfg(test)]
     if let Some(ReadFault::Open) = read_fault_for_test(path) {
-        return Err(std::io::Error::other("injected open error"));
+        let error = std::io::Error::other("injected open error");
+        crate::source_health::note_io(&error);
+        return Err(error);
     }
-    std::fs::File::open(path)
+    crate::source_health::open(path)
 }
 
 /// Test seam: make the parse of `path` fail to open, or fail every read after
@@ -1132,7 +1134,8 @@ fn parse_claude_lines<R: BufRead>(
                 consumed_offset += read as u64;
                 ends_with_newline = raw_line.last() == Some(&b'\n');
             }
-            Err(_) => {
+            Err(error) => {
+                crate::source_health::note_io(&error);
                 // A persistent error (EIO) would never reach `Ok(0)`: keep what
                 // was parsed so far and stop. The caller must not cache it.
                 checkpoint_blocked = true;

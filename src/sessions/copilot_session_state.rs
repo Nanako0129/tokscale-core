@@ -14,7 +14,6 @@ use crate::TokenBreakdown;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -22,7 +21,7 @@ const NANO_AIU_PER_USD: f64 = 1e11;
 
 pub fn parse_copilot_session_state_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut messages = Vec::new();
-    let file = match File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return messages,
     };

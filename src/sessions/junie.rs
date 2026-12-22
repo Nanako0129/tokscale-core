@@ -20,7 +20,7 @@ const SKIP_EVENT_KINDS: &[&str] = &[
 ];
 
 pub fn parse_junie_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };

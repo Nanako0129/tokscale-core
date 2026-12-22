@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub fn parse_copilot_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };

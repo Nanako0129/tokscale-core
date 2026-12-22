@@ -53,7 +53,7 @@ pub fn parse_muse_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut workspace: Option<(String, String)> = None;
     let mut provider_metadata = Vec::new();
 
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::source_health::open(path) else {
         return Vec::new();
     };
     // `lossy_lines` keeps empty lines, so `index` is the physical line number,

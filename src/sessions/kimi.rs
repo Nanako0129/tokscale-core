@@ -210,7 +210,7 @@ fn kimi_code_dedup_key(
 
 /// Parse a Kimi Code wire.jsonl file.
 pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
@@ -281,7 +281,7 @@ pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
 
 /// Parse a Kimi CLI wire.jsonl file
 pub fn parse_kimi_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };

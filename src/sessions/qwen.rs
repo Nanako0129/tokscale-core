@@ -146,7 +146,7 @@ pub fn extract_session_id_with_fallback(path: &Path, json_session_id: Option<&st
 
 /// Parse a Qwen CLI JSONL file
 pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };

@@ -260,7 +260,7 @@ pub fn parse_cursor_file(path: &Path) -> Vec<UnifiedMessage> {
 /// the whole cache. Events with no usable `conversationId` fall back to a
 /// UTC-stable synthetic per-day id so their cost is never dropped from totals.
 pub fn parse_cursor_events_json(path: &Path) -> Vec<UnifiedMessage> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::source_health::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return vec![],
     };
@@ -359,7 +359,7 @@ pub fn parse_cursor_events_json(path: &Path) -> Vec<UnifiedMessage> {
 /// - New: Date,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost
 /// - Old: Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost,Cost to you
 fn parse_cursor_csv_file(path: &Path) -> Vec<UnifiedMessage> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::source_health::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return vec![],
     };

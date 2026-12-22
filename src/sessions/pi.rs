@@ -142,7 +142,7 @@ pub(crate) fn parse_pi_format_file(
     client: &str,
     dedup: PiDedup,
 ) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };

@@ -1786,7 +1786,7 @@ pub(crate) fn parse_codex_file_incremental(
         return parse_codex_archive(path, start_offset, state, MAX_CODEX_ARCHIVE_BYTES);
     }
 
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => {
             return ParsedCodexFile {
@@ -1847,7 +1847,7 @@ fn parse_codex_archive(
     if start_offset != 0 {
         return failed(state);
     }
-    let decoder = std::fs::File::open(path).and_then(|file| {
+    let decoder = crate::source_health::open(path).and_then(|file| {
         let mut decoder = zstd::stream::read::Decoder::new(file)?;
         decoder.window_log_max(26)?;
         Ok(decoder)

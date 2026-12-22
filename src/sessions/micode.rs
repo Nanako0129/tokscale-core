@@ -8,6 +8,7 @@ use super::{
     normalize_opencode_agent_name, normalize_workspace_key, workspace_label_from_key,
     UnifiedMessage,
 };
+use crate::source_health::NoteSqlite;
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -181,19 +182,23 @@ pub fn parse_micode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
     let mut stmt = match conn
         .prepare(modern_query)
-        .or_else(|_| conn.prepare(legacy_query))
+        .noted()
+        .or_else(|_| conn.prepare(legacy_query).noted())
     {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
 
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let data_json: String = row.get(2)?;
-        let workspace_root: Option<String> = row.get(3)?;
-        Ok((id, session_id, data_json, workspace_root))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let session_id: String = row.get(1)?;
+            let data_json: String = row.get(2)?;
+            let workspace_root: Option<String> = row.get(3)?;
+            Ok((id, session_id, data_json, workspace_root))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

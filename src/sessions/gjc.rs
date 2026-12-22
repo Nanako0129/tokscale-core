@@ -111,7 +111,7 @@ fn derive_dedup_key(
 /// Per-line parse: malformed/partial/legacy lines are skipped, never aborting
 /// the file. The `session` header and `service_tier_change` lines emit nothing.
 pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };

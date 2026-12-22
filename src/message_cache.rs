@@ -1,5 +1,6 @@
 use crate::clients::ClientId;
 use crate::sessions::codex::CodexParseState;
+use crate::source_health::{classify_io, ReadErrorClass, ReadLog};
 use crate::UnifiedMessage;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -1128,6 +1129,10 @@ pub(crate) struct CacheIdentity {
 }
 
 impl CacheIdentity {
+    pub(crate) fn namespace(self) -> &'static str {
+        self.namespace
+    }
+
     pub(crate) fn for_client(client: ClientId) -> Self {
         Self {
             namespace: client.as_str(),
@@ -2082,9 +2087,77 @@ pub(crate) struct SourceMessageCache {
     /// Dirty keys of a bounded cache that were not plain appends, so their
     /// shard is written by this save.
     urgent_keys: HashSet<CacheKey>,
+    /// The roots this scan walks. A missing source counts as deleted only
+    /// under one of them that is itself still readable.
+    scan_roots: Vec<PathBuf>,
+    /// What the scan using this cache could not read.
+    pub(crate) reads: ReadLog,
+}
+
+/// Whether a cached source was deleted, as opposed to being out of reach: an
+/// unmounted disk or a revoked permission must not drop the history only the
+/// cache still holds. A path under no known root is kept.
+fn source_is_deleted(path: &Path, roots: &[PathBuf]) -> bool {
+    let not_found = |result: std::io::Result<fs::Metadata>| {
+        result.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !not_found(fs::metadata(path)) {
+        return false;
+    }
+    let Some(root) = roots
+        .iter()
+        .filter(|root| path != root.as_path() && path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+    else {
+        return false;
+    };
+    // A link on the way that leads nowhere is a volume that is away, not a
+    // deletion.
+    let dangling = path
+        .ancestors()
+        .take_while(|ancestor| *ancestor != root.as_path())
+        .any(|ancestor| {
+            fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink())
+                && fs::metadata(ancestor).is_err()
+        });
+    !dangling && fs::read_dir(root).is_ok()
 }
 
 impl SourceMessageCache {
+    /// The roots of the scan this cache serves. Call before the first lookup:
+    /// pruning happens as each namespace is loaded.
+    pub(crate) fn set_scan_roots(&mut self, roots: Vec<PathBuf>) {
+        self.scan_roots = roots;
+    }
+
+    /// Sources of `identity` cached under `directory`, for a walk that could
+    /// not list it.
+    pub(crate) fn cached_paths_under(
+        &self,
+        identity: CacheIdentity,
+        directory: &Path,
+    ) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|key| key.namespace == identity.namespace)
+            .map(|key| key.path.to_path_buf())
+            .filter(|path| path.starts_with(directory))
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    /// The entry that stands in for a source whose read failed.
+    pub(crate) fn fallback(
+        &self,
+        identity: CacheIdentity,
+        path: &Path,
+    ) -> Option<&CachedSourceEntry> {
+        self.get(identity, path)
+            .filter(|entry| !entry.messages.is_empty())
+    }
+
     /// A lazy cache for the streaming report path: reads no shard here.
     ///
     /// Each lane calls [`Self::ensure_namespace_loaded`] before its first
@@ -2555,6 +2628,16 @@ impl SourceMessageCache {
                 warn_cache_failure_once("source message cache shard is invalid", path, &error);
                 self.rewrite_shards.insert(shard_key);
             }
+            // Its sources are parsed again, without the history the shard
+            // holds, so this scan is incomplete. The file stays as it is.
+            ShardReadStatus::Unreadable(error) => {
+                warn_cache_failure_once("source message cache shard is unreadable", path, &error);
+                self.reads.record(
+                    identity.namespace,
+                    path,
+                    classify_io(&error).unwrap_or(ReadErrorClass::Io),
+                );
+            }
         }
     }
 
@@ -2653,7 +2736,7 @@ impl SourceMessageCache {
             .entries
             .keys()
             .filter(|key| namespace.is_none_or(|namespace| key.namespace == namespace))
-            .filter(|key| !key.path.to_path_buf().exists())
+            .filter(|key| source_is_deleted(&key.path.to_path_buf(), &self.scan_roots))
             .cloned()
             .collect();
 
@@ -2694,7 +2777,9 @@ impl SourceMessageCache {
 
         // A removal also cancels the write that was owed.
         pending.forget(&root, |key, entry| match self.deleted_keys.get(key) {
-            Some(DeletionReason::Missing) => !key.path.to_path_buf().exists(),
+            Some(DeletionReason::Missing) => {
+                source_is_deleted(&key.path.to_path_buf(), &self.scan_roots)
+            }
             Some(DeletionReason::Invalidated(expected)) => entry.fingerprint == *expected,
             None => false,
         });
@@ -2820,12 +2905,25 @@ impl SourceMessageCache {
                         );
                         HashMap::new()
                     }
+                    // Writing now would drop what only this file holds. The
+                    // shard is not marked saved, so a tick's results are held
+                    // for the next try and a full refresh parses again.
+                    ShardReadStatus::Unreadable(error) => {
+                        warn_cache_failure_once(
+                            "source message cache shard is unreadable",
+                            &final_path,
+                            &error,
+                        );
+                        continue;
+                    }
                 };
 
             if let Some(deleted) = deleted_by_shard.get(&shard_key) {
                 for (key, reason) in deleted {
                     let should_remove = match reason {
-                        DeletionReason::Missing => !key.path.to_path_buf().exists(),
+                        DeletionReason::Missing => {
+                            source_is_deleted(&key.path.to_path_buf(), &self.scan_roots)
+                        }
                         DeletionReason::Invalidated(expected) => merged_entries
                             .get(key)
                             .is_some_and(|entry| entry.fingerprint == *expected),
@@ -2934,6 +3032,7 @@ impl SourceMessageCache {
         pending: &mut PendingWrites,
         unsaved: impl Fn(&CacheKey) -> bool,
     ) {
+        // Only a tick's results are held: see `keep_unsaved`.
         if self.bounded_shards.is_none() {
             return;
         }
@@ -3138,7 +3237,7 @@ pub(crate) fn retained_state_change_token(
                             }
                             empty
                         }
-                        ShardReadStatus::Missing => {
+                        ShardReadStatus::Missing | ShardReadStatus::Unreadable(_) => {
                             if let Ok(mut memo) = retained_shard_memo().lock() {
                                 memo.remove(&path);
                             }
@@ -3196,6 +3295,9 @@ enum ShardReadStatus {
     Missing,
     Stale,
     Invalid(String),
+    /// The file could not be read. It may be intact, so it is never rewritten
+    /// from what was (not) read.
+    Unreadable(std::io::Error),
     Loaded(Vec<CachedSourceEntry>),
 }
 
@@ -3336,11 +3438,11 @@ fn read_shard_with_limit_mode(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ShardReadStatus::Missing
         }
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => return ShardReadStatus::Unreadable(error),
     };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => return ShardReadStatus::Unreadable(error),
     };
     if metadata.len() > max_shard_bytes {
         return ShardReadStatus::Invalid(format!(
@@ -3355,7 +3457,15 @@ fn read_shard_with_limit_mode(
         .deserialize_from(BufReader::new(file))
     {
         Ok(envelope) => envelope,
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => {
+            return match *error {
+                // A file that ends early is truncated, which is corruption.
+                bincode::ErrorKind::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    ShardReadStatus::Unreadable(io)
+                }
+                other => ShardReadStatus::Invalid(other.to_string()),
+            };
+        }
     };
     if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
         if envelope.parser_namespace != ClientId::Claude.as_str()
@@ -6730,6 +6840,7 @@ mod tests {
             ShardReadStatus::Invalid(error) => {
                 panic!("the format-3 payload failed to decode: {error}")
             }
+            ShardReadStatus::Unreadable(error) => panic!("the shard was not read: {error}"),
         }
 
         restore_cache_env(prev_env);
@@ -7472,6 +7583,7 @@ mod tests {
         cache.insert(test_entry(identity, &path, "session-1"));
 
         std::fs::remove_file(&path).unwrap();
+        cache.set_scan_roots(vec![path.parent().unwrap().to_path_buf()]);
         cache.prune_missing_files();
 
         assert!(cache.entries.is_empty());
@@ -8858,6 +8970,7 @@ mod tests {
         std::fs::remove_file(&codex_path).unwrap();
 
         let mut lazy = SourceMessageCache::open();
+        lazy.set_scan_roots(vec![source_dir.path().to_path_buf()]);
         lazy.ensure_namespace_loaded(cursor);
         lazy.save_if_dirty();
 
@@ -9440,7 +9553,10 @@ mod tests {
             std::fs::remove_file(&fixture.source).unwrap();
 
             // The full load prunes the missing source.
-            fixture.full().save_if_dirty();
+            let mut full = SourceMessageCache::open_from_root(Some(&fixture.root));
+            full.set_scan_roots(vec![fixture.source.parent().unwrap().to_path_buf()]);
+            full.ensure_namespace_loaded(claude());
+            full.save_if_dirty();
             assert!(fixture.on_disk().is_empty());
             assert!(!pending_writes().roots.contains_key(&fixture.root));
         }

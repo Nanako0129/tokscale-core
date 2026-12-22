@@ -25,7 +25,7 @@ pub fn parse_antigravity_file(path: &Path) -> Vec<UnifiedMessage> {
 pub fn parse_antigravity_file_partitioned(
     path: &Path,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>) {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::source_health::read_to_string(path) {
         Ok(content) => content,
         Err(_) => return (Vec::new(), Vec::new()),
     };

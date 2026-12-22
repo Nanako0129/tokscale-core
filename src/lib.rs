@@ -13,11 +13,14 @@ mod parser;
 pub mod paths;
 pub mod pricing;
 mod provider_identity;
+#[cfg(all(test, unix))]
+mod read_failure_tests;
 pub mod remote_report;
 pub mod scanner;
 pub mod sessionize;
 pub mod sessions;
 mod source_context;
+mod source_health;
 
 pub use aggregator::*;
 pub use clients::{ClientCounts, ClientDef, ClientId, PathRoot};
@@ -44,6 +47,7 @@ pub use source_context::{
     RemoteSourceContextError, RemoteSourceContextV1, RemoteSourceFingerprintV1,
     RemoteSourceScopeTokenV1, ResolvedLocalSourceContext, SourceContextUnavailable,
 };
+pub use source_health::{IncompleteRead, ReadErrorClass, ScanHealth};
 
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1011,6 +1015,95 @@ fn build_codex_cache_entry(
     ))
 }
 
+/// Records what discovery could not read, and on a full scan puts back the
+/// sources the cache holds there, so their lanes meet the same failure and
+/// serve the entry instead of nothing.
+fn restore_unreachable_sources(
+    scan_result: &mut scanner::ScanResult,
+    source_cache: &mut message_cache::SourceMessageCache,
+    full_scan: bool,
+) {
+    for failure in std::mem::take(&mut scan_result.read_failures) {
+        source_cache
+            .reads
+            .record(failure.client.as_str(), &failure.path, failure.error);
+        if !full_scan {
+            continue;
+        }
+        let identity = message_cache::CacheIdentity::for_client(failure.client);
+        source_cache.ensure_namespace_loaded(identity);
+        for path in source_cache.cached_paths_under(identity, &failure.path) {
+            let list = if failure.would_list(&path) {
+                if failure.client == ClientId::Copilot
+                    && path.starts_with(&failure.path)
+                    && failure.path.ends_with("session-state")
+                {
+                    &mut scan_result.copilot_session_state_files
+                } else {
+                    scan_result.get_mut(failure.client)
+                }
+            } else if path == failure.path {
+                // A database that could not be looked at.
+                let single = match failure.client {
+                    ClientId::OpenCode => {
+                        if !scan_result.opencode_dbs.contains(&path) {
+                            scan_result.opencode_dbs.push(path);
+                        }
+                        continue;
+                    }
+                    ClientId::Copilot => &mut scan_result.copilot_desktop_db,
+                    ClientId::Zed => &mut scan_result.zed_db,
+                    ClientId::Zcode => &mut scan_result.zcode_db,
+                    _ => continue,
+                };
+                single.get_or_insert(path);
+                continue;
+            } else {
+                continue;
+            };
+            if !list.contains(&path) {
+                list.push(path);
+            }
+        }
+    }
+}
+
+/// The result of parsing a source that missed the cache. A failed read is
+/// recorded and the cached entry stands in; without one, what was read is used.
+/// The flag says whether the result may be written to the cache.
+fn settle_parse(
+    source_cache: &message_cache::SourceMessageCache,
+    date_cache: &mut LocalDateCache<chrono::Local>,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+    parsed: (Vec<UnifiedMessage>, Option<source_health::ReadErrorClass>),
+) -> (Vec<UnifiedMessage>, bool) {
+    let (messages, Some(error)) = parsed else {
+        return (parsed.0, true);
+    };
+    source_cache.reads.record(identity.namespace(), path, error);
+    let Some(cached) = source_cache.fallback(identity, path) else {
+        return (messages, false);
+    };
+    let mut messages = cached.messages.clone();
+    for message in &mut messages {
+        date_cache.refresh_date(message);
+    }
+    (messages, false)
+}
+
+/// The time Codex messages without their own are dated by: the file's, or what
+/// the cache saw last when the file cannot be looked at.
+fn codex_fallback_timestamp(path: &Path, source_cache: &message_cache::SourceMessageCache) -> i64 {
+    sessions::utils::file_modified_timestamp_ms_opt(path)
+        .or_else(|| {
+            let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+            let cached = source_cache.fallback(identity, path)?;
+            i64::try_from(cached.fingerprint.modified_ns / 1_000_000).ok()
+        })
+        .unwrap_or_else(|| sessions::utils::file_modified_timestamp_ms(path))
+}
+
 fn parse_full_codex_raw_source(path: &Path) -> CodexRawCacheOutcome {
     let parsed = sessions::codex::parse_codex_file_incremental(
         path,
@@ -1046,6 +1139,23 @@ fn parse_full_codex_raw_source(path: &Path) -> CodexRawCacheOutcome {
 }
 
 fn load_or_parse_codex_raw_source(
+    path: &Path,
+    source_cache: &message_cache::SourceMessageCache,
+) -> CodexRawCacheOutcome {
+    let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+    let (mut outcome, error) = source_health::watch(|| read_codex_raw_source(path, source_cache));
+    if let Some(error) = error.filter(|_| outcome.cache_entry.is_none()) {
+        source_cache.reads.record(identity.namespace(), path, error);
+        outcome.invalidate_cache = false;
+        if let Some(cached) = source_cache.fallback(identity, path) {
+            outcome.messages = cached.messages.clone();
+            outcome.fallback_timestamp_indices = cached.fallback_timestamp_indices.clone();
+        }
+    }
+    outcome
+}
+
+fn read_codex_raw_source(
     path: &Path,
     source_cache: &message_cache::SourceMessageCache,
 ) -> CodexRawCacheOutcome {
@@ -1182,6 +1292,25 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     scanner_settings: &scanner::ScannerSettings,
     modified_after: Option<u64>,
 ) -> Vec<UnifiedMessage> {
+    parse_all_messages_with_health(
+        home_dir,
+        clients,
+        pricing,
+        use_env_roots,
+        scanner_settings,
+        modified_after,
+    )
+    .0
+}
+
+fn parse_all_messages_with_health(
+    home_dir: &str,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    use_env_roots: bool,
+    scanner_settings: &scanner::ScannerSettings,
+    modified_after: Option<u64>,
+) -> (Vec<UnifiedMessage>, ScanHealth) {
     #[derive(Debug)]
     struct CachedParseOutcome {
         messages: Vec<UnifiedMessage>,
@@ -1293,10 +1422,26 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         ) -> Option<message_cache::FingerprintStatus>,
     {
         let cached = source_cache.get(identity, path);
+        // Records a failed read, and serves the cached entry in its place.
+        let stand_in = |error: source_health::ReadErrorClass| -> Option<CachedParseOutcome> {
+            source_cache.reads.record(identity.namespace(), path, error);
+            source_cache
+                .fallback(identity, path)
+                .map(|cached| CachedParseOutcome {
+                    messages: cached_messages(cached, pricing),
+                    cache_entry: None,
+                    invalidate_cache: false,
+                    retained_keys: cached.retained_keys.clone(),
+                })
+        };
         let Some(fingerprint_status) =
             fingerprint_from_path(path, cached.map(|entry| &entry.fingerprint))
         else {
-            let mut messages = parse(path).messages;
+            let (parsed, error) = source_health::watch(|| parse(path));
+            if let Some(outcome) = error.and_then(stand_in) {
+                return outcome;
+            }
+            let mut messages = parsed.messages;
             apply_pricing_to_messages(&mut messages, pricing);
             return CachedParseOutcome {
                 messages,
@@ -1341,15 +1486,24 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         // `resume` only sees a fingerprint that changed under a cached entry,
         // and whatever it returns goes through the same retention merge and
         // entry rebuild as a full parse.
-        let resumed = match (resume, cached) {
+        let (resumed, resume_error) = source_health::watch(|| match (resume, cached) {
             (Some(resume), Some(entry)) => resume(path, entry, &fingerprint),
             _ => None,
+        });
+        let (parsed, error) = match resumed {
+            Some(parsed) => (parsed, resume_error),
+            None => source_health::watch(|| parse(path)),
         };
+        if let Some(outcome) = error.and_then(stand_in) {
+            return outcome;
+        }
         let SourceParse {
             mut messages,
             cacheable,
             claude_checkpoint,
-        } = resumed.unwrap_or_else(|| parse(path));
+        } = parsed;
+        // Without an entry to stand in, a partial read is used but never kept.
+        let cacheable = cacheable && error.is_none();
         // A changed fingerprint can mean that a client rewrote a transcript
         // and dropped messages it had already published, not only that new
         // content appeared. Retain only cacheable, keyed messages for the
@@ -1391,7 +1545,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         CachedParseOutcome {
             messages,
             cache_entry,
-            invalidate_cache: !cacheable,
+            invalidate_cache: !cacheable && error.is_none(),
             retained_keys,
         }
     }
@@ -1512,7 +1666,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
             pricing,
             is_headless_path(path, headless_roots),
             &raw.fallback_timestamp_indices,
-            sessions::utils::file_modified_timestamp_ms(path),
+            codex_fallback_timestamp(path, source_cache),
         );
         CachedParseOutcome {
             messages,
@@ -1546,7 +1700,13 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     } else {
         message_cache::SourceMessageCache::load()
     };
+    source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
     source_cache.prune_missing_files();
+    restore_unreachable_sources(
+        &mut scan_result,
+        &mut source_cache,
+        modified_after.is_none(),
+    );
     let mut all_messages: Vec<UnifiedMessage> = Vec::new();
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
@@ -2426,7 +2586,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         .get(ClientId::Gjc)
         .par_iter()
         .flat_map(|path| {
-            sessions::gjc::parse_gjc_file(path)
+            source_cache
+                .reads
+                .watch(ClientId::Gjc.as_str(), path, || {
+                    sessions::gjc::parse_gjc_file(path)
+                })
+                .0
                 .into_iter()
                 .map(|mut msg| {
                     apply_pricing_if_available(&mut msg, pricing);
@@ -2498,7 +2663,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     // Kilo CLI: SQLite database
     if let Some(db_path) = &scan_result.kilo_db {
-        let kilo_messages: Vec<UnifiedMessage> = sessions::kilo::parse_kilo_sqlite(db_path)
+        let kilo_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Kilo.as_str(), db_path, || {
+                sessions::kilo::parse_kilo_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2510,7 +2680,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     let mut hermes_seen: HashSet<String> = HashSet::new();
     for db_path in scan_result.hermes_db_paths() {
-        let hermes_messages = parse_hermes_sqlite_with_pricing(&db_path, pricing);
+        let hermes_messages = source_cache
+            .reads
+            .watch(ClientId::Hermes.as_str(), &db_path, || {
+                parse_hermes_sqlite_with_pricing(&db_path, pricing)
+            })
+            .0;
         all_messages.extend(
             hermes_messages
                 .into_iter()
@@ -2519,7 +2694,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     }
 
     if let Some(db_path) = &scan_result.goose_db {
-        let goose_messages: Vec<UnifiedMessage> = sessions::goose::parse_goose_sqlite(db_path)
+        let goose_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Goose.as_str(), db_path, || {
+                sessions::goose::parse_goose_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2591,7 +2771,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     all_messages.extend(kiro_messages);
 
     if let Some(db_path) = &scan_result.kiro_db {
-        let kiro_db_messages: Vec<UnifiedMessage> = sessions::kiro::parse_kiro_sqlite(db_path)
+        let kiro_db_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Kiro.as_str(), db_path, || {
+                sessions::kiro::parse_kiro_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2602,27 +2787,41 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     }
 
     for source in &scan_result.crush_dbs {
-        let crush_messages: Vec<UnifiedMessage> =
-            sessions::crush::parse_crush_sqlite(&source.db_path)
-                .into_iter()
-                .map(|mut msg| {
-                    msg.set_workspace(source.workspace_key.clone(), source.workspace_label.clone());
-                    apply_pricing_if_available(&mut msg, pricing);
-                    msg
-                })
-                .collect();
+        let crush_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Crush.as_str(), &source.db_path, || {
+                sessions::crush::parse_crush_sqlite(&source.db_path)
+            })
+            .0
+            .into_iter()
+            .map(|mut msg| {
+                msg.set_workspace(source.workspace_key.clone(), source.workspace_label.clone());
+                apply_pricing_if_available(&mut msg, pricing);
+                msg
+            })
+            .collect();
         all_messages.extend(crush_messages);
     }
 
-    for_each_antigravity_family_message(&scan_result, pricing, |_, message| {
-        all_messages.push(message)
-    });
+    for_each_antigravity_family_message(
+        &scan_result,
+        &source_cache.reads,
+        pricing,
+        |_, message| all_messages.push(message),
+    );
 
     // Trae API dump uses exact dollar_float totals, so pricing lookup is not needed.
     let trae_messages: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Trae)
         .par_iter()
-        .flat_map(|path| sessions::trae::parse_trae_file("trae", path))
+        .flat_map(|path| {
+            source_cache
+                .reads
+                .watch(ClientId::Trae.as_str(), path, || {
+                    sessions::trae::parse_trae_file("trae", path)
+                })
+                .0
+        })
         .collect();
     let deduped_trae_messages = dedupe_latest_trae_messages(trae_messages);
     all_messages.extend(deduped_trae_messages);
@@ -2664,7 +2863,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     source_cache.save_if_dirty();
 
-    all_messages
+    (all_messages, source_cache.reads.health())
 }
 
 fn dedupe_latest_trae_messages(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
@@ -3119,6 +3318,7 @@ impl AntigravityFamilyGate {
 /// scanned from, to `visit`, before any client or date filter.
 fn for_each_antigravity_family_message(
     scan_result: &scanner::ScanResult,
+    reads: &source_health::ReadLog,
     pricing: Option<&pricing::PricingService>,
     mut visit: impl FnMut(ClientId, UnifiedMessage),
 ) {
@@ -3155,7 +3355,7 @@ fn for_each_antigravity_family_message(
             .map(|path| {
                 // Pricing does not depend on the gate, so it stays parallel;
                 // only the gate runs in order.
-                let mut messages = parse(path);
+                let (mut messages, _) = reads.watch(client.as_str(), path, || parse(path));
                 for message in &mut messages {
                     apply_pricing_if_available(message, pricing);
                 }
@@ -4317,20 +4517,30 @@ fn claude_stage_a(
     }
     // Only a fingerprint that changed under a cached entry can be a grown
     // transcript; an unchanged one with no messages has nothing to continue.
-    let resumed = match (changed, &fingerprint, cached) {
+    let (resumed, resume_error) = source_health::watch(|| match (changed, &fingerprint, cached) {
         (true, Some(fingerprint), Some(entry)) => {
             resume_claude_source(path, entry, fingerprint, claude_home, source_cache)
         }
         _ => None,
-    };
-    let parsed = resumed.unwrap_or_else(|| {
-        sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
     });
+    let (parsed, error) = match resumed {
+        Some(parsed) => (parsed, resume_error),
+        None => source_health::watch(|| {
+            sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
+        }),
+    };
+    if let Some(error) = error {
+        source_cache.reads.record(identity.namespace(), path, error);
+        // Stage B replays the entry exactly as for an unchanged transcript.
+        if source_cache.fallback(identity, path).is_some() {
+            return ClaudeStageA::Hit;
+        }
+    }
     ClaudeStageA::Miss {
         messages: parsed.messages,
         fingerprint,
         checkpoint: parsed.checkpoint.map(Box::new),
-        cacheable: !parsed.read_failed,
+        cacheable: !parsed.read_failed && error.is_none(),
     }
 }
 
@@ -4481,6 +4691,27 @@ enum CodexStageA {
 /// arm still clones the cached prefix (`cached.messages.clone()`) — accepted,
 /// bounded by `PARSE_BATCH_SIZE` and the RSS ceiling, same as upstream.
 fn codex_stage_a(path: &Path, source_cache: &message_cache::SourceMessageCache) -> CodexStageA {
+    let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+    let (outcome, error) = source_health::watch(|| read_codex_stage_a(path, source_cache));
+    match outcome {
+        CodexStageA::Parsed(mut raw) if error.is_some() && raw.cache_entry.is_none() => {
+            if let Some(error) = error {
+                source_cache.reads.record(identity.namespace(), path, error);
+            }
+            if source_cache.fallback(identity, path).is_some() {
+                return CodexStageA::Hit;
+            }
+            raw.invalidate_cache = false;
+            CodexStageA::Parsed(raw)
+        }
+        outcome => outcome,
+    }
+}
+
+fn read_codex_stage_a(
+    path: &Path,
+    source_cache: &message_cache::SourceMessageCache,
+) -> CodexStageA {
     let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
     let Some(cached) = source_cache.get(identity, path) else {
         return CodexStageA::Parsed(Box::new(parse_full_codex_raw_source(path)));
@@ -4929,7 +5160,7 @@ fn scan_messages_streaming_with_context<F, S>(
     modified_after: Option<u64>,
     filter: &F,
     sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
+) -> Result<ScanHealth, SourceContextUnavailable>
 where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
@@ -4953,7 +5184,7 @@ fn scan_messages_streaming_with_context_and_policy<F, S>(
     policy: StreamingScanPolicy<'_>,
     filter: &F,
     sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
+) -> Result<ScanHealth, SourceContextUnavailable>
 where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
@@ -4981,7 +5212,8 @@ fn scan_messages_streaming<F, S>(
     scanner_settings: &scanner::ScannerSettings,
     filter: &F,
     sink: &mut S,
-) where
+) -> ScanHealth
+where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
 {
@@ -4994,7 +5226,7 @@ fn scan_messages_streaming<F, S>(
         StreamingScanPolicy::full(),
         filter,
         sink,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5007,7 +5239,8 @@ fn scan_messages_streaming_with_policy<F, S>(
     policy: StreamingScanPolicy<'_>,
     filter: &F,
     sink: &mut S,
-) where
+) -> ScanHealth
+where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
 {
@@ -5124,16 +5357,13 @@ fn run_simple_lane(
         }
     }
     // Par-parse all cache-miss files, then sequential writeback + emit.
-    let parsed_misses: Vec<(
-        &PathBuf,
-        Option<message_cache::SourceFingerprint>,
-        Vec<UnifiedMessage>,
-    )> = miss_paths
+    let parsed_misses: Vec<_> = miss_paths
         .par_iter()
-        .map(|(path, fp)| (*path, fp.clone(), parse_fn(path)))
+        .map(|(path, fp)| (*path, fp.clone(), source_health::watch(|| parse_fn(path))))
         .collect();
-    for (path, fp, msgs) in parsed_misses {
-        if !msgs.is_empty() {
+    for (path, fp, parsed) in parsed_misses {
+        let (msgs, store) = settle_parse(source_cache, date_cache, identity, path, parsed);
+        if store && !msgs.is_empty() {
             if let Some(fp) = fp {
                 let entry = message_cache::CachedSourceEntry::new(
                     identity,
@@ -5203,7 +5433,7 @@ fn scan_messages_streaming_inner(
     policy: StreamingScanPolicy<'_>,
     filter: &dyn Fn(&UnifiedMessage) -> bool,
     sink: &mut dyn FnMut(&UnifiedMessage),
-) -> Result<(), SourceContextUnavailable> {
+) -> Result<ScanHealth, SourceContextUnavailable> {
     #[cfg(test)]
     record_local_scan_walk();
     let scan_result = if let Some(context) = context {
@@ -5242,7 +5472,7 @@ fn scan_messages_streaming_from_scan_result(
     policy: StreamingScanPolicy<'_>,
     filter: &dyn Fn(&UnifiedMessage) -> bool,
     sink: &mut dyn FnMut(&UnifiedMessage),
-) -> Result<(), SourceContextUnavailable> {
+) -> Result<ScanHealth, SourceContextUnavailable> {
     if let Some(threshold_ms) = modified_after {
         prune_scan_result_by_mtime(&mut scan_result, threshold_ms);
     }
@@ -5278,6 +5508,13 @@ fn scan_messages_streaming_from_scan_result(
         message_cache::SourceMessageCache::open()
     };
 
+    source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
+    restore_unreachable_sources(
+        &mut scan_result,
+        &mut source_cache,
+        modified_after.is_none(),
+    );
+
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
     let requested: HashSet<&str> = clients.iter().map(String::as_str).collect();
@@ -5308,12 +5545,24 @@ fn scan_messages_streaming_from_scan_result(
     let mut opencode_identity_groups: Vec<_> = scan_result
         .get(ClientId::OpenCode)
         .par_iter()
-        .filter_map(|path| sessions::opencode::parse_opencode_file(path))
+        .filter_map(|path| {
+            source_cache
+                .reads
+                .watch(ClientId::OpenCode.as_str(), path, || {
+                    sessions::opencode::parse_opencode_file(path)
+                })
+                .0
+        })
         .map(|message| opencode_identity_group(&message))
         .collect();
     let mut opencode_sqlite_messages: Vec<UnifiedMessage> = Vec::new();
     for db_path in &scan_result.opencode_dbs {
-        let rows = parse_opencode_sqlite_for_streaming(db_path);
+        let rows = source_cache
+            .reads
+            .watch(ClientId::OpenCode.as_str(), db_path, || {
+                parse_opencode_sqlite_for_streaming(db_path)
+            })
+            .0;
         opencode_identity_groups.extend(rows.iter().map(opencode_identity_group));
         opencode_sqlite_messages.extend(rows);
     }
@@ -5339,7 +5588,13 @@ fn scan_messages_streaming_from_scan_result(
     let selection_ignores_filter =
         context.is_some_and(ResolvedLocalSourceContext::selection_ignores_report_filter);
     for path in scan_result.get(ClientId::OpenCode) {
-        if let Some(mut message) = sessions::opencode::parse_opencode_file(path) {
+        let parsed = source_cache
+            .reads
+            .watch(ClientId::OpenCode.as_str(), path, || {
+                sessions::opencode::parse_opencode_file(path)
+            })
+            .0;
+        if let Some(mut message) = parsed {
             pricing_cache.apply_pricing_if_available(&mut message);
             let will_emit = passes_client(&message)
                 && policy.keeps_timestamp(message.timestamp)
@@ -5429,6 +5684,8 @@ fn scan_messages_streaming_from_scan_result(
                 let outcome = claude_stage_a(path, lane_cache, &claude_home);
                 let built = match &outcome {
                     _ if !hold || !holdable.may_hold(path) => None,
+                    // The cached entry stood in for a file that was not read.
+                    _ if lane_cache.reads.has(claude_identity.namespace(), path) => None,
                     ClaudeStageA::Hit => lane_cache.get(claude_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,
@@ -5641,7 +5898,9 @@ fn scan_messages_streaming_from_scan_result(
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
     lane_cache.release_clean_namespace(claude_identity);
-    drop(claude_cache);
+    if let Some(cache) = claude_cache {
+        source_cache.reads.absorb(cache.reads);
+    }
     for (key, mut m) in deferred_retained {
         if !passes_client(&m) {
             continue;
@@ -5704,6 +5963,7 @@ fn scan_messages_streaming_from_scan_result(
                 let outcome = codex_stage_a(path, lane_cache);
                 let built = match &outcome {
                     _ if !hold => None,
+                    _ if lane_cache.reads.has(codex_identity.namespace(), path) => None,
                     CodexStageA::Hit => lane_cache.get(codex_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,
@@ -5750,7 +6010,7 @@ fn scan_messages_streaming_from_scan_result(
             let raw = match outcome {
                 CodexStageA::Hit => {
                     let is_headless = is_headless_path(path, &headless_roots);
-                    let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
+                    let fallback_timestamp = codex_fallback_timestamp(path, lane_cache);
                     if let Some(cached) = take_clean_if_last_use(
                         lane_cache,
                         codex_identity,
@@ -5876,7 +6136,9 @@ fn scan_messages_streaming_from_scan_result(
     }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
     lane_cache.release_clean_namespace(codex_identity);
-    drop(codex_cache);
+    if let Some(cache) = codex_cache {
+        source_cache.reads.absorb(cache.reads);
+    }
 
     // ---- Simple file-backed lanes (per-lane dedup set, cache-aware) ----
     // Cache hit  → iterate cached.messages by reference (one clone per message),
@@ -5992,17 +6254,22 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
 
-            let parsed_misses: Vec<(
-                usize,
-                &PathBuf,
-                Option<message_cache::SourceFingerprint>,
-                Vec<UnifiedMessage>,
-            )> = miss_paths
+            let parsed_misses: Vec<_> = miss_paths
                 .par_iter()
-                .map(|(index, path, fp)| (*index, *path, fp.clone(), parse(path)))
+                .map(|(index, path, fp)| {
+                    let parsed = source_health::watch(|| parse(path));
+                    (*index, *path, fp.clone(), parsed)
+                })
                 .collect();
-            for (index, path, fingerprint, messages) in parsed_misses {
-                if !messages.is_empty() {
+            for (index, path, fingerprint, parsed) in parsed_misses {
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    copilot_identity,
+                    path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fingerprint {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             copilot_identity,
@@ -6054,8 +6321,17 @@ fn scan_messages_streaming_from_scan_result(
                     }
                     Err(fingerprint) => {
                         let _ = can_take_clean_for_path(&mut copilot_duplicates, db_path);
-                        let messages = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
-                        if !messages.is_empty() {
+                        let parsed = source_health::watch(|| {
+                            sessions::copilot_desktop::parse_copilot_desktop_db(db_path)
+                        });
+                        let (messages, store) = settle_parse(
+                            &source_cache,
+                            &mut date_cache,
+                            copilot_identity,
+                            db_path,
+                            parsed,
+                        );
+                        if store && !messages.is_empty() {
                             if let Some(fingerprint) = fingerprint {
                                 source_cache.insert(message_cache::CachedSourceEntry::new(
                                     copilot_identity,
@@ -6209,24 +6485,17 @@ fn scan_messages_streaming_from_scan_result(
             }
         }
 
-        let parsed_misses: Vec<(
-            usize,
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            Vec<UnifiedMessage>,
-        )> = miss_paths
+        let parsed_misses: Vec<_> = miss_paths
             .par_iter()
             .map(|(index, path, fp)| {
-                (
-                    *index,
-                    *path,
-                    fp.clone(),
-                    sessions::grok::parse_grok_file(path),
-                )
+                let parsed = source_health::watch(|| sessions::grok::parse_grok_file(path));
+                (*index, *path, fp.clone(), parsed)
             })
             .collect();
-        for (index, path, fingerprint, messages) in parsed_misses {
-            if !messages.is_empty() {
+        for (index, path, fingerprint, parsed) in parsed_misses {
+            let (messages, store) =
+                settle_parse(&source_cache, &mut date_cache, grok_identity, path, parsed);
+            if store && !messages.is_empty() {
                 if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
                         grok_identity,
@@ -6350,24 +6619,17 @@ fn scan_messages_streaming_from_scan_result(
             }
         }
 
-        let parsed_misses: Vec<(
-            usize,
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            Vec<UnifiedMessage>,
-        )> = miss_paths
+        let parsed_misses: Vec<_> = miss_paths
             .par_iter()
             .map(|(index, path, fp)| {
-                (
-                    *index,
-                    *path,
-                    fp.clone(),
-                    sessions::kiro::parse_kiro_file(path),
-                )
+                let parsed = source_health::watch(|| sessions::kiro::parse_kiro_file(path));
+                (*index, *path, fp.clone(), parsed)
             })
             .collect();
-        for (index, path, fingerprint, messages) in parsed_misses {
-            if !messages.is_empty() {
+        for (index, path, fingerprint, parsed) in parsed_misses {
+            let (messages, store) =
+                settle_parse(&source_cache, &mut date_cache, kiro_identity, path, parsed);
+            if store && !messages.is_empty() {
                 if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
                         kiro_identity,
@@ -6378,7 +6640,7 @@ fn scan_messages_streaming_from_scan_result(
                         None,
                     ));
                 }
-            } else {
+            } else if store {
                 // A changed source that now parses empty must not keep replaying
                 // a stale non-empty entry through a later same-fingerprint hit.
                 source_cache.remove(kiro_identity, path);
@@ -6503,22 +6765,26 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
         }
-        let gemini_parsed: Vec<(
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            sessions::gemini::GeminiParseResult,
-        )> = gemini_miss_paths
+        let gemini_parsed: Vec<_> = gemini_miss_paths
             .par_iter()
             .map(|(path, fp)| {
-                (
-                    *path,
-                    fp.clone(),
-                    sessions::gemini::parse_gemini_file_with_cache_status(path),
-                )
+                let parsed = source_health::watch(|| {
+                    sessions::gemini::parse_gemini_file_with_cache_status(path)
+                });
+                (*path, fp.clone(), parsed)
             })
             .collect();
-        for (path, fp, parsed) in gemini_parsed {
-            if parsed.cacheable && !parsed.messages.is_empty() {
+        for (path, fp, (mut parsed, error)) in gemini_parsed {
+            if error.is_some() {
+                let (messages, _) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    gemini_identity,
+                    path,
+                    (std::mem::take(&mut parsed.messages), error),
+                );
+                parsed.messages = messages;
+            } else if parsed.cacheable && !parsed.messages.is_empty() {
                 if let Some(fp) = fp {
                     let entry = message_cache::CachedSourceEntry::new(
                         gemini_identity,
@@ -6560,7 +6826,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Kilo SQLite ----
     if let Some(db_path) = &scan_result.kilo_db {
-        for mut m in sessions::kilo::parse_kilo_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Kilo.as_str(), db_path, || {
+                sessions::kilo::parse_kilo_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6578,7 +6850,13 @@ fn scan_messages_streaming_from_scan_result(
     {
         let mut hermes_seen: HashSet<String> = HashSet::new();
         for db_path in scan_result.hermes_db_paths() {
-            for mut m in sessions::hermes::parse_hermes_sqlite(&db_path) {
+            for mut m in source_cache
+                .reads
+                .watch(ClientId::Hermes.as_str(), &db_path, || {
+                    sessions::hermes::parse_hermes_sqlite(&db_path)
+                })
+                .0
+            {
                 if !passes_client(&m) {
                     continue;
                 }
@@ -6604,7 +6882,7 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Antigravity family: IDE cache -> CLI -> extension, rule (b) ----
     // IDE first: an earlier source's copy is the one that survives.
-    for_each_antigravity_family_message(&scan_result, pricing, |_, m| {
+    for_each_antigravity_family_message(&scan_result, &source_cache.reads, pricing, |_, m| {
         if passes_client(&m)
             && policy.keeps_timestamp(m.timestamp)
             && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&m.date))
@@ -6620,7 +6898,13 @@ fn scan_messages_streaming_from_scan_result(
     {
         let mut gjc_seen: HashSet<String> = HashSet::new();
         for path in scan_result.get(ClientId::Gjc) {
-            for mut m in sessions::gjc::parse_gjc_file(path) {
+            for mut m in source_cache
+                .reads
+                .watch(ClientId::Gjc.as_str(), path, || {
+                    sessions::gjc::parse_gjc_file(path)
+                })
+                .0
+            {
                 if !passes_client(&m) {
                     continue;
                 }
@@ -6644,7 +6928,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Goose SQLite ----
     if let Some(db_path) = &scan_result.goose_db {
-        for mut m in sessions::goose::parse_goose_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Goose.as_str(), db_path, || {
+                sessions::goose::parse_goose_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6723,8 +7013,15 @@ fn scan_messages_streaming_from_scan_result(
             }
             Err(fp) => {
                 let _ = can_take_clean_for_path(&mut zed_duplicates, db_path);
-                let messages = sessions::zed::parse_zed_sqlite(db_path);
-                if !messages.is_empty() {
+                let parsed = source_health::watch(|| sessions::zed::parse_zed_sqlite(db_path));
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    zed_identity,
+                    db_path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fp {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             zed_identity,
@@ -6757,7 +7054,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Kiro SQLite ----
     if let Some(db_path) = &scan_result.kiro_db {
-        for mut m in sessions::kiro::parse_kiro_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Kiro.as_str(), db_path, || {
+                sessions::kiro::parse_kiro_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6773,7 +7076,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Crush SQLite ----
     for source in &scan_result.crush_dbs {
-        for mut m in sessions::crush::parse_crush_sqlite(&source.db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Crush.as_str(), &source.db_path, || {
+                sessions::crush::parse_crush_sqlite(&source.db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6793,7 +7102,14 @@ fn scan_messages_streaming_from_scan_result(
         let trae_raw: Vec<UnifiedMessage> = scan_result
             .get(ClientId::Trae)
             .par_iter()
-            .flat_map(|path| sessions::trae::parse_trae_file("trae", path))
+            .flat_map(|path| {
+                source_cache
+                    .reads
+                    .watch(ClientId::Trae.as_str(), path, || {
+                        sessions::trae::parse_trae_file("trae", path)
+                    })
+                    .0
+            })
             .collect();
         for m in trae_raw {
             let entry = trae_latest.entry(m.session_id.clone());
@@ -6888,8 +7204,16 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
             Err(fp) => {
-                let messages = sessions::synthetic::parse_octofriend_sqlite(db_path);
-                if !messages.is_empty() {
+                let parsed =
+                    source_health::watch(|| sessions::synthetic::parse_octofriend_sqlite(db_path));
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    synthetic_identity,
+                    db_path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fp {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             synthetic_identity,
@@ -6949,7 +7273,7 @@ fn scan_messages_streaming_from_scan_result(
             }
         }
     }
-    Ok(())
+    Ok(source_cache.reads.health())
 }
 
 #[derive(Debug, Default)]
@@ -7023,7 +7347,9 @@ async fn generate_graph_with_loaded_pricing(
     pricing: Option<&pricing::PricingService>,
     pricing_mode: GraphPricingMode,
 ) -> Result<GraphResultWithContract, String> {
-    generate_graph_with_loaded_pricing_inner(None, options, pricing, pricing_mode).await
+    generate_graph_with_loaded_pricing_inner(None, options, pricing, pricing_mode)
+        .await
+        .map(|(report, _)| report)
 }
 
 async fn generate_graph_with_loaded_pricing_inner(
@@ -7031,7 +7357,7 @@ async fn generate_graph_with_loaded_pricing_inner(
     options: ReportOptions,
     pricing: Option<&pricing::PricingService>,
     pricing_mode: GraphPricingMode,
-) -> Result<GraphResultWithContract, String> {
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     let start = Instant::now();
 
     let home_dir = context
@@ -7081,7 +7407,7 @@ async fn generate_graph_with_loaded_pricing_inner(
         since_s.as_deref(),
         until_s.as_deref(),
     );
-    if let Some(context) = context {
+    let health = if let Some(context) = context {
         scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
@@ -7091,7 +7417,7 @@ async fn generate_graph_with_loaded_pricing_inner(
             &msg_filter,
             &mut fold,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
     } else {
         scan_messages_streaming_with_policy(
             &home_dir,
@@ -7102,8 +7428,8 @@ async fn generate_graph_with_loaded_pricing_inner(
             policy,
             &msg_filter,
             &mut fold,
-        );
-    }
+        )
+    };
 
     let contract = GraphMetaContract {
         pricing_mode,
@@ -7126,10 +7452,11 @@ async fn generate_graph_with_loaded_pricing_inner(
         }
     }
 
-    Ok(GraphResultWithContract {
+    let report = GraphResultWithContract {
         graph: result,
         contract,
-    })
+    };
+    Ok((report, health))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -7212,6 +7539,27 @@ pub async fn generate_local_graph_report(options: ReportOptions) -> Result<Graph
         .into_graph())
 }
 
+/// [`generate_local_graph_report`], with what the scan could not read. A graph
+/// whose [`ScanHealth::is_complete`] is false skipped, truncated or served from
+/// cache at least one source, so it must not be kept under the current
+/// [`local_source_change_token`].
+pub async fn generate_local_graph_report_with_health(
+    options: ReportOptions,
+) -> Result<(GraphResult, ScanHealth), String> {
+    let pricing = resolve_graph_pricing(GraphPricingMode::BestEffort, || async {
+        Ok(load_pricing_for_local_parse().await)
+    })
+    .await?;
+    let (report, health) = generate_graph_with_loaded_pricing_inner(
+        None,
+        options,
+        pricing.as_deref(),
+        GraphPricingMode::BestEffort,
+    )
+    .await?;
+    Ok((report.into_graph(), health))
+}
+
 /// Best-effort local graph with its immutable per-call pricing contract.
 pub async fn generate_local_graph_report_with_contract(
     options: ReportOptions,
@@ -7239,6 +7587,7 @@ pub async fn generate_local_graph_report_with_source_context(
         GraphPricingMode::BestEffort,
     )
     .await
+    .map(|(report, _)| report)
 }
 
 /// Generate the local graph without resolving or loading any pricing dataset.
@@ -7261,6 +7610,7 @@ pub async fn generate_local_graph_report_local_only_with_source_context(
         GraphPricingMode::LocalOnly,
     )
     .await
+    .map(|(report, _)| report)
 }
 
 /// Streaming graph entry-point.
@@ -8934,12 +9284,17 @@ fn parse_local_clients_inner(
 
     // The helper visits IDE, CLI, extension in order and passes the source it
     // scanned; each message adds to that source's count.
-    for_each_antigravity_family_message(&scan_result, None, |client, message| {
-        let parsed = unified_to_parsed(&message);
-        let added = summed_parsed_message_count(std::slice::from_ref(&parsed));
-        counts.set(client, counts.get(client).saturating_add(added));
-        messages.push(parsed);
-    });
+    for_each_antigravity_family_message(
+        &scan_result,
+        &Default::default(),
+        None,
+        |client, message| {
+            let parsed = unified_to_parsed(&message);
+            let added = summed_parsed_message_count(std::slice::from_ref(&parsed));
+            counts.set(client, counts.get(client).saturating_add(added));
+            messages.push(parsed);
+        },
+    );
 
     let trae_msgs: Vec<ParsedMessage> = {
         let unique_trae_messages = dedupe_latest_trae_messages(
@@ -12132,6 +12487,50 @@ mod tests {
         }
     }
 
+    /// rc-636 probe: a cached transcript that cannot be opened for one scan must
+    /// still count what the cache holds. Case 1: it grew, then the parser's open
+    /// fails. Case 2 (unix): unchanged, but unreadable, so its fingerprint fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn rc636_unreadable_cached_transcript_keeps_its_rows() {
+        use sessions::claudecode::{set_read_fault_for_test, ReadFault};
+        use std::os::unix::fs::PermissionsExt;
+        let mut got = Vec::new();
+        for lane in [S1bLane::Materialized, S1bLane::Streaming] {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let _env = EnvGuard::set(&[
+                ("HOME", cache_home.path().as_os_str()),
+                ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ]);
+            let claude_dir = source_home.path().join(".claude/projects/myproject");
+            std::fs::create_dir_all(&claude_dir).unwrap();
+            let path = claude_dir.join("session.jsonl");
+            std::fs::write(&path, format!("{}{}", s1b_turn(1, 5), s1b_turn(2, 1))).unwrap();
+            assert_eq!(s1b_scan(lane, source_home.path()).len(), 2, "control");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = s1b_scan(lane, source_home.path()).len();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                s1b_scan(lane, source_home.path()).len(),
+                2,
+                "control: recovers"
+            );
+            s1b_append(&path, &s1b_turn(3, 7));
+            set_read_fault_for_test(&path, Some(ReadFault::Open));
+            let grown = s1b_scan(lane, source_home.path()).len();
+            set_read_fault_for_test(&path, None);
+            assert_eq!(
+                s1b_scan(lane, source_home.path()).len(),
+                3,
+                "control: recovers"
+            );
+            got.push((unreadable, grown));
+        }
+        assert_eq!(got, [(2, 2), (2, 2)], "(unreadable, grown) rows per lane");
+    }
+
     /// The same for an open error and for a read error during a resumed parse:
     /// the entry and its checkpoint are kept, and the next scan resumes from
     /// them.
@@ -14133,7 +14532,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn copilot_desktop_unreadable_wal_never_reuses_db_only_cache() {
+    fn copilot_desktop_unreadable_wal_reports_db_only_cache_as_incomplete() {
         use std::os::unix::fs::PermissionsExt;
 
         let source_home = tempfile::TempDir::new().unwrap();
@@ -14221,12 +14620,14 @@ mod tests {
         assert!(message_cache::SourceFingerprint::from_copilot_desktop_path(&db_path).is_none());
         assert!(local_source_change_token(&copilot_local_options(source_home.path())).is_err());
         assert!(copilot_desktop_source_mtime_ms(&db_path).is_none());
+        // syrtis #636: the last successful parse stands in, and the scan says
+        // it is incomplete. The entry is not rewritten from the failed read.
         let materialized = parse_all_messages_with_pricing(home, &clients, None);
-        assert!(!materialized
+        assert!(materialized
             .iter()
             .any(|message| message.model_id == "cached-sentinel"));
         let mut streamed = Vec::new();
-        scan_messages_streaming(
+        let health = scan_messages_streaming(
             home,
             &clients,
             None,
@@ -14235,9 +14636,10 @@ mod tests {
             &|_| true,
             &mut |message| streamed.push(message.clone()),
         );
-        assert!(!streamed
+        assert!(streamed
             .iter()
             .any(|message| message.model_id == "cached-sentinel"));
+        assert!(!health.is_complete());
 
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600)).unwrap();
         drop(writer);

@@ -47,6 +47,7 @@
 use super::utils::open_readonly_sqlite;
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::message_cache::{FingerprintStatus, SourceFingerprint};
+use crate::source_health::NoteSqlite;
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -312,16 +313,22 @@ fn parse_antigravity_db_file_uncached(
 
     let (timestamp, workspace_key, workspace_label) = read_trajectory_meta(&conn, path)?;
 
-    let mut stmt = match conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx") {
+    let mut stmt = match conn
+        .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+        .noted()
+    {
         Ok(stmt) => stmt,
         // Not an Antigravity generation database (table missing or non-SQLite
         // file) — cacheable empty result so we don't reopen it every scan.
         Err(err) if is_permanent_schema_absence(&err) => return Some(Vec::new()),
         Err(_) => return None,
     };
-    let rows = match stmt.query_map([], |row| {
-        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Vec<u8>>(1)?))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .noted()
+    {
         Ok(rows) => rows,
         Err(err) if is_permanent_schema_absence(&err) => return Some(Vec::new()),
         Err(_) => return None,
@@ -469,11 +476,14 @@ fn read_trajectory_meta(
     conn: &Connection,
     path: &Path,
 ) -> Option<(i64, Option<String>, Option<String>)> {
-    let blob: Option<Vec<u8>> = match conn.query_row(
-        "SELECT data FROM trajectory_metadata_blob LIMIT 1",
-        [],
-        |row| row.get::<_, Vec<u8>>(0),
-    ) {
+    let blob: Option<Vec<u8>> = match conn
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob LIMIT 1",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .noted()
+    {
         Ok(blob) => Some(blob),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(err) if is_permanent_schema_absence(&err) || is_row_value_error(&err) => None,
@@ -550,12 +560,13 @@ fn read_step_timestamps(conn: &Connection) -> Option<StepTimestamps> {
     let mut timestamps = StepTimestamps::default();
     let mut stmt = match conn
         .prepare("SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL")
+        .noted()
     {
         Ok(stmt) => stmt,
         Err(err) if is_permanent_schema_absence(&err) => return Some(timestamps),
         Err(_) => return None,
     };
-    let rows = match stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) {
+    let rows = match stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).noted() {
         Ok(rows) => rows,
         Err(err) if is_permanent_schema_absence(&err) => return Some(timestamps),
         Err(_) => return None,

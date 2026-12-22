@@ -6,8 +6,9 @@
 use super::utils::lossy_lines;
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
+use crate::source_health::NoteSqlite;
 use chrono::{DateTime, NaiveDateTime};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ struct SessionStateMetadata {
 }
 
 pub fn parse_copilot_desktop_db(db_path: &Path) -> Vec<UnifiedMessage> {
-    let conn = match Connection::open_with_flags(
+    let conn = match crate::source_health::open_sqlite(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
@@ -46,9 +47,13 @@ pub fn parse_copilot_desktop_db(db_path: &Path) -> Vec<UnifiedMessage> {
             return Vec::new();
         }
     };
+    if !crate::source_health::sqlite_is_readable(&conn) {
+        return Vec::new();
+    }
 
-    let mut stmt = match conn.prepare(
-        r#"
+    let mut stmt = match conn
+        .prepare(
+            r#"
         SELECT
             id,
             model,
@@ -64,7 +69,9 @@ pub fn parse_copilot_desktop_db(db_path: &Path) -> Vec<UnifiedMessage> {
            OR total_cached_tokens > 0
            OR total_reasoning_tokens > 0
         "#,
-    ) {
+        )
+        .noted()
+    {
         Ok(stmt) => stmt,
         Err(err) => {
             warn!(
@@ -76,18 +83,21 @@ pub fn parse_copilot_desktop_db(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok(CopilotDesktopSessionRow {
-            id: row.get(0)?,
-            model: row.get(1)?,
-            total_input_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            total_output_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-            total_cached_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-            total_reasoning_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            created_at: row.get(6)?,
-            agent: row.get(7)?,
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok(CopilotDesktopSessionRow {
+                id: row.get(0)?,
+                model: row.get(1)?,
+                total_input_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                total_output_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                total_cached_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                total_reasoning_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                created_at: row.get(6)?,
+                agent: row.get(7)?,
+            })
         })
-    }) {
+        .noted()
+    {
         Ok(rows) => rows,
         Err(err) => {
             warn!(
@@ -221,7 +231,7 @@ fn read_session_state_metadata(db_path: &Path, session_id: &str) -> SessionState
 }
 
 fn read_events_metadata(events_path: &Path) -> SessionStateMetadata {
-    let file = match std::fs::File::open(events_path) {
+    let file = match crate::source_health::open(events_path) {
         Ok(file) => file,
         Err(_) => return SessionStateMetadata::default(),
     };
