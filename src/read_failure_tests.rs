@@ -1012,3 +1012,32 @@ fn an_excluded_unreadable_profile_database_is_not_reported() {
         .insert("hermes".to_string(), vec![profile.to_path_buf()]);
     assert!(complete(&settings));
 }
+
+/// The deletion has to be noticed although the file first left the scan for
+/// another reason: its folder could not be read.
+#[test]
+#[serial]
+fn a_file_deleted_after_its_folder_was_unreadable_leaves_no_history() {
+    for &lane in LANES {
+        let sandbox = Sandbox::new();
+        for n in 0..20 {
+            sandbox.write(
+                &format!(".claude/projects/other/{n}.jsonl"),
+                &claude_turn(n, 1),
+            );
+        }
+        let path = sandbox.write(".claude/projects/p/s.jsonl", &claude_turn(30, 1000));
+        let home = sandbox.home.path();
+        for _ in 0..3 {
+            assert_eq!(scan(lane, home, "claude").0, 1020, "{lane:?}");
+        }
+        {
+            let _locked = Locked::new(path.parent().unwrap());
+            assert!(!scan(lane, home, "claude").1.is_empty(), "{lane:?}: control");
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(scan(lane, home, "claude").0, 20, "{lane:?}: deleted");
+        fs::write(&path, claude_turn(31, 1)).unwrap();
+        assert_eq!(scan(lane, home, "claude").0, 21, "{lane:?}: a new file");
+    }
+}
