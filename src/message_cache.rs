@@ -686,9 +686,9 @@ impl SourceFingerprint {
     }
 }
 
-/// Identity and change times of one file. Every content write moves the change
-/// time, which no API can set back, and a rename over the path changes the
-/// inode.
+/// Identity and change times of one file. A write moves the change time, which
+/// no API can set back, and a rename over the path changes the inode. A store
+/// through a memory map moves it only once the page is written back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
 struct FileStamp {
@@ -1582,10 +1582,12 @@ impl CachedSourceEntry {
     /// cache held for the same source: what was sampled of the source is still
     /// there (so it did not get shorter), and no turn has newly gone missing
     /// from it. Anything else is a rewrite, and `previous` may then be all
-    /// that is left of what it held.
+    /// that is left of what it held. The file time must not go back either:
+    /// [`merge_generations`] would take `previous` for the newer one.
     fn appends_to(&self, previous: &CachedSourceEntry) -> bool {
         self.parser_namespace == previous.parser_namespace
             && self.parser_version == previous.parser_version
+            && self.fingerprint.modified_ns >= previous.fingerprint.modified_ns
             && self.retained_keys.is_subset(&previous.retained_keys)
             && samples_still_match(
                 &self.path.to_path_buf(),
@@ -9181,6 +9183,30 @@ mod tests {
             assert_eq!(fixture.seen_by(&fixture.tick()), ["t9"]);
             assert!(flush_pending_cache_writes());
             assert!(fixture.on_disk().iter().any(|turn| turn == "t9"));
+        }
+
+        /// Held, it would lose to the copy on disk, which has the later time.
+        #[test]
+        #[serial]
+        fn test_tick_writes_an_append_with_an_older_file_time_at_once() {
+            let fixture = Fixture::new();
+            let earlier = std::fs::metadata(&fixture.source)
+                .and_then(|meta| meta.modified())
+                .unwrap()
+                - Duration::from_secs(60);
+            fixture.append("turn-2\n");
+            File::options()
+                .write(true)
+                .open(&fixture.source)
+                .and_then(|file| file.set_modified(earlier))
+                .unwrap();
+            fixture.tick_saves(&["t1", "t2"], &[]);
+
+            assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+            let current = SourceFingerprint::from_path_samples_only(&fixture.source).unwrap();
+            let tick = fixture.tick();
+            let seen = tick.get(claude(), &fixture.source).unwrap();
+            assert_eq!(seen.fingerprint, current, "the next tick parses again");
         }
 
         #[test]
