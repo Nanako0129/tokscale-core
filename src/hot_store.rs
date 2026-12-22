@@ -11,7 +11,7 @@
 //! local APFS); elsewhere every lookup misses.
 
 use crate::message_cache::{
-    file_stamp, stamps_settled, CachedSourceEntry, FileStamp, SourceFingerprint,
+    file_stamp, stamps_settled, CachedSourceEntry, FileStamp, ShardStamps, SourceFingerprint,
 };
 use crate::sessions::{utils::file_modified_timestamp_ms, UnifiedMessage};
 use crate::TokenBreakdown;
@@ -75,6 +75,9 @@ pub(crate) struct HotRow {
 pub(crate) struct HotSource {
     files: Vec<PathBuf>,
     stamps: Vec<Option<FileStamp>>,
+    /// The cache shard the rows came from, for a lane whose entries hold turns
+    /// that are no longer in the files: another process can add some.
+    shard: Option<(usize, Option<FileStamp>)>,
     /// One message per distinct set of text fields, without dedup keys.
     pub contexts: Vec<UnifiedMessage>,
     pub rows: Vec<HotRow>,
@@ -108,13 +111,18 @@ impl HotSource {
     /// `started` is before the first read of the source, and `entry` is what
     /// that read confirmed or parsed, `None` for a source without messages.
     /// Every file must have settled by `started`, so that its stamp now is the
-    /// stamp of what was read.
+    /// stamp of what was read. `shards` is for a lane that retains turns.
     pub(crate) fn build(
         path: &Path,
         fingerprint: &SourceFingerprint,
         started: SystemTime,
+        shards: Option<&ShardStamps>,
         entry: Option<&CachedSourceEntry>,
     ) -> Option<Self> {
+        let shard = match shards {
+            Some(shards) => Some(shards.of(path)?),
+            None => None,
+        };
         let mut files = vec![path.to_path_buf()];
         files.extend(
             fingerprint
@@ -126,6 +134,12 @@ impl HotSource {
             .iter()
             .map(|file| file_stamp(file))
             .collect::<Option<Vec<_>>>()?;
+        // A file deleted since it was read has no stamp that could show it.
+        let existed = std::iter::once(true)
+            .chain(fingerprint.related_files.iter().map(|file| file.exists));
+        if !stamps.iter().map(Option::is_some).eq(existed) {
+            return None;
+        }
         #[cfg(test)]
         let started = started + Duration::from_secs(TEST_SETTLED_FOR.load(Ordering::Relaxed));
         if !stamps_settled(&files, &stamps, started) {
@@ -137,13 +151,19 @@ impl HotSource {
         Some(Self {
             files,
             stamps,
+            shard,
             contexts,
             rows,
         })
     }
 
-    fn is_current(&self) -> bool {
-        self.files
+    fn is_current(&self, shards: Option<&ShardStamps>) -> bool {
+        let shard_is_current = match (self.shard, shards) {
+            (Some(shard), Some(shards)) => shards.is_current(shard),
+            (None, None) => true,
+            _ => false,
+        };
+        shard_is_current && self.files
             .iter()
             .zip(&self.stamps)
             .all(|(file, stamp)| file_stamp(file).as_ref() == Some(stamp))
@@ -211,17 +231,23 @@ fn same_text(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
         && a.cost_source == b.cost_source
 }
 
-/// Which lane read a source, for which home: a Claude source's client depends
-/// on the home its cc-mirror variants are looked up in.
-pub(crate) type Lane<'a> = (&'static str, &'a Path);
+/// What a source's rows depend on besides its files.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Lane {
+    pub client: &'static str,
+    /// A Claude source's client depends on the home its cc-mirror variants are
+    /// looked up in.
+    pub home: PathBuf,
+    /// Retained turns are only in the cache folder they were written to.
+    pub cache_root: Option<PathBuf>,
+}
 
 struct Held {
     source: Arc<HotSource>,
     used: Instant,
 }
 
-/// lane → home → source path.
-type Store = HashMap<&'static str, HashMap<PathBuf, HashMap<PathBuf, Held>>>;
+type Store = HashMap<Lane, HashMap<PathBuf, Held>>;
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
 /// A source no scan asked for in this long was deleted, or its folder was
@@ -233,14 +259,18 @@ fn lock() -> MutexGuard<'static, Store> {
 }
 
 /// For each path, its held source if every file it came from is unchanged.
-/// All misses when holding is off.
-pub(crate) fn lookup(lane: Lane, paths: &[PathBuf]) -> Vec<Option<Arc<HotSource>>> {
+/// All misses when holding is off. `shards` as for [`HotSource::build`].
+pub(crate) fn lookup(
+    lane: &Lane,
+    paths: &[PathBuf],
+    shards: Option<&ShardStamps>,
+) -> Vec<Option<Arc<HotSource>>> {
     use rayon::prelude::*;
     let mut found: Vec<Option<Arc<HotSource>>> = vec![None; paths.len()];
     if !is_enabled() {
         return found;
     }
-    if let Some(held) = lock().get_mut(lane.0).and_then(|by| by.get_mut(lane.1)) {
+    if let Some(held) = lock().get_mut(lane) {
         let now = Instant::now();
         for (path, slot) in paths.iter().zip(&mut found) {
             if let Some(held) = held.get_mut(path) {
@@ -252,11 +282,11 @@ pub(crate) fn lookup(lane: Lane, paths: &[PathBuf]) -> Vec<Option<Arc<HotSource>
     }
     found
         .into_par_iter()
-        .map(|source| source.filter(|source| source.is_current()))
+        .map(|source| source.filter(|source| source.is_current(shards)))
         .collect()
 }
 
-pub(crate) fn hold(lane: Lane, built: Vec<(PathBuf, HotSource)>) {
+pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {
     if built.is_empty() {
         return;
     }
@@ -265,11 +295,7 @@ pub(crate) fn hold(lane: Lane, built: Vec<(PathBuf, HotSource)>) {
     if !is_enabled() {
         return;
     }
-    let held = store
-        .entry(lane.0)
-        .or_default()
-        .entry(lane.1.to_path_buf())
-        .or_default();
+    let held = store.entry(lane.clone()).or_default();
     let used = Instant::now();
     held.extend(built.into_iter().map(|(path, source)| {
         let source = Arc::new(source);
@@ -356,5 +382,31 @@ mod tests {
             scratch[context].cost_source = CostSource::Estimated;
             scratch[context].agent = Some("headless".to_string());
         }
+    }
+
+    /// The sidecar was read, then deleted before the stamps were taken.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_source_whose_sidecar_is_gone_again_is_not_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agent-1.jsonl");
+        let sidecar = dir.path().join("agent-1.meta.json");
+        std::fs::write(&path, "x").unwrap();
+        std::fs::write(&sidecar, "{}").unwrap();
+        let mut fingerprint = SourceFingerprint::from_path(&path).unwrap();
+        fingerprint.related_files = vec![crate::message_cache::RelatedFileFingerprint {
+            suffix: "meta".to_string(),
+            path: crate::message_cache::CachedPath::from_path(&sidecar),
+            exists: true,
+            size: 2,
+            modified_ns: 0,
+            sample_hashes: Vec::new(),
+            content_hash: [0; 32],
+        }];
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let build = || HotSource::build(&path, &fingerprint, later, None, None);
+        assert!(build().is_some(), "control");
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(build().is_none());
     }
 }

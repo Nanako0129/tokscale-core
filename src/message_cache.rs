@@ -748,6 +748,57 @@ pub(crate) fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
     None
 }
 
+/// The folder a scan reads its cache from: `context`'s, or the process's own.
+pub(crate) fn resolved_cache_root(
+    context: Option<&crate::ResolvedLocalSourceContext>,
+) -> Option<PathBuf> {
+    match context {
+        Some(context) => context.source_cache_dir().map(Path::to_path_buf),
+        None => cache_dir(),
+    }
+}
+
+/// The stamps of one namespace's shard files. Each save replaces a shard's
+/// file, so an unchanged stamp means that no process has written to it.
+pub(crate) struct ShardStamps {
+    identity: CacheIdentity,
+    by_index: Vec<Option<Option<FileStamp>>>,
+}
+
+impl ShardStamps {
+    /// Take them before reading the shards: a write in between then counts as
+    /// a change.
+    pub(crate) fn read(cache_root: Option<&Path>, identity: CacheIdentity) -> Self {
+        let folder = cache_root.map(|root| {
+            root.join(CACHE_SHARD_DIRNAME)
+                .join(identity.namespace)
+        });
+        let by_index = (0..CACHE_SHARD_COUNT)
+            .map(|index| file_stamp(&folder.as_ref()?.join(shard_filename(index))))
+            .collect();
+        Self { identity, by_index }
+    }
+
+    /// The shard `path` is cached in, and its stamp if there is one to trust.
+    pub(crate) fn of(&self, path: &Path) -> Option<(usize, Option<FileStamp>)> {
+        let index = CacheKey::new(self.identity, path).shard().index;
+        Some((index, self.by_index[index]?))
+    }
+
+    pub(crate) fn is_current(&self, (index, stamp): (usize, Option<FileStamp>)) -> bool {
+        self.by_index[index] == Some(stamp)
+    }
+}
+
+/// How many shard files `sources` are spread over.
+pub(crate) fn distinct_shards(sources: &[(CacheIdentity, &Path)]) -> usize {
+    sources
+        .iter()
+        .map(|(identity, path)| CacheKey::new(*identity, path).shard())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 /// Whether unchanged stamps will keep meaning unchanged content: every change
 /// time is settled, and every file is on a local APFS volume, which keeps a
 /// real change time (FAT and network file systems need not).
