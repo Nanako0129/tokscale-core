@@ -167,8 +167,9 @@ impl CustomModelPricing {
                 "cache_read_input_token_cost_per_million_tokens_above_272k_tokens",
                 "cache_read_input_token_cost_above_272k_tokens",
             )?,
-            // A custom price is one flat rate.
-            off_peak_pricing: None,
+            // A custom price is one flat rate: no off-peak rates, no above-100K
+            // card and no LiteLLM provider.
+            ..Default::default()
         })
     }
 }
