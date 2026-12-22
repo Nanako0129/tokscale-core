@@ -769,10 +769,10 @@ impl ShardStamps {
     /// Take them before reading the shards: a write in between then counts as
     /// a change.
     pub(crate) fn read(cache_root: Option<&Path>, identity: CacheIdentity) -> Self {
-        let folder = cache_root.map(|root| {
-            root.join(CACHE_SHARD_DIRNAME)
-                .join(identity.namespace)
-        });
+        // Elsewhere a stamp may be an old answer of the file system's own cache.
+        let folder = cache_root
+            .map(|root| root.join(CACHE_SHARD_DIRNAME).join(identity.namespace))
+            .filter(|folder| on_local_apfs(folder));
         let by_index = (0..CACHE_SHARD_COUNT)
             .map(|index| file_stamp(&folder.as_ref()?.join(shard_filename(index))))
             .collect();

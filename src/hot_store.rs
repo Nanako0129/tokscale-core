@@ -270,16 +270,21 @@ pub(crate) fn lookup(
     if !is_enabled() {
         return found;
     }
-    if let Some(held) = lock().get_mut(lane) {
-        let now = Instant::now();
+    let mut store = lock();
+    let now = Instant::now();
+    if let Some(held) = store.get_mut(lane) {
         for (path, slot) in paths.iter().zip(&mut found) {
             if let Some(held) = held.get_mut(path) {
                 held.used = now;
                 *slot = Some(Arc::clone(&held.source));
             }
         }
-        held.retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
     }
+    store.retain(|_, held| {
+        held.retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
+        !held.is_empty()
+    });
+    drop(store);
     found
         .into_par_iter()
         .map(|source| source.filter(|source| source.is_current(shards)))
