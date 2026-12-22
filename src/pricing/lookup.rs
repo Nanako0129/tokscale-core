@@ -129,16 +129,38 @@ pub(crate) struct CachedResult {
     /// `uses_full_session_long_context_tier` of this row, decided once here
     /// instead of re-derived (string normalisation) on every priced message.
     pub(crate) full_session_long_context: bool,
+    /// `pricing` at its off-peak rates, built once here so pricing a message
+    /// never clones a row. `None` when the row publishes no off-peak rates.
+    off_peak: Option<ModelPricing>,
 }
 
 impl CachedResult {
     pub(crate) fn new(result: LookupResult) -> Self {
         let full_session_long_context = uses_full_session_long_context_tier(&result);
+        let off_peak = result
+            .pricing
+            .off_peak_pricing
+            .as_ref()
+            .map(|block| block.applied_to(&result.pricing));
         Self {
             pricing: result.pricing,
             source: result.source,
             matched_key: result.matched_key,
             full_session_long_context,
+            off_peak,
+        }
+    }
+
+    /// The rates in force at `timestamp_ms`. Without a usable timestamp the
+    /// published (peak) rates stand.
+    fn pricing_at(&self, timestamp_ms: Option<i64>) -> &ModelPricing {
+        match (
+            &self.off_peak,
+            &self.pricing.off_peak_pricing,
+            timestamp_ms.filter(|ms| *ms > 0),
+        ) {
+            (Some(off_peak), Some(block), Some(ms)) if block.applies_at(ms) => off_peak,
+            _ => &self.pricing,
         }
     }
 }
@@ -1408,8 +1430,13 @@ impl PricingLookup {
 pub(crate) fn compute_cost_and_coverage_for_cached(
     entry: &CachedResult,
     usage: &TokenBreakdown,
+    timestamp_ms: Option<i64>,
 ) -> CostEstimate {
-    compute_cost_and_coverage(&entry.pricing, entry.full_session_long_context, usage)
+    compute_cost_and_coverage(
+        entry.pricing_at(timestamp_ms),
+        entry.full_session_long_context,
+        usage,
+    )
 }
 
 #[cfg(test)]

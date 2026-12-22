@@ -3,6 +3,7 @@ pub mod cache;
 pub mod custom;
 pub mod litellm;
 pub mod lookup;
+pub mod off_peak;
 pub mod openrouter;
 
 use custom::CustomPricing;
@@ -714,14 +715,31 @@ impl PricingService {
         entry
     }
 
+    /// Estimate `usage` at the rates in force at `timestamp_ms`, which differ
+    /// from the published ones only for a row with off-peak rates.
+    pub(crate) fn estimate_cost_with_provider_at(
+        &self,
+        model_id: &str,
+        provider_id: Option<&str>,
+        usage: &TokenBreakdown,
+        timestamp_ms: Option<i64>,
+    ) -> Option<CostEstimate> {
+        let entry = self.resolve_cached_entry(model_id, provider_id)?;
+        Some(compute_cost_and_coverage_for_cached(
+            &entry,
+            usage,
+            timestamp_ms,
+        ))
+    }
+
+    /// The estimate at the published rates, for callers with no point in time.
     pub(crate) fn estimate_cost_with_provider(
         &self,
         model_id: &str,
         provider_id: Option<&str>,
         usage: &TokenBreakdown,
     ) -> Option<CostEstimate> {
-        let entry = self.resolve_cached_entry(model_id, provider_id)?;
-        Some(compute_cost_and_coverage_for_cached(&entry, usage))
+        self.estimate_cost_with_provider_at(model_id, provider_id, usage, None)
     }
 
     pub fn calculate_cost_with_provider(

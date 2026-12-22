@@ -1,4 +1,5 @@
 use super::cache;
+use super::off_peak::{self, OffPeakPricing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,6 +27,13 @@ pub struct ModelPricing {
     pub cache_read_input_token_cost: Option<f64>,
     pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
     pub cache_read_input_token_cost_above_272k_tokens: Option<f64>,
+    /// When present, the base rates above are the peak rates.
+    #[serde(
+        default,
+        deserialize_with = "off_peak::deserialize_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub off_peak_pricing: Option<Box<OffPeakPricing>>,
 }
 
 pub type PricingDataset = HashMap<String, ModelPricing>;

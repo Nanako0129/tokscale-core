@@ -4681,8 +4681,11 @@ impl<'a> ScanPricingCache<'a> {
                 let Some(entry) = entry else {
                     return;
                 };
-                let estimate =
-                    pricing::lookup::compute_cost_and_coverage_for_cached(&entry, &message.tokens);
+                let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(
+                    &entry,
+                    &message.tokens,
+                    Some(message.timestamp),
+                );
                 apply_cost_estimate(message, estimate);
                 return;
             }
@@ -4691,7 +4694,11 @@ impl<'a> ScanPricingCache<'a> {
         let Some(entry) = resolved else {
             return;
         };
-        let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(entry, &message.tokens);
+        let estimate = pricing::lookup::compute_cost_and_coverage_for_cached(
+            entry,
+            &message.tokens,
+            Some(message.timestamp),
+        );
         apply_cost_estimate(message, estimate);
     }
 
@@ -7042,10 +7049,11 @@ fn apply_pricing_if_available(
         return;
     };
 
-    let Some(estimate) = pricing.estimate_cost_with_provider(
+    let Some(estimate) = pricing.estimate_cost_with_provider_at(
         &message.model_id,
         Some(&message.provider_id),
         &message.tokens,
+        Some(message.timestamp),
     ) else {
         return;
     };
@@ -14381,6 +14389,7 @@ mod tests {
     /// the copy the query actually matched, and the streaming bundle stops
     /// agreeing with the pure fold over the same messages.
     #[test]
+    #[serial_test::serial]
     fn test_remote_source_selection_is_independent_of_the_query_filter() {
         let roots = tempfile::TempDir::new().unwrap();
         let home = roots.path().join("home");
@@ -20846,6 +20855,77 @@ mod tests {
         assert_eq!(msg.cost_source, CostSource::Estimated);
     }
 
+    /// Both pricing seams, the shared one and the streaming scan's cache, must
+    /// price a message at the rates in force when it was sent.
+    #[test]
+    fn test_apply_pricing_uses_the_rates_in_force_at_the_message_timestamp() {
+        let row = |off_peak: bool| -> pricing::ModelPricing {
+            let mut row = serde_json::json!({
+                "input_cost_per_token": 3e-7,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 6e-9,
+            });
+            if off_peak {
+                row["off_peak_pricing"] = serde_json::json!({
+                    "input_cost_per_token": 1.5e-7,
+                    "output_cost_per_token": 6e-7,
+                    "cache_read_input_token_cost": 3e-9,
+                    "windows": [
+                        {"hours_utc": ["00:00-01:00", "04:00-06:00", "10:00-00:00"], "weekdays": [1, 2, 3, 4, 5]},
+                        {"hours_utc": "00:00-00:00", "weekdays": [6, 7]}
+                    ]
+                });
+            }
+            serde_json::from_value(row).unwrap()
+        };
+        let service = pricing::PricingService::new(
+            HashMap::from([
+                ("timed-model".to_string(), row(true)),
+                ("flat-model".to_string(), row(false)),
+            ]),
+            HashMap::new(),
+        );
+        let costs = |model: &str, timestamp: i64| {
+            let message = UnifiedMessage::new(
+                "codex",
+                model,
+                "provider",
+                "session-1",
+                timestamp,
+                TokenBreakdown {
+                    input: 1_000_000,
+                    output: 700_000,
+                    cache_read: 10_000_000,
+                    cache_write: 0,
+                    reasoning: 300_000,
+                    cache_write_1h: 0,
+                },
+                0.0,
+            );
+            let mut shared = message.clone();
+            apply_pricing_if_available(&mut shared, Some(&service));
+            let mut streamed = message;
+            ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
+            assert_eq!(shared.cost, streamed.cost);
+            assert_eq!(shared.cost_source, CostSource::Estimated);
+            shared.cost
+        };
+        let at = |rfc3339: &str| {
+            chrono::DateTime::parse_from_rfc3339(rfc3339)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let (peak, off_peak) = (at("2026-12-22T02:00:00Z"), at("2026-12-22T12:00:00Z"));
+
+        let published = 0.3 + 1.2 + 0.06;
+        assert!((costs("timed-model", peak) - published).abs() < 1e-9);
+        assert!((costs("timed-model", off_peak) - published / 2.0).abs() < 1e-9);
+        // A message with no usable timestamp keeps the published rates.
+        assert!((costs("timed-model", 0) - published).abs() < 1e-9);
+        // A row without off-peak rates costs the same at any hour.
+        assert_eq!(costs("flat-model", peak), costs("flat-model", off_peak));
+    }
+
     #[test]
     fn test_apply_pricing_if_available_marks_partial_subtotal() {
         let mut litellm = HashMap::new();
@@ -21952,6 +22032,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_preserves_gateway_message_client_counts() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let message_dir = temp_dir
@@ -22019,6 +22100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_fireworks_provider_kept_under_synthetic_only_filter() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let message_dir = temp_dir
@@ -22055,6 +22137,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_settings_opencode_db_paths() {
         // Regression guard: `parse_local_clients` used to call
         // `scan_all_clients_with_env_strategy`, which silently dropped
@@ -22140,6 +22223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_extra_scan_paths_for_hermes_profile_db() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let profile_dir = temp_dir.path().join("external-hermes/director_planning");
@@ -22287,6 +22371,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_modified_after_never_prunes_hermes_dbs_from_extra_scan_paths() {
         // SQLite WAL writes may leave the main db file's mtime untouched, so
         // `modified_after` must not prune Hermes/Zed dbs even when they come
@@ -22483,6 +22568,7 @@ mod tests {
     /// checkpoints off, so the only copy of the message is in the WAL.
     #[cfg(not(windows))]
     #[test]
+    #[serial_test::serial]
     fn test_modified_after_parses_antigravity_cli_db_only_when_db_or_wal_is_fresh() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let conversations_dir = temp_dir.path().join(".gemini/antigravity-cli/conversations");
@@ -25312,6 +25398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_honors_scanner_extra_scan_paths_for_zed_threads_db() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let extra_threads_dir = temp_dir.path().join("custom-zed/threads");
@@ -25368,6 +25455,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_dedups_zed_threads_across_default_and_extra_dbs() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25406,6 +25494,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_zed_extra_scan_paths_nonexistent_dir_is_silent() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25434,6 +25523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_dedups_default_and_auto_discovered_hermes_profile() {
         let temp_dir = tempfile::TempDir::new().unwrap();
 
@@ -25504,6 +25594,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_claude_filter_ignores_scanner_settings_opencode_db_paths() {
         // Regression guard for the scanner client-filter bypass: even
         // when `scanner.opencodeDbPaths` pins an external opencode db,
@@ -25595,6 +25686,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_claude_transcripts_count_only_usage_metadata() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let transcripts_dir = temp_dir.path().join(".claude/transcripts");
@@ -25753,6 +25845,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_amp_partial_ledger_recovers_message_fallback_day() {
         use chrono::TimeZone;
 
