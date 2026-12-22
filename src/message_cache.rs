@@ -990,7 +990,11 @@ fn parser_version(client: ClientId) -> u32 {
         // stopping at the first one (upstream `cfe1304a`, #1031). A Grok
         // session file that is never appended to again keeps its fingerprint,
         // so only this bump discards the truncated parse.
-        ClientId::Grok => 4,
+        // 5: `costUsdTicks` is 1e-10 USD, not 1e-9, so stored reported costs
+        // were ten times too high, and `reasoningTokens`, a subset of
+        // `outputTokens`, was counted twice. Grok retains no history, so the
+        // bump is a cold re-parse.
+        ClientId::Grok => 5,
         // 3: `.jsonl.zst` archives (and the `.jsonl.deleted.<ts>.zst` /
         // `.jsonl.reset.<ts>.zst` forms the scanner already matched) were read
         // as plain text and cached as empty; they now decode (upstream #1285).
@@ -6556,6 +6560,89 @@ mod tests {
         run_grok_parser_same_fingerprint_rebuild(2);
     }
 
+    /// Parser 4 stored Grok's reported cost ten times too high and counted
+    /// reasoning twice. A finished session keeps its fingerprint, so only the
+    /// version bump replaces that entry.
+    #[test]
+    #[serial_test::serial]
+    fn test_grok_parser_v4_same_fingerprint_rebuilds_cost_and_reasoning() {
+        let temp_home = TempDir::new().unwrap();
+        let prev_env = sandbox_cache_env(temp_home.path());
+        let source_home = TempDir::new().unwrap();
+        let session_dir = source_home
+            .path()
+            .join(".grok/sessions/%2Fworkspace/session-v4");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let source = session_dir.join("updates.jsonl");
+        std::fs::write(
+            &source,
+            "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"session-v4\",\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"usage\":{\"inputTokens\":372794,\"outputTokens\":8021,\"totalTokens\":380815,\"cachedReadTokens\":314112,\"reasoningTokens\":4144,\"costUsdTicks\":2597236000,\"modelUsage\":{\"grok-4.5-build\":{\"inputTokens\":372794,\"outputTokens\":8021,\"totalTokens\":380815,\"cachedReadTokens\":314112,\"reasoningTokens\":4144,\"costUsdTicks\":2597236000}}}},\"_meta\":{\"agentTimestampMs\":1700000002000}}}\n",
+        )
+        .unwrap();
+
+        let current = CacheIdentity::for_client(ClientId::Grok);
+        let v4 = CacheIdentity {
+            namespace: current.namespace,
+            parser_version: 4,
+        };
+        let mut v4_message = UnifiedMessage::new_with_dedup(
+            "grok",
+            "grok-4.5-build",
+            "xai",
+            "session-v4",
+            1_700_000_002_000,
+            TokenBreakdown {
+                input: 58_682,
+                output: 8_021,
+                cache_read: 314_112,
+                reasoning: 4_144,
+                ..Default::default()
+            },
+            2.597236,
+            Some("grok:session-v4:turn:p1".to_string()),
+        );
+        v4_message.mark_provider_reported_cost();
+        let fingerprint = SourceFingerprint::from_grok_path(&source).unwrap();
+        let v4_entry =
+            CachedSourceEntry::new(v4, &source, fingerprint, vec![v4_message], Vec::new(), None);
+        let shard = shard_path(
+            &cache_shard_dir().unwrap(),
+            &CacheKey::new(v4, &source).shard(),
+        );
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, v4, &[v4_entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        let mut streamed = Vec::new();
+        crate::scan_messages_streaming(
+            source_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+            &|_m: &UnifiedMessage| true,
+            &mut |m: &UnifiedMessage| streamed.push(m.clone()),
+        );
+
+        assert_eq!(streamed.len(), 1);
+        assert!(
+            (streamed[0].cost - 0.2597236).abs() < 1e-12,
+            "got {}",
+            streamed[0].cost
+        );
+        assert_eq!(streamed[0].tokens.output, 3_877);
+        assert_eq!(streamed[0].tokens.reasoning, 4_144);
+        assert_eq!(streamed[0].tokens.total(), 380_815);
+        match read_shard(&shard, current) {
+            ShardReadStatus::Loaded(entries) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].parser_version, 5);
+            }
+            _ => panic!("the scan must rewrite the shard at the current version"),
+        }
+
+        restore_cache_env(prev_env);
+    }
+
     /// Codex parser identity 5 -> 6: turn detection now also recognizes the
     /// `item_completed` `UserMessage` payload Codex 0.145+ emits instead of a
     /// `user_message` event.
@@ -7781,7 +7868,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::Codex), 6);
         assert_eq!(parser_version(ClientId::Jcode), 4);
         assert_eq!(parser_version(ClientId::Copilot), 6);
-        assert_eq!(parser_version(ClientId::Grok), 4);
+        assert_eq!(parser_version(ClientId::Grok), 5);
         // 2 is the OpenCode 2.x `session_v2` join-table fallback: a database
         // fingerprint unchanged since the `session`-only parse must re-parse
         // instead of replaying the dropped-empty result.
