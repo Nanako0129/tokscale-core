@@ -691,7 +691,7 @@ impl SourceFingerprint {
 /// through a memory map moves it only once the page is written back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
-struct FileStamp {
+pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,
     size: u64,
@@ -728,7 +728,7 @@ fn grok_fingerprint_files(path: &Path) -> Vec<PathBuf> {
 
 /// `Some(None)` for a file that does not exist.
 #[cfg(target_os = "macos")]
-fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
+pub(crate) fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
     use std::os::unix::fs::MetadataExt;
     match fs::metadata(path) {
         Ok(meta) => Some(Some(FileStamp {
@@ -744,7 +744,7 @@ fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
+pub(crate) fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
     None
 }
 
@@ -756,16 +756,21 @@ fn stamps_are_reliable(
     stamps: &[Option<FileStamp>],
     now: std::time::SystemTime,
 ) -> bool {
+    stamps_settled(&grok_fingerprint_files(path), stamps, now)
+}
+
+pub(crate) fn stamps_settled(
+    files: &[PathBuf],
+    stamps: &[Option<FileStamp>],
+    now: std::time::SystemTime,
+) -> bool {
     let Ok(now) = now.duration_since(UNIX_EPOCH) else {
         return false;
     };
     let settled_before = now.as_secs() as i64 - STAMP_SETTLE_SECS;
-    grok_fingerprint_files(path)
-        .iter()
-        .zip(stamps)
-        .all(|(file, stamp)| {
-            stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
-        })
+    files.iter().zip(stamps).all(|(file, stamp)| {
+        stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
+    })
 }
 
 #[cfg(target_os = "macos")]
