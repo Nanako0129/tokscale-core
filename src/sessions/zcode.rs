@@ -7,6 +7,7 @@
 
 use super::utils::{back_anchor_timestamp, file_modified_timestamp_ms, open_readonly_sqlite};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::source_health::NoteSqlite;
 use crate::TokenBreakdown;
 use std::collections::HashMap;
 use std::path::Path;
@@ -150,6 +151,7 @@ pub fn parse_zcode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     // instead of the safe pass-through.
     let is_legacy_schema = conn
         .prepare("SELECT computed_total_tokens FROM model_usage LIMIT 1")
+        .noted()
         .is_err();
 
     // A query that prepares is the one this schema supports; only a prepare
@@ -157,34 +159,37 @@ pub fn parse_zcode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     // neither is not a ZCode usage store.
     let Some(mut stmt) = [MODERN_QUERY, LEGACY_QUERY]
         .into_iter()
-        .find_map(|query| conn.prepare(query).ok())
+        .find_map(|query| conn.prepare(query).noted().ok())
     else {
         return Vec::new();
     };
-    let rows: Vec<ZcodeUsageRow> = match stmt.query_map([], |row| {
-        Ok(ZcodeUsageRow {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            turn_id: row.get(2)?,
-            model_id: row.get(3)?,
-            started_at: row.get(4)?,
-            completed_at: row.get(5)?,
-            duration_ms: row.get(6)?,
-            input_tokens: row.get(7)?,
-            output_tokens: row.get(8)?,
-            reasoning_tokens: row.get(9)?,
-            cache_read_input_tokens: row.get(10)?,
-            cache_creation_input_tokens: row.get(11)?,
-            computed_total_tokens: row.get(12)?,
-            agent: row.get(13)?,
-            mode: row.get(14)?,
-            session_directory: row.get(15)?,
-            session_path: row.get(16)?,
+    let rows: Vec<ZcodeUsageRow> = match stmt
+        .query_map([], |row| {
+            Ok(ZcodeUsageRow {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                model_id: row.get(3)?,
+                started_at: row.get(4)?,
+                completed_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+                input_tokens: row.get(7)?,
+                output_tokens: row.get(8)?,
+                reasoning_tokens: row.get(9)?,
+                cache_read_input_tokens: row.get(10)?,
+                cache_creation_input_tokens: row.get(11)?,
+                computed_total_tokens: row.get(12)?,
+                agent: row.get(13)?,
+                mode: row.get(14)?,
+                session_directory: row.get(15)?,
+                session_path: row.get(16)?,
+            })
         })
-    }) {
+        .noted()
+    {
         // A row that fails to decode is skipped, matching upstream's
         // `sqlite_for_each_row_on`.
-        Ok(rows) => rows.filter_map(Result::ok).collect(),
+        Ok(rows) => rows.map(NoteSqlite::noted).filter_map(Result::ok).collect(),
         Err(_) => return Vec::new(),
     };
 

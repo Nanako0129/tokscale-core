@@ -7,6 +7,7 @@
 
 use super::utils::{file_modified_timestamp_ms, open_readonly_sqlite};
 use super::UnifiedMessage;
+use crate::source_health::NoteSqlite;
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use std::path::Path;
@@ -89,24 +90,27 @@ pub fn parse_kilo_sqlite_with_fallback(
           )
     "#;
 
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
 
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let data_json: String = row.get(2)?;
-        Ok((id, session_id, data_json))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let session_id: String = row.get(1)?;
+            let data_json: String = row.get(2)?;
+            Ok((id, session_id, data_json))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
 
     let mut messages = Vec::new();
 
-    for row_result in rows {
+    for row_result in rows.map(NoteSqlite::noted) {
         let (row_id, row_session_id, data_json) = match row_result {
             Ok(r) => r,
             Err(_) => continue,

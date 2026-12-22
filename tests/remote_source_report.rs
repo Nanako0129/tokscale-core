@@ -1373,3 +1373,32 @@ fn public_bundle_schema_remains_allowlisted() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_unreadable_source_does_not_stop_the_report_or_shorten_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    write_codex_fixture(&home);
+    let path = home.join(".codex/sessions/remote.jsonl");
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+    let pricing = RemotePricingSnapshot::from_cache_root(roots.path().join("missing"));
+    let report = || aggregate_remote_usage_from_source_v1(&context, &query(), &pricing);
+    let before = report().unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o0);
+    let during = report();
+    set_mode(0o644);
+    assert_eq!(format!("{:?}", during.unwrap()), format!("{before:?}"));
+}

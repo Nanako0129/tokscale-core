@@ -9,6 +9,7 @@ use super::{
     normalize_opencode_agent_name, normalize_workspace_key, workspace_label_from_key, CostSource,
     UnifiedMessage,
 };
+use crate::source_health::NoteSqlite;
 use crate::{provider_identity, TokenBreakdown};
 #[cfg(test)]
 use rusqlite::Connection;
@@ -476,23 +477,26 @@ fn collect_opencode_rows(
     acc: &mut OpenCodeSqliteAccumulator,
     is_v1: bool,
 ) {
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(s) => s,
         Err(_) => return,
     };
 
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let data_json: String = row.get(2)?;
-        let workspace_root: Option<String> = row.get(3)?;
-        Ok((id, session_id, data_json, workspace_root))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let session_id: String = row.get(1)?;
+            let data_json: String = row.get(2)?;
+            let workspace_root: Option<String> = row.get(3)?;
+            Ok((id, session_id, data_json, workspace_root))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(_) => return,
     };
 
-    for row_result in rows.flatten() {
+    for row_result in rows.flat_map(NoteSqlite::noted) {
         acc.ingest_row(row_result, is_v1);
     }
 }
@@ -541,7 +545,7 @@ pub fn parse_opencode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         v2_query(Some("session")),
         v2_query(None),
     ];
-    if let Some(query) = v2_queries.iter().find(|q| conn.prepare(q).is_ok()) {
+    if let Some(query) = v2_queries.iter().find(|q| conn.prepare(q).noted().is_ok()) {
         collect_opencode_rows(&conn, query, &mut acc, false);
     }
 
@@ -563,7 +567,7 @@ pub fn parse_opencode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
           AND json_extract(m.data, '$.tokens') IS NOT NULL
         ORDER BY m.id, m.session_id
     "#;
-    if conn.prepare(v1_modern_query).is_ok() {
+    if conn.prepare(v1_modern_query).noted().is_ok() {
         collect_opencode_rows(&conn, v1_modern_query, &mut acc, true);
     } else {
         collect_opencode_rows(&conn, v1_legacy_query, &mut acc, true);

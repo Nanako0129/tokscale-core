@@ -326,9 +326,13 @@ pub(crate) fn lookup(
     store.retain(|_, lane| now.duration_since(lane.used) < UNUSED_LIMIT);
     drop(store);
     // Not under the lock: a folder that is gone from the settings may be slow.
+    // A path that cannot be looked at stays known: its file may still go.
     let gone = unlisted
         .into_par_iter()
-        .filter(|path| !path.exists())
+        .filter(|path| {
+            std::fs::metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
         .collect();
     let held = found
         .into_par_iter()

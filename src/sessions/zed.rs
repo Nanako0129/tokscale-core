@@ -11,6 +11,7 @@
 
 use super::utils::parse_timestamp_str;
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::source_health::NoteSqlite;
 use crate::TokenBreakdown;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -34,7 +35,7 @@ struct ZedThreadRow {
 }
 
 pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
-    let conn = match Connection::open_with_flags(
+    let conn = match crate::source_health::open_sqlite(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
@@ -48,9 +49,12 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Vec::new();
         }
     };
+    if !crate::source_health::sqlite_is_readable(&conn) {
+        return Vec::new();
+    }
 
     let query = build_threads_query(&conn);
-    let mut stmt = match conn.prepare(&query) {
+    let mut stmt = match conn.prepare(&query).noted() {
         Ok(stmt) => stmt,
         Err(err) => {
             warn!(
@@ -62,17 +66,20 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok(ZedThreadRow {
-            id: row.get(0)?,
-            updated_at: row.get(1)?,
-            created_at: row.get(2)?,
-            folder_paths: row.get(3)?,
-            folder_paths_order: row.get(4)?,
-            data_type: row.get(5)?,
-            data: row.get(6)?,
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok(ZedThreadRow {
+                id: row.get(0)?,
+                updated_at: row.get(1)?,
+                created_at: row.get(2)?,
+                folder_paths: row.get(3)?,
+                folder_paths_order: row.get(4)?,
+                data_type: row.get(5)?,
+                data: row.get(6)?,
+            })
         })
-    }) {
+        .noted()
+    {
         Ok(rows) => rows,
         Err(err) => {
             warn!(
@@ -84,7 +91,7 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => parse_thread_row(db_path, row),
         Err(err) => {
             warn!(
@@ -118,17 +125,17 @@ fn optional_column(columns: &HashSet<String>, column: &'static str) -> &'static 
 }
 
 fn thread_columns(conn: &Connection) -> HashSet<String> {
-    let mut stmt = match conn.prepare("PRAGMA table_info(threads)") {
+    let mut stmt = match conn.prepare("PRAGMA table_info(threads)").noted() {
         Ok(stmt) => stmt,
         Err(_) => return HashSet::new(),
     };
 
-    let rows = match stmt.query_map([], |row| row.get::<_, String>(1)) {
+    let rows = match stmt.query_map([], |row| row.get::<_, String>(1)).noted() {
         Ok(rows) => rows,
         Err(_) => return HashSet::new(),
     };
 
-    rows.filter_map(Result::ok).collect()
+    rows.map(NoteSqlite::noted).filter_map(Result::ok).collect()
 }
 
 fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage> {

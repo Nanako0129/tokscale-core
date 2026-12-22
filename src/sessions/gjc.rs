@@ -25,7 +25,7 @@ use super::{normalize_workspace_key, workspace_label_from_key, CostSource, Unifi
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 /// A single JSONL entry. The `session` header reuses `id`/`timestamp`/`cwd`;
@@ -111,7 +111,7 @@ fn derive_dedup_key(
 /// Per-line parse: malformed/partial/legacy lines are skipped, never aborting
 /// the file. The `session` header and `service_tier_change` lines emit nothing.
 pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
@@ -126,7 +126,7 @@ pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut workspace_key: Option<String> = None;
     let mut workspace_label: Option<String> = None;
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,

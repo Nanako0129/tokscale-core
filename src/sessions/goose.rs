@@ -7,8 +7,8 @@
 //! - Custom: `$GOOSE_PATH_ROOT/data/sessions/sessions.db`
 
 use super::UnifiedMessage;
+use crate::source_health::NoteSqlite;
 use crate::{provider_identity, TokenBreakdown};
-use rusqlite::Connection;
 use serde::Deserialize;
 use std::path::Path;
 use tracing::warn;
@@ -71,11 +71,11 @@ fn parse_created_at(s: &str) -> f64 {
 }
 
 pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
-    let conn = match Connection::open_with_flags(
+    let conn = match crate::source_health::open_sqlite(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        Ok(c) => c,
+        Ok(conn) => conn,
         Err(err) => {
             warn!(
                 db_path = %db_path.display(),
@@ -85,6 +85,9 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Vec::new();
         }
     };
+    if !crate::source_health::sqlite_is_readable(&conn) {
+        return Vec::new();
+    }
 
     let query = r#"
         SELECT
@@ -103,7 +106,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
           AND TRIM(model_config_json) != ''
     "#;
 
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(s) => s,
         Err(err) => {
             warn!(
@@ -115,20 +118,23 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-            row.get::<_, Option<i64>>(5)?,
-            row.get::<_, Option<i64>>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-            row.get::<_, Option<i64>>(8)?,
-            row.get::<_, Option<i64>>(9)?,
-        ))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+            ))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(err) => {
             warn!(
@@ -140,7 +146,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => Some(row),
         Err(err) => {
             warn!(

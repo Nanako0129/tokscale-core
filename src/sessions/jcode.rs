@@ -233,7 +233,7 @@ fn parse_jcode_messages(
 }
 
 pub fn parse_jcode_file(path: &Path) -> Vec<UnifiedMessage> {
-    let mut data = match std::fs::read(path) {
+    let mut data = match crate::source_health::read(path) {
         Ok(data) => data,
         Err(_) => return Vec::new(),
     };
@@ -281,10 +281,10 @@ pub fn parse_jcode_file(path: &Path) -> Vec<UnifiedMessage> {
     }
 
     let journal_path = jcode_journal_path(path);
-    if let Ok(file) = std::fs::File::open(&journal_path) {
-        use std::io::{BufRead, BufReader};
+    if let Ok(file) = crate::source_health::open(&journal_path) {
+        use std::io::BufReader;
         let journal_fallback_timestamp = file_modified_timestamp_ms(&journal_path);
-        for (line_index, line) in BufReader::new(file).lines().enumerate() {
+        for (line_index, line) in crate::sessions::utils::readable_lines(BufReader::new(file)).enumerate() {
             let Ok(line) = line else {
                 continue;
             };

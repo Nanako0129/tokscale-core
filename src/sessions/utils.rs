@@ -6,6 +6,17 @@ use std::io::BufRead;
 use std::path::Path;
 use std::time::SystemTime;
 
+/// `lines()` that ends at an error it cannot get past. A line that is not UTF-8
+/// costs only itself; any other error consumes nothing, so `Lines` would return
+/// it for ever to a caller that skips errors.
+pub(crate) fn readable_lines<R: BufRead>(
+    reader: R,
+) -> impl Iterator<Item = std::io::Result<String>> {
+    reader.lines().take_while(|line| {
+        !matches!(line, Err(error) if error.kind() != std::io::ErrorKind::InvalidData)
+    })
+}
+
 /// Iterate a reader line by line without letting one undecodable byte discard
 /// the rest of the stream (upstream `cfe1304a`, #1031).
 ///
@@ -157,17 +168,18 @@ pub(crate) fn file_modified_timestamp_ms(path: &Path) -> i64 {
 /// Open a SQLite file for read-only access with no mutex (single-threaded parser use).
 /// Returns `None` if the file cannot be opened — the caller treats that as "no sessions".
 pub(crate) fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
-    Connection::open_with_flags(
+    let connection = crate::source_health::open_sqlite(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
+    .ok()?;
+    crate::source_health::sqlite_is_readable(&connection).then_some(connection)
 }
 
 /// Read a file into bytes, returning `None` on any I/O error instead of propagating.
 /// Used by parsers that treat missing/unreadable session files as "no data".
 pub(crate) fn read_file_or_none(path: &Path) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+    crate::source_health::read(path).ok()
 }
 
 /// Back-calculate a start anchor from a recorded end timestamp and elapsed

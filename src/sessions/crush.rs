@@ -13,6 +13,7 @@
 
 use super::utils::open_readonly_sqlite;
 use super::UnifiedMessage;
+use crate::source_health::NoteSqlite;
 use crate::TokenBreakdown;
 use chrono::{Local, TimeZone};
 use rusqlite::Connection;
@@ -139,24 +140,27 @@ fn load_root_sessions(conn: &Connection) -> Vec<CrushSession> {
         ORDER BY created_at ASC
     "#;
 
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(stmt) => stmt,
         Err(_) => return Vec::new(),
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok(CrushSession {
-            id: row.get(0)?,
-            cost: row.get::<_, Option<f64>>(1)?,
-            created_at: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            updated_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok(CrushSession {
+                id: row.get(0)?,
+                cost: row.get::<_, Option<f64>>(1)?,
+                created_at: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                updated_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            })
         })
-    }) {
+        .noted()
+    {
         Ok(rows) => rows,
         Err(_) => return Vec::new(),
     };
 
-    rows.flatten().collect()
+    rows.flat_map(NoteSqlite::noted).collect()
 }
 
 fn load_assistant_buckets(conn: &Connection) -> HashMap<String, Vec<DayBucket>> {
@@ -179,23 +183,26 @@ fn load_assistant_buckets(conn: &Connection) -> HashMap<String, Vec<DayBucket>> 
         ORDER BY st.root_session_id ASC, m.created_at ASC
     "#;
 
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(stmt) => stmt,
         Err(_) => return HashMap::new(),
     };
 
-    let rows = match stmt.query_map([], |row| {
-        let session_id: String = row.get(0)?;
-        let created_at: i64 = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
-        Ok((session_id, created_at))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            let session_id: String = row.get(0)?;
+            let created_at: i64 = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
+            Ok((session_id, created_at))
+        })
+        .noted()
+    {
         Ok(rows) => rows,
         Err(_) => return HashMap::new(),
     };
 
     let mut session_days: HashMap<String, BTreeMap<String, DayBucket>> = HashMap::new();
 
-    for row in rows.flatten() {
+    for row in rows.flat_map(NoteSqlite::noted) {
         let (session_id, created_at) = row;
         let Some(timestamp_ms) = normalize_crush_timestamp_ms(created_at) else {
             continue;

@@ -304,7 +304,7 @@ pub fn parse_grok_updates_file(path: &Path) -> Vec<UnifiedMessage> {
     }
 
     let metadata = read_metadata(path);
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };
@@ -745,7 +745,7 @@ pub fn parse_grok_unified_log_file(path: &Path) -> Vec<UnifiedMessage> {
         return Vec::new();
     }
 
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };
@@ -755,7 +755,7 @@ pub fn parse_grok_unified_log_file(path: &Path) -> Vec<UnifiedMessage> {
 
 #[cfg(test)]
 fn parse_grok_unified_log_file_with_prefix(path: &Path, prefix_len: u64) -> Vec<UnifiedMessage> {
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match crate::source_health::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };
@@ -764,7 +764,7 @@ fn parse_grok_unified_log_file_with_prefix(path: &Path, prefix_len: u64) -> Vec<
 
 fn parse_grok_unified_log_snapshot(
     path: &Path,
-    file: &mut std::fs::File,
+    file: &mut crate::source_health::SourceFile,
     prefix_len: u64,
 ) -> Vec<UnifiedMessage> {
     let fallback_timestamp = file_modified_timestamp_ms(path);
@@ -982,7 +982,7 @@ fn parse_grok_unified_log_snapshot(
 }
 
 fn collect_unified_child_evidence(
-    file: &mut std::fs::File,
+    file: &mut crate::source_health::SourceFile,
     prefix_len: u64,
 ) -> UnifiedChildEvidence {
     let mut evidence = UnifiedChildEvidence::default();
@@ -1356,7 +1356,7 @@ fn read_metadata(path: &Path) -> GrokMetadata {
 }
 
 fn read_signals_metadata(path: &Path, metadata: &mut GrokMetadata) {
-    let Some(data) = read_file_or_none(path) else {
+    let Some(data) = std::fs::read(path).ok() else {
         return;
     };
     let Ok(value) = serde_json::from_slice::<Value>(&data) else {
@@ -1369,7 +1369,7 @@ fn read_signals_metadata(path: &Path, metadata: &mut GrokMetadata) {
 }
 
 fn read_summary_metadata(path: &Path, metadata: &mut GrokMetadata) {
-    let Some(data) = read_file_or_none(path) else {
+    let Some(data) = std::fs::read(path).ok() else {
         return;
     };
     let Ok(value) = serde_json::from_slice::<Value>(&data) else {

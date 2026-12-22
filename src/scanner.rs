@@ -9,9 +9,11 @@ use walkdir::WalkDir;
 
 use crate::clients::{ClientId, PathRoot};
 use crate::sessions::{normalize_workspace_key, workspace_label_from_key};
+use crate::source_health::{classify_io, note_io, watch, ReadErrorClass};
 use crate::{ResolvedLocalSourceContext, SourceContextUnavailable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Mutex;
 
 /// Source-affecting environment variables read directly by scanner resolvers
 /// rather than through a client's `PathRoot` definition.
@@ -94,6 +96,15 @@ pub struct CrushDbSource {
     pub workspace_label: Option<String>,
 }
 
+/// Something discovery could not read.
+#[derive(Debug)]
+pub(crate) struct ReadFailure {
+    pub(crate) client: ClientId,
+    /// The directory or database.
+    pub(crate) path: PathBuf,
+    pub(crate) error: ReadErrorClass,
+}
+
 /// Result of scanning all session directories
 #[derive(Debug)]
 pub struct ScanResult {
@@ -122,6 +133,11 @@ pub struct ScanResult {
     pub crush_dbs: Vec<CrushDbSource>,
     /// Path to the OpenCode legacy JSON directory (for migration cache stat checks)
     pub opencode_json_dir: Option<PathBuf>,
+    /// The roots this scan walked or listed: the cache prunes a missing source
+    /// only under one of them that is still readable.
+    pub(crate) scan_roots: Vec<PathBuf>,
+    /// Directories and databases discovery could not read.
+    pub(crate) read_failures: Vec<ReadFailure>,
 }
 
 impl Default for ScanResult {
@@ -140,11 +156,52 @@ impl Default for ScanResult {
             zcode_db: None,
             crush_dbs: Vec::new(),
             opencode_json_dir: None,
+            scan_roots: Vec::new(),
+            read_failures: Vec::new(),
         }
     }
 }
 
 impl ScanResult {
+    /// Runs a discovery step that lists `directory` itself, recording it as a
+    /// scan root and any failure to read it. An excluded directory is not
+    /// listed.
+    fn listing<T: Default>(
+        &mut self,
+        client: ClientId,
+        directory: &Path,
+        exclusions: &ScanExclusions,
+        discover: impl FnOnce() -> T,
+    ) -> T {
+        if exclusions.excludes(client, directory) {
+            return T::default();
+        }
+        let (value, error) = watch(discover);
+        self.scan_roots.push(directory.to_path_buf());
+        if let Some(error) = error {
+            self.read_failures.push(ReadFailure {
+                client,
+                path: directory.to_path_buf(),
+                error,
+            });
+        }
+        value
+    }
+
+    /// Claude roots are also discovered by listing these two directories.
+    fn check_claude_discovery_roots(&mut self, home_dir: &Path, exclusions: &ScanExclusions) {
+        for directory in [
+            home_dir.join("Library/Application Support/Claude/local-agent-mode-sessions"),
+            home_dir.join(".cc-mirror"),
+        ] {
+            self.listing(ClientId::Claude, &directory, exclusions, || {
+                if let Err(error) = std::fs::read_dir(&directory) {
+                    note_io(&error);
+                }
+            });
+        }
+    }
+
     pub fn get(&self, client: ClientId) -> &Vec<PathBuf> {
         &self.files[client as usize]
     }
@@ -260,11 +317,11 @@ pub fn headless_roots(home_dir: &str) -> Vec<PathBuf> {
 /// way but still follows a linked `events.jsonl` inside a real one (it
 /// reads metadata from it, not usage).
 fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(session_state_dir) else {
+    let Ok(entries) = std::fs::read_dir(session_state_dir).inspect_err(note_io) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
+        .filter_map(|entry| entry.inspect_err(note_io).ok())
         .filter_map(|entry| {
             // `DirEntry::file_type` does not follow a symlink.
             let file_type = entry.file_type().ok()?;
@@ -272,6 +329,7 @@ fn discover_copilot_session_state_files(session_state_dir: &Path) -> Vec<PathBuf
             if file_type.is_dir() {
                 let events = path.join("events.jsonl");
                 std::fs::symlink_metadata(&events)
+                    .inspect_err(note_io)
                     .is_ok_and(|metadata| metadata.is_file())
                     .then_some(events)
             } else {
@@ -390,33 +448,51 @@ const SCAN_WORKER_CEILING: usize = 4;
 
 /// Walk every scan task in parallel on a pool capped at `SCAN_WORKER_CEILING`.
 /// A pool that fails to build falls back to the global pool: correct, just
-/// without the cap.
-fn run_scan_tasks<P: Send>(
+/// without the cap. Roots and unreadable directories go into `result`.
+fn run_scan_tasks<P: Send + Sync>(
     tasks: Vec<(ClientId, P, &str)>,
     root: impl Fn(&P) -> &Path + Sync,
     exclusions: &ScanExclusions,
+    result: &mut ScanResult,
 ) -> Vec<(ClientId, Vec<ScannedFile>)> {
-    let scan = |tasks: Vec<(ClientId, P, &str)>| -> Vec<(ClientId, Vec<ScannedFile>)> {
+    result
+        .scan_roots
+        .extend(tasks.iter().map(|(_, path, _)| root(path).to_path_buf()));
+    let scan = |tasks: Vec<(ClientId, P, &str)>| {
         tasks
             .into_par_iter()
             .map(|(client_id, path, pattern)| {
-                (
-                    client_id,
-                    scan_directory_path(root(&path), pattern, exclusions.for_client(client_id)),
-                )
+                let excluded = exclusions.for_client(client_id);
+                let (files, unreadable) = walk_directory(root(&path), pattern, excluded);
+                let failures: Vec<ReadFailure> = unreadable
+                    .into_iter()
+                    .map(|(directory, error)| ReadFailure {
+                        client: client_id,
+                        path: directory,
+                        error,
+                    })
+                    .collect();
+                ((client_id, files), failures)
             })
-            .collect()
+            .collect::<Vec<_>>()
     };
     let workers = std::thread::available_parallelism()
         .map_or(2, |cores| cores.get().min(SCAN_WORKER_CEILING));
-    match rayon::ThreadPoolBuilder::new()
+    let walked = match rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|i| format!("tokscale-scan-{i}"))
         .build()
     {
         Ok(pool) => pool.install(|| scan(tasks)),
         Err(_) => scan(tasks),
-    }
+    };
+    walked
+        .into_iter()
+        .map(|(files, failures)| {
+            result.read_failures.extend(failures);
+            files
+        })
+        .collect()
 }
 
 /// Scan a single directory for session files
@@ -473,8 +549,24 @@ impl FileKeys {
 }
 
 fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) -> Vec<ScannedFile> {
-    if !root_path.exists() {
-        return Vec::new();
+    walk_directory(root_path, pattern, excluded).0
+}
+
+/// The files under `root_path` matching `pattern`, and the directories the walk
+/// could not read.
+fn walk_directory(
+    root_path: &Path,
+    pattern: &str,
+    excluded: &[PathBuf],
+) -> (Vec<ScannedFile>, Vec<(PathBuf, ReadErrorClass)>) {
+    let mut unreadable = Vec::new();
+    let mut broken_links = Vec::new();
+    if prefixes_cover(excluded, &lexical_normalize(root_path), None) {
+        return (Vec::new(), unreadable);
+    }
+    if let Err(error) = std::fs::metadata(root_path) {
+        unreadable.extend(classify_io(&error).map(|class| (root_path.to_path_buf(), class)));
+        return (Vec::new(), unreadable);
     }
 
     // Sequential on purpose (upstream #1164): every caller already runs this
@@ -516,125 +608,35 @@ fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) ->
                 resolved.as_deref(),
             )
         })
-        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            entry
+                .inspect_err(|error| {
+                    let class = error.io_error().and_then(classify_io);
+                    // A directory that fails partway through its listing
+                    // names no path.
+                    if let Some(class) = class {
+                        unreadable.push((error.path().unwrap_or(root_path).to_path_buf(), class));
+                    }
+                })
+                .ok()
+        })
         .filter(|e| {
             let path = e.path();
+            // By name first: a link nothing would read is not looked at.
+            if !file_matches_pattern(root_path, path, pattern) {
+                return false;
+            }
             // WalkDir already knows the entry type from the directory read, so
             // trust it for the common regular-file case and avoid a redundant
             // stat() per file. Symlinks still follow metadata to preserve the
             // existing file-symlink behavior.
             let file_type = e.file_type();
-            let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
-            if !is_file {
-                return false;
-            }
-
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            let is_in_archive_dir = path.components().any(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("archive")
-            });
-
-            match pattern {
-                "*.json" => file_name.ends_with(".json"),
-                "*.json|*.jsonl" => file_name.ends_with(".json") || file_name.ends_with(".jsonl"),
-                "*.jsonl" => file_name.ends_with(".jsonl"),
-                // OpenClaw: also match archived transcripts
-                // (<uuid>.jsonl.deleted.<ts>, <uuid>.jsonl.reset.<ts>) and
-                // zstd archives (<uuid>.jsonl.zst, upstream #1285). Codex
-                // shares this arm for its own `rollout-*.jsonl.zst` archives
-                // (upstream #1423); it writes none of the other forms. Compaction
-                // checkpoint snapshots are OpenClaw's own bookkeeping, not
-                // usage, and are excluded first so an archived checkpoint
-                // cannot slip in as a copy (upstream #1293).
-                "*.jsonl*" => {
-                    !is_openclaw_compaction_checkpoint(file_name)
-                        && (file_name.ends_with(".jsonl")
-                            || file_name.ends_with(".jsonl.zst")
-                            || file_name.contains(".jsonl.deleted.")
-                            || file_name.contains(".jsonl.reset."))
-                }
-                "*.csv" => file_name.ends_with(".csv"),
-                "usage*.csv" => {
-                    if is_in_archive_dir {
-                        return false;
-                    }
-
-                    if file_name == "usage.csv" {
-                        return true;
-                    }
-
-                    // Accept only per-account files: usage.<account>.csv
-                    if !file_name.starts_with("usage.") || !file_name.ends_with(".csv") {
-                        return false;
-                    }
-
-                    // Exclude legacy backups like usage.backup-<ts>.csv
-                    if file_name.starts_with("usage.backup") {
-                        return false;
-                    }
-
-                    true
-                }
-                // Cursor cache: JSON is the current format, CSV is legacy. Both
-                // are matched so a cache written before the JSON switch still
-                // parses; sibling de-duplication (JSON wins) happens after the
-                // scan so a co-existing CSV never double-counts (upstream #1247).
-                "usage*.json|usage*.csv" => {
-                    if is_in_archive_dir {
-                        return false;
-                    }
-
-                    if !file_name.starts_with("usage.")
-                        || !(file_name.ends_with(".json") || file_name.ends_with(".csv"))
-                    {
-                        return false;
-                    }
-
-                    // Excludes backups like usage.backup-<ts>.csv; non-usage
-                    // files such as usage.last-sync-attempt fail the suffix test.
-                    !file_name.starts_with("usage.backup")
-                }
-                "session-*.json" => {
-                    file_name.starts_with("session-") && file_name.ends_with(".json")
-                }
-                // DeepSeek Harness event logs: `session.v4.jsonl.zstd`, and
-                // `session.jsonl.zstd` from before format 4.
-                "session*.jsonl.zstd" => {
-                    file_name.starts_with("session") && file_name.ends_with(".jsonl.zstd")
-                }
-                // jcode session snapshots; the `.journal.jsonl` sidecar ends in
-                // `.jsonl` so it is correctly excluded (read as a sibling, not
-                // scanned).
-                "session_*.json" => {
-                    file_name.starts_with("session_") && file_name.ends_with(".json")
-                }
-                "T-*.json" => file_name.starts_with("T-") && file_name.ends_with(".json"),
-                "*.settings.json" => file_name.ends_with(".settings.json"),
-                "kiro-globalstorage" => is_kiro_globalstorage_artifact(root_path, path),
-                "kiro-ide-session" => is_kiro_ide_session_artifact(root_path, path),
-                "sessions.json" => file_name == "sessions.json",
-                "wire.jsonl" => file_name == "wire.jsonl",
-                // Muse Code: one `session.jsonl` per session directory at any
-                // depth under `muse/sessions/`, including `subagent/<uuid>/`.
-                "session.jsonl" => file_name == "session.jsonl",
-                "events.jsonl" => file_name == "events.jsonl",
-                // Grok Build ACP session updates and unified inference log.
-                "updates.jsonl" => file_name == "updates.jsonl",
-                "unified.jsonl" => file_name == "unified.jsonl",
-                "ui_messages.json" => file_name == "ui_messages.json",
-                "session-usage.json" => file_name == "session-usage.json",
-                "chat-messages.json" => file_name == "chat-messages.json",
-                "state.db" => file_name == "state.db",
-                "threads.db" => file_name == "threads.db",
-                // Antigravity CLI conversation databases. `ends_with(".db")`
-                // naturally rejects the `.db-wal`/`.db-shm`/`.db-journal`
-                // sidecars SQLite writes alongside the main file.
-                "*.db" => file_name.ends_with(".db"),
-                _ => false,
-            }
+            file_type.is_file()
+                || (file_type.is_symlink() && {
+                    let (is_file, error) = watch(|| is_listed_file(path));
+                    broken_links.extend(error.map(|class| (path.to_path_buf(), class)));
+                    is_file
+                })
         })
         .map(|e| {
             let resolve_alone = e.path_is_symlink() || e.depth() == 0;
@@ -645,7 +647,113 @@ fn scan_directory_path(root_path: &Path, pattern: &str, excluded: &[PathBuf]) ->
     // requirement for PathBuf) and avoids allocation. Note: ordering is byte-lexical,
     // not case-normalized (known Windows/macOS caveat for mixed-case paths).
     paths.sort_unstable();
-    paths
+    unreadable.append(&mut broken_links);
+    (paths, unreadable)
+}
+
+fn file_matches_pattern(root_path: &Path, path: &Path, pattern: &str) -> bool {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+    let is_in_archive_dir = path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("archive")
+    });
+
+    match pattern {
+        "*.json" => file_name.ends_with(".json"),
+        "*.json|*.jsonl" => file_name.ends_with(".json") || file_name.ends_with(".jsonl"),
+        "*.jsonl" => file_name.ends_with(".jsonl"),
+        // OpenClaw: also match archived transcripts
+        // (<uuid>.jsonl.deleted.<ts>, <uuid>.jsonl.reset.<ts>) and
+        // zstd archives (<uuid>.jsonl.zst, upstream #1285). Codex
+        // shares this arm for its own `rollout-*.jsonl.zst` archives
+        // (upstream #1423); it writes none of the other forms. Compaction
+        // checkpoint snapshots are OpenClaw's own bookkeeping, not
+        // usage, and are excluded first so an archived checkpoint
+        // cannot slip in as a copy (upstream #1293).
+        "*.jsonl*" => {
+            !is_openclaw_compaction_checkpoint(file_name)
+                && (file_name.ends_with(".jsonl")
+                    || file_name.ends_with(".jsonl.zst")
+                    || file_name.contains(".jsonl.deleted.")
+                    || file_name.contains(".jsonl.reset."))
+        }
+        "*.csv" => file_name.ends_with(".csv"),
+        "usage*.csv" => {
+            if is_in_archive_dir {
+                return false;
+            }
+
+            if file_name == "usage.csv" {
+                return true;
+            }
+
+            // Accept only per-account files: usage.<account>.csv
+            if !file_name.starts_with("usage.") || !file_name.ends_with(".csv") {
+                return false;
+            }
+
+            // Exclude legacy backups like usage.backup-<ts>.csv
+            if file_name.starts_with("usage.backup") {
+                return false;
+            }
+
+            true
+        }
+        // Cursor cache: JSON is the current format, CSV is legacy. Both
+        // are matched so a cache written before the JSON switch still
+        // parses; sibling de-duplication (JSON wins) happens after the
+        // scan so a co-existing CSV never double-counts (upstream #1247).
+        "usage*.json|usage*.csv" => {
+            if is_in_archive_dir {
+                return false;
+            }
+
+            if !file_name.starts_with("usage.")
+                || !(file_name.ends_with(".json") || file_name.ends_with(".csv"))
+            {
+                return false;
+            }
+
+            // Excludes backups like usage.backup-<ts>.csv; non-usage
+            // files such as usage.last-sync-attempt fail the suffix test.
+            !file_name.starts_with("usage.backup")
+        }
+        "session-*.json" => file_name.starts_with("session-") && file_name.ends_with(".json"),
+        // DeepSeek Harness event logs: `session.v4.jsonl.zstd`, and
+        // `session.jsonl.zstd` from before format 4.
+        "session*.jsonl.zstd" => {
+            file_name.starts_with("session") && file_name.ends_with(".jsonl.zstd")
+        }
+        // jcode session snapshots; the `.journal.jsonl` sidecar ends in
+        // `.jsonl` so it is correctly excluded (read as a sibling, not
+        // scanned).
+        "session_*.json" => file_name.starts_with("session_") && file_name.ends_with(".json"),
+        "T-*.json" => file_name.starts_with("T-") && file_name.ends_with(".json"),
+        "*.settings.json" => file_name.ends_with(".settings.json"),
+        "kiro-globalstorage" => is_kiro_globalstorage_artifact(root_path, path),
+        "kiro-ide-session" => is_kiro_ide_session_artifact(root_path, path),
+        "sessions.json" => file_name == "sessions.json",
+        "wire.jsonl" => file_name == "wire.jsonl",
+        // Muse Code: one `session.jsonl` per session directory at any
+        // depth under `muse/sessions/`, including `subagent/<uuid>/`.
+        "session.jsonl" => file_name == "session.jsonl",
+        "events.jsonl" => file_name == "events.jsonl",
+        // Grok Build ACP session updates and unified inference log.
+        "updates.jsonl" => file_name == "updates.jsonl",
+        "unified.jsonl" => file_name == "unified.jsonl",
+        "ui_messages.json" => file_name == "ui_messages.json",
+        "session-usage.json" => file_name == "session-usage.json",
+        "chat-messages.json" => file_name == "chat-messages.json",
+        "state.db" => file_name == "state.db",
+        "threads.db" => file_name == "threads.db",
+        // Antigravity CLI conversation databases. `ends_with(".db")`
+        // naturally rejects the `.db-wal`/`.db-shm`/`.db-journal`
+        // sidecars SQLite writes alongside the main file.
+        "*.db" => file_name.ends_with(".db"),
+        _ => false,
+    }
 }
 
 /// Parse a `TOKSCALE_EXTRA_DIRS`-formatted string into (ClientId, path) pairs.
@@ -742,7 +850,10 @@ pub fn built_in_extra_scan_paths_for(
 ///
 /// `read_dir` keeps discovery intentionally shallow: only immediate children
 /// of the root home's `profiles/` directory are considered.
-pub(crate) fn discover_hermes_profile_state_dbs(hermes_home: &Path) -> Vec<PathBuf> {
+pub(crate) fn discover_hermes_profile_state_dbs(
+    hermes_home: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     let is_profile_scoped = |path: &Path| {
         path.parent()
             .and_then(Path::file_name)
@@ -755,11 +866,12 @@ pub(crate) fn discover_hermes_profile_state_dbs(hermes_home: &Path) -> Vec<PathB
     }
 
     let mut dbs: Vec<PathBuf> = std::fs::read_dir(hermes_home.join("profiles"))
+        .inspect_err(note_io)
         .into_iter()
-        .flat_map(|entries| entries.filter_map(|entry| entry.ok()))
+        .flat_map(|entries| entries.filter_map(|entry| entry.inspect_err(note_io).ok()))
         .filter_map(|entry| {
             let state_db = entry.path().join("state.db");
-            state_db.is_file().then_some(state_db)
+            (allowed(&state_db) && is_listed_file(&state_db)).then_some(state_db)
         })
         .collect();
     dbs.sort_unstable();
@@ -877,18 +989,18 @@ struct CrushProject {
 ///
 /// Returns a sorted, deterministic list for stable downstream behavior.
 pub(crate) fn discover_opencode_dbs(data_dir: &Path) -> Vec<PathBuf> {
-    let entries = match std::fs::read_dir(data_dir) {
+    let entries = match std::fs::read_dir(data_dir).inspect_err(note_io) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
 
     let mut dbs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.inspect_err(note_io).ok())
         .filter_map(|entry| {
             let file_type = entry.file_type().ok()?;
             if !file_type.is_file() {
                 // Could be a symlink — accept it if it resolves to a file.
-                if !entry.path().is_file() {
+                if !is_listed_file(&entry.path()) {
                     return None;
                 }
             }
@@ -932,9 +1044,17 @@ fn is_opencode_db_filename(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn crush_db_path(data_dir: &Path) -> Option<PathBuf> {
+fn crush_db_path(data_dir: &Path, allowed: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let candidate = data_dir.join("crush.db");
-    candidate.is_file().then_some(candidate)
+    (allowed(&candidate) && is_listed_file(&candidate)).then_some(candidate)
+}
+
+/// `Path::is_file` for a candidate source: one that cannot be looked at is noted
+/// rather than silently taken for absent.
+fn is_listed_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .inspect_err(note_io)
+        .is_ok_and(|metadata| metadata.is_file())
 }
 
 fn resolve_crush_data_dir(project: &CrushProject, relative_base: Option<&Path>) -> PathBuf {
@@ -951,8 +1071,12 @@ fn resolve_crush_data_dir(project: &CrushProject, relative_base: Option<&Path>) 
     }
 }
 
-fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Vec<CrushDbSource> {
-    let registry = match std::fs::read_to_string(registry_path) {
+fn scan_crush_registry(
+    registry_path: &Path,
+    relative_base: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<CrushDbSource> {
+    let registry = match crate::source_health::read_to_string(registry_path) {
         Ok(contents) => contents,
         Err(_) => return Vec::new(),
     };
@@ -966,7 +1090,8 @@ fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Ve
         .into_iter()
         .filter_map(|project| serde_json::from_value::<CrushProject>(project).ok())
         .filter_map(|project| {
-            let db_path = crush_db_path(&resolve_crush_data_dir(&project, relative_base))?;
+            let data_dir = resolve_crush_data_dir(&project, relative_base);
+            let db_path = crush_db_path(&data_dir, allowed)?;
             let workspace_key = normalize_workspace_key(&project.path);
             let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
             Some(CrushDbSource {
@@ -978,13 +1103,17 @@ fn scan_crush_registry(registry_path: &Path, relative_base: Option<&Path>) -> Ve
         .collect()
 }
 
-fn discover_crush_dbs(home_dir: &str, use_env_roots: bool) -> Vec<CrushDbSource> {
+fn discover_crush_dbs(
+    home_dir: &str,
+    use_env_roots: bool,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<CrushDbSource> {
     let registry_path = PathBuf::from(
         ClientId::Crush
             .data()
             .resolve_path_with_env_strategy(home_dir, use_env_roots),
     );
-    let mut dbs = scan_crush_registry(&registry_path, None);
+    let mut dbs = scan_crush_registry(&registry_path, None, allowed);
     dbs.sort_by(|a, b| a.db_path.cmp(&b.db_path));
     dbs.dedup_by(|a, b| a.db_path == b.db_path);
     dbs
@@ -1063,7 +1192,7 @@ fn discover_orca_agy_conversation_dirs(sessions_dir: &Path) -> Vec<PathBuf> {
     if !root_meta.is_dir() {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+    let Ok(entries) = std::fs::read_dir(sessions_dir).inspect_err(note_io) else {
         return Vec::new();
     };
     let mut dirs = Vec::new();
@@ -1232,6 +1361,8 @@ fn grok_unified_log_path_from_updates(updates_path: &Path) -> Option<PathBuf> {
 /// (the walk of that directory is skipped).
 #[derive(Default)]
 struct ScanExclusions {
+    /// Database candidates that could not even be looked at.
+    unreadable: Mutex<Vec<(ClientId, PathBuf, ReadErrorClass)>>,
     /// Indexed by `ClientId as usize`; empty when nothing is excluded.
     by_client: Vec<Vec<PathBuf>>,
 }
@@ -1254,7 +1385,10 @@ impl ScanExclusions {
                 }
             }
         }
-        Self { by_client }
+        Self {
+            by_client,
+            unreadable: Mutex::default(),
+        }
     }
 
     fn for_client(&self, client_id: ClientId) -> &[PathBuf] {
@@ -1281,11 +1415,40 @@ impl ScanExclusions {
     /// An existing file that is not excluded: what a database candidate must
     /// be to be chosen.
     fn usable(&self, client_id: ClientId, path: &Path) -> bool {
-        path.is_file() && !self.excludes(client_id, path)
+        !self.excludes(client_id, path) && self.looks_like_file(client_id, path)
+    }
+
+    fn looks_like_file(&self, client_id: ClientId, path: &Path) -> bool {
+        let (is_file, error) = watch(|| is_listed_file(path));
+        if let Some(error) = error {
+            self.unreadable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((client_id, path.to_path_buf(), error));
+        }
+        is_file
+    }
+
+    fn report_unreadable(&self, result: &mut ScanResult) {
+        let mut unreadable = self
+            .unreadable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        result
+            .read_failures
+            .extend(
+                unreadable
+                    .drain(..)
+                    .map(|(client, path, error)| ReadFailure {
+                        client,
+                        path,
+                        error,
+                    }),
+            );
     }
 
     fn usable_with(&self, client_id: ClientId, path: &Path, canonical: Option<&Path>) -> bool {
-        path.is_file() && !self.excludes_with(client_id, path, canonical)
+        !self.excludes_with(client_id, path, canonical) && self.looks_like_file(client_id, path)
     }
 
     /// Backstop over the finished result: every file list and every database
@@ -1313,6 +1476,9 @@ impl ScanExclusions {
             crush_dbs,
             // A stat pointer, not a source read for usage (see above).
             opencode_json_dir: _,
+            // Not sources to read.
+            scan_roots: _,
+            read_failures: _,
         } = result;
         for client_id in ClientId::iter() {
             if !self.for_client(client_id).is_empty() {
@@ -1645,7 +1811,10 @@ fn scan_all_clients_resolved_inner(
             {
                 continue;
             }
-            for conv_dir in discover_orca_agy_conversation_dirs(&sessions_root) {
+            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, &exclusions, || {
+                discover_orca_agy_conversation_dirs(&sessions_root)
+            });
+            for conv_dir in conv_dirs {
                 push(
                     ClientId::AntigravityCli,
                     conv_dir,
@@ -1714,7 +1883,10 @@ fn scan_all_clients_resolved_inner(
 
     let xdg_data = context.resolve_client_root(PathRoot::XdgData)?;
     if enabled.contains(&ClientId::OpenCode) {
-        result.opencode_dbs = discover_opencode_dbs(&xdg_data.join("opencode"));
+        let data_dir = xdg_data.join("opencode");
+        result.opencode_dbs = result.listing(ClientId::OpenCode, &data_dir, &exclusions, || {
+            discover_opencode_dbs(&data_dir)
+        });
         merge_user_opencode_db_paths(
             &mut result.opencode_dbs,
             &scanner_settings.opencode_db_paths,
@@ -1782,7 +1954,9 @@ fn scan_all_clients_resolved_inner(
 
     if enabled.contains(&ClientId::Kilo) {
         let path = context.resolve_client_path(ClientId::Kilo)?;
-        if path.exists() && !exclusions.excludes(ClientId::Kilo, &path) {
+        if !exclusions.excludes(ClientId::Kilo, &path)
+            && exclusions.looks_like_file(ClientId::Kilo, &path)
+        {
             result.kilo_db = Some(path);
         }
     }
@@ -1808,7 +1982,16 @@ fn scan_all_clients_resolved_inner(
                     extra_dbs.push(default_db);
                 }
             }
-            extra_dbs.extend(discover_hermes_profile_state_dbs(&hermes_home));
+            extra_dbs.extend(result.listing(
+                ClientId::Hermes,
+                &hermes_home.join("profiles"),
+                &exclusions,
+                || {
+                    discover_hermes_profile_state_dbs(&hermes_home, &|db| {
+                        context.admits_scan_root(db) && !exclusions.excludes(ClientId::Hermes, db)
+                    })
+                },
+            ));
         }
         extra_dbs.retain(|path| !exclusions.excludes(ClientId::Hermes, path));
         extra_dbs.sort_unstable();
@@ -1865,11 +2048,21 @@ fn scan_all_clients_resolved_inner(
 
     if enabled.contains(&ClientId::Crush) {
         let path = context.resolve_client_path(ClientId::Crush)?;
-        let mut dbs = scan_crush_registry(&path, Some(context.capture_cwd()));
         // Crush databases bypass `push`, and a registry entry's `data_dir` is
-        // file content that may be absolute, so it needs the same check.
-        dbs.retain(|db| context.admits_scan_root(&db.db_path));
-        dbs.retain(|db| !exclusions.excludes(ClientId::Crush, &db.db_path));
+        // file content that may be absolute, so each is checked before it is
+        // looked at.
+        let allowed = |db: &Path| {
+            context.admits_scan_root(db) && !exclusions.excludes(ClientId::Crush, db)
+        };
+        let (mut dbs, error) =
+            watch(|| scan_crush_registry(&path, Some(context.capture_cwd()), &allowed));
+        if let Some(error) = error {
+            result.read_failures.push(ReadFailure {
+                client: ClientId::Crush,
+                path: path.clone(),
+                error,
+            });
+        }
         dbs.sort_by(|a, b| a.db_path.cmp(&b.db_path));
         dbs.dedup_by(|a, b| a.db_path == b.db_path);
         result.crush_dbs = dbs;
@@ -1917,7 +2110,10 @@ fn scan_all_clients_resolved_inner(
         }
     }
 
-    let scan_results = run_scan_tasks(tasks, |path| path.as_path(), &exclusions);
+    if enabled.contains(&ClientId::Claude) {
+        result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
+    }
+    let scan_results = run_scan_tasks(tasks, |path| path.as_path(), &exclusions, &mut result);
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut file_keys = FileKeys::default();
     for (client_id, files) in scan_results {
@@ -1934,6 +2130,9 @@ fn scan_all_clients_resolved_inner(
             .filter_map(|path| grok_unified_log_path_from_updates(path)),
     );
     for path in grok_unified_paths {
+        result
+            .scan_roots
+            .extend(path.parent().map(Path::to_path_buf));
         let canonical = std::fs::canonicalize(&path).ok();
         let key = canonical.clone().unwrap_or_else(|| path.clone());
         if exclusions.usable_with(ClientId::Grok, &path, canonical.as_deref()) && seen.insert(key) {
@@ -1947,8 +2146,13 @@ fn scan_all_clients_resolved_inner(
         if exclusions.usable(ClientId::Copilot, &desktop_db) {
             result.copilot_desktop_db = Some(desktop_db);
         }
-        result.copilot_session_state_files =
-            discover_copilot_session_state_files(&home_dir.join(".copilot/session-state"));
+        let session_state = home_dir.join(".copilot/session-state");
+        result.copilot_session_state_files = result.listing(
+            ClientId::Copilot,
+            &session_state,
+            &exclusions,
+            || discover_copilot_session_state_files(&session_state),
+        );
         if use_env_roots && context.source_env_is_explicit("COPILOT_OTEL_FILE_EXPORTER_PATH") {
             if let Some(path) = context.source_env_path("COPILOT_OTEL_FILE_EXPORTER_PATH") {
                 let path = path.to_path_buf();
@@ -1966,6 +2170,7 @@ fn scan_all_clients_resolved_inner(
 
     prefer_cursor_json_over_csv(result.get_mut(ClientId::Cursor));
     exclusions.sweep(&mut result);
+    exclusions.report_unreadable(&mut result);
 
     Ok(result)
 }
@@ -2051,7 +2256,10 @@ fn scan_all_clients_with_env_strategy_inner(
             if exclusions.excludes(ClientId::AntigravityCli, &sessions_root) {
                 continue;
             }
-            for conv_dir in discover_orca_agy_conversation_dirs(&sessions_root) {
+            let conv_dirs = result.listing(ClientId::AntigravityCli, &sessions_root, &exclusions, || {
+                discover_orca_agy_conversation_dirs(&sessions_root)
+            });
+            for conv_dir in conv_dirs {
                 push_unique_scan_task(
                     &mut tasks,
                     &mut seen_scan_roots,
@@ -2140,7 +2348,9 @@ fn scan_all_clients_with_env_strategy_inner(
         // opencode/packages/opencode/src/storage/db.ts for the source of
         // the naming rule.
         let opencode_data_dir = PathBuf::from(format!("{}/opencode", xdg_data));
-        result.opencode_dbs = discover_opencode_dbs(&opencode_data_dir);
+        result.opencode_dbs = result.listing(ClientId::OpenCode, &opencode_data_dir, &exclusions, || {
+            discover_opencode_dbs(&opencode_data_dir)
+        });
 
         // Merge user-configured `scanner.opencodeDbPaths` here, INSIDE the
         // `enabled.contains(&ClientId::OpenCode)` guard, so a request like
@@ -2272,8 +2482,8 @@ fn scan_all_clients_with_env_strategy_inner(
         let kilo_db_path = ClientId::Kilo
             .data()
             .resolve_path_with_env_strategy(home_dir, use_env_roots);
-        if std::path::Path::new(&kilo_db_path).exists()
-            && !exclusions.excludes(ClientId::Kilo, std::path::Path::new(&kilo_db_path))
+        if !exclusions.excludes(ClientId::Kilo, std::path::Path::new(&kilo_db_path))
+            && exclusions.looks_like_file(ClientId::Kilo, std::path::Path::new(&kilo_db_path))
         {
             result.kilo_db = Some(PathBuf::from(kilo_db_path));
         }
@@ -2290,7 +2500,16 @@ fn scan_all_clients_with_env_strategy_inner(
                     extra_dbs.push(default_db);
                 }
             }
-            extra_dbs.extend(discover_hermes_profile_state_dbs(&hermes_home));
+            extra_dbs.extend(result.listing(
+                ClientId::Hermes,
+                &hermes_home.join("profiles"),
+                &exclusions,
+                || {
+                    discover_hermes_profile_state_dbs(&hermes_home, &|db| {
+                        !exclusions.excludes(ClientId::Hermes, db)
+                    })
+                },
+            ));
         }
         extra_dbs.retain(|path| !exclusions.excludes(ClientId::Hermes, path));
         extra_dbs.sort_unstable();
@@ -2376,10 +2595,21 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::Crush) {
-        result.crush_dbs = discover_crush_dbs(home_dir, use_env_roots);
-        result
-            .crush_dbs
-            .retain(|db| !exclusions.excludes(ClientId::Crush, &db.db_path));
+        let allowed = |db: &Path| !exclusions.excludes(ClientId::Crush, db);
+        let (crush_dbs, error) =
+            watch(|| discover_crush_dbs(home_dir, use_env_roots, &allowed));
+        result.crush_dbs = crush_dbs;
+        if let Some(error) = error {
+            result.read_failures.push(ReadFailure {
+                client: ClientId::Crush,
+                path: PathBuf::from(
+                    ClientId::Crush
+                        .data()
+                        .resolve_path_with_env_strategy(home_dir, use_env_roots),
+                ),
+                error,
+            });
+        }
     }
 
     if enabled.contains(&ClientId::Kiro) {
@@ -2441,7 +2671,15 @@ fn scan_all_clients_with_env_strategy_inner(
         }
     }
 
-    let scan_results = run_scan_tasks(tasks, |path| Path::new(path.as_str()), &exclusions);
+    if enabled.contains(&ClientId::Claude) {
+        result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
+    }
+    let scan_results = run_scan_tasks(
+        tasks,
+        |path| Path::new(path.as_str()),
+        &exclusions,
+        &mut result,
+    );
 
     // Aggregate results, deduplicating physical files across overlapping roots.
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -2462,6 +2700,9 @@ fn scan_all_clients_with_env_strategy_inner(
     );
 
     for path in grok_unified_paths {
+        result
+            .scan_roots
+            .extend(path.parent().map(Path::to_path_buf));
         let canonical = std::fs::canonicalize(&path).ok();
         let key = canonical.clone().unwrap_or_else(|| path.clone());
         if exclusions.usable_with(ClientId::Grok, &path, canonical.as_deref()) && seen.insert(key) {
@@ -2475,8 +2716,12 @@ fn scan_all_clients_with_env_strategy_inner(
         if exclusions.usable(ClientId::Copilot, &desktop_db) {
             result.copilot_desktop_db = Some(desktop_db);
         }
-        result.copilot_session_state_files = discover_copilot_session_state_files(
-            &PathBuf::from(home_dir).join(".copilot/session-state"),
+        let session_state = PathBuf::from(home_dir).join(".copilot/session-state");
+        result.copilot_session_state_files = result.listing(
+            ClientId::Copilot,
+            &session_state,
+            &exclusions,
+            || discover_copilot_session_state_files(&session_state),
         );
 
         if let Some(path) = copilot_exporter_path_with_env_strategy(use_env_roots) {
@@ -2494,6 +2739,7 @@ fn scan_all_clients_with_env_strategy_inner(
 
     prefer_cursor_json_over_csv(result.get_mut(ClientId::Cursor));
     exclusions.sweep(&mut result);
+    exclusions.report_unreadable(&mut result);
 
     result
 }
@@ -4719,6 +4965,8 @@ mod tests {
                 workspace_label: None,
             }],
             opencode_json_dir: None,
+            scan_roots: Vec::new(),
+            read_failures: Vec::new(),
         };
         let settings = ScannerSettings {
             excluded_scan_paths: ClientId::iter()
@@ -4741,6 +4989,9 @@ mod tests {
             zcode_db,
             crush_dbs,
             opencode_json_dir: _,
+            // Not sources to read.
+            scan_roots: _,
+            read_failures: _,
         } = result;
         assert!(files.iter().all(Vec::is_empty), "file list left populated");
         assert!(opencode_dbs.is_empty() && crush_dbs.is_empty());
@@ -5929,7 +6180,7 @@ mod tests {
         .to_string();
         setup_mock_crush_registry(&registry_path, &projects_json);
 
-        let result = scan_crush_registry(&registry_path, None);
+        let result = scan_crush_registry(&registry_path, None, &|_| true);
         assert_eq!(
             result,
             vec![
@@ -5968,7 +6219,7 @@ mod tests {
         .to_string();
         setup_mock_crush_registry(&registry_path, &projects_json);
 
-        let result = scan_crush_registry(&registry_path, None);
+        let result = scan_crush_registry(&registry_path, None, &|_| true);
         assert_eq!(
             result,
             vec![CrushDbSource {
@@ -6003,7 +6254,7 @@ mod tests {
         _xdg.set("XDG_DATA_HOME", &xdg);
         let _cwd = CwdGuard::change(&nested);
 
-        let result = discover_crush_dbs(home.to_str().unwrap(), false);
+        let result = discover_crush_dbs(home.to_str().unwrap(), false, &|_| true);
         assert!(result.is_empty());
     }
 
