@@ -247,7 +247,14 @@ struct Held {
     used: Instant,
 }
 
-type Store = HashMap<Lane, HashMap<PathBuf, Held>>;
+#[derive(Default)]
+struct HeldLane {
+    sources: HashMap<PathBuf, Held>,
+    /// Every path scanned so far that has not been seen deleted.
+    known: HashSet<PathBuf>,
+}
+
+type Store = HashMap<Lane, HeldLane>;
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
 /// A source no scan asked for in this long was deleted, or its folder was
@@ -258,37 +265,70 @@ fn lock() -> MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// For each path, its held source if every file it came from is unchanged.
-/// All misses when holding is off. `shards` as for [`HotSource::build`].
+#[derive(Default)]
+pub(crate) struct Lookup {
+    /// For each path, its held source if every file it came from is unchanged.
+    pub held: Vec<Option<Arc<HotSource>>>,
+    /// Paths of earlier scans that no longer exist. Their cache entries have
+    /// to go before a new file can take the path and inherit their history.
+    pub deleted: Vec<PathBuf>,
+}
+
+/// All misses when holding is off. `shards` as for [`HotSource::build`]. What
+/// is held for a path that `may_hold` turns down is dropped.
 pub(crate) fn lookup(
     lane: &Lane,
     paths: &[PathBuf],
     shards: Option<&ShardStamps>,
-) -> Vec<Option<Arc<HotSource>>> {
+    may_hold: &dyn Fn(&Path) -> bool,
+) -> Lookup {
     use rayon::prelude::*;
     let mut found: Vec<Option<Arc<HotSource>>> = vec![None; paths.len()];
-    if !is_enabled() {
-        return found;
-    }
     let mut store = lock();
+    // Checked under the lock `set_enabled` clears under.
+    if !is_enabled() {
+        return Lookup {
+            held: found,
+            deleted: Vec::new(),
+        };
+    }
     let now = Instant::now();
-    if let Some(held) = store.get_mut(lane) {
-        for (path, slot) in paths.iter().zip(&mut found) {
-            if let Some(held) = held.get_mut(path) {
-                held.used = now;
-                *slot = Some(Arc::clone(&held.source));
-            }
+    let this = store.entry(lane.clone()).or_default();
+    for (path, slot) in paths.iter().zip(&mut found) {
+        if !may_hold(path) {
+            this.sources.remove(path);
+        } else if let Some(held) = this.sources.get_mut(path) {
+            held.used = now;
+            *slot = Some(Arc::clone(&held.source));
+        }
+    }
+    let scanned: HashSet<&PathBuf> = paths.iter().collect();
+    let deleted: Vec<PathBuf> = this
+        .known
+        .iter()
+        .filter(|path| !scanned.contains(path) && !path.exists())
+        .cloned()
+        .collect();
+    for path in &deleted {
+        this.known.remove(path);
+        this.sources.remove(path);
+    }
+    for path in paths {
+        if !this.known.contains(path) {
+            this.known.insert(path.clone());
         }
     }
     store.retain(|_, held| {
-        held.retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
-        !held.is_empty()
+        held.sources
+            .retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
+        !held.sources.is_empty() || !held.known.is_empty()
     });
     drop(store);
-    found
+    let held = found
         .into_par_iter()
         .map(|source| source.filter(|source| source.is_current(shards)))
-        .collect()
+        .collect();
+    Lookup { held, deleted }
 }
 
 pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {
@@ -302,7 +342,7 @@ pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {
     }
     let held = store.entry(lane.clone()).or_default();
     let used = Instant::now();
-    held.extend(built.into_iter().map(|(path, source)| {
+    held.sources.extend(built.into_iter().map(|(path, source)| {
         let source = Arc::new(source);
         (path, Held { source, used })
     }));

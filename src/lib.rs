@@ -4369,31 +4369,37 @@ impl HeldClaude {
 
 /// A cache with only the shards of the sources that are not held, or `None`
 /// when nothing is held yet or those shards are a large part of the namespace.
-/// The namespace load used then also prunes entries of deleted sources, and
-/// frees each one once its lane is done.
+/// The namespace load used then frees each entry once its lane is done. Both
+/// prune the entries of `deleted` sources.
 fn cache_beside_held(
     context: Option<&ResolvedLocalSourceContext>,
     identity: message_cache::CacheIdentity,
     paths: &[PathBuf],
-    held: &[Option<Arc<hot_store::HotSource>>],
+    hot_store::Lookup { held, deleted }: &hot_store::Lookup,
 ) -> Option<message_cache::SourceMessageCache> {
-    let missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
+    let mut missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
         .iter()
         .zip(held)
         .filter(|(_, held)| held.is_none())
         .map(|(path, _)| (identity, path.as_path()))
         .collect();
     const MOST_SHARDS: usize = 64; // of 256
-    if missing.len() == paths.len() || message_cache::distinct_shards(&missing) > MOST_SHARDS {
+    if missing.len() == paths.len() {
         return None;
     }
-    Some(match context {
+    missing.extend(deleted.iter().map(|path| (identity, path.as_path())));
+    if message_cache::distinct_shards(&missing) > MOST_SHARDS {
+        return None;
+    }
+    let mut cache = match context {
         Some(context) => message_cache::SourceMessageCache::load_for_sources_from_root(
             context.source_cache_dir(),
             &missing,
         ),
         None => message_cache::SourceMessageCache::load_for_sources(&missing),
-    })
+    };
+    cache.prune_missing_files_of(identity);
+    Some(cache)
 }
 
 /// Stage B for a held source: what the lane's cache-hit arm does to the
@@ -5389,13 +5395,17 @@ fn scan_messages_streaming_from_scan_result(
         hold.then(|| message_cache::ShardStamps::read(cache_root.as_deref(), claude_identity));
     let holdable = HeldClaude::new(home_dir);
     let claude_held = if hold {
-        let mut held = hot_store::lookup(&claude_held_lane, claude_paths, claude_shards.as_ref());
-        for (path, held) in claude_paths.iter().zip(&mut held) {
-            held.take_if(|_| !holdable.may_hold(path));
-        }
-        held
+        hot_store::lookup(
+            &claude_held_lane,
+            claude_paths,
+            claude_shards.as_ref(),
+            &|path| holdable.may_hold(path),
+        )
     } else {
-        vec![None; claude_paths.len()]
+        hot_store::Lookup {
+            held: vec![None; claude_paths.len()],
+            deleted: Vec::new(),
+        }
     };
     let mut claude_cache = hold
         .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
@@ -5405,7 +5415,7 @@ fn scan_messages_streaming_from_scan_result(
         claude_cache.as_mut().unwrap_or(&mut source_cache);
     for (chunk, held_chunk) in claude_paths
         .chunks(PARSE_BATCH_SIZE)
-        .zip(claude_held.chunks(PARSE_BATCH_SIZE))
+        .zip(claude_held.held.chunks(PARSE_BATCH_SIZE))
     {
         if !has_own_cache {
             lane_cache.ensure_namespace_loaded(claude_identity);
@@ -5665,9 +5675,12 @@ fn scan_messages_streaming_from_scan_result(
         cache_root,
     };
     let codex_held = if hold {
-        hot_store::lookup(&codex_held_lane, codex_paths, None)
+        hot_store::lookup(&codex_held_lane, codex_paths, None, &|_| true)
     } else {
-        vec![None; codex_paths.len()]
+        hot_store::Lookup {
+            held: vec![None; codex_paths.len()],
+            deleted: Vec::new(),
+        }
     };
     let mut codex_cache = hold
         .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
@@ -5677,7 +5690,7 @@ fn scan_messages_streaming_from_scan_result(
         codex_cache.as_mut().unwrap_or(&mut source_cache);
     for (chunk, held_chunk) in codex_paths
         .chunks(PARSE_BATCH_SIZE)
-        .zip(codex_held.chunks(PARSE_BATCH_SIZE))
+        .zip(codex_held.held.chunks(PARSE_BATCH_SIZE))
     {
         if !has_own_cache {
             lane_cache.ensure_namespace_loaded(codex_identity);
@@ -17977,8 +17990,59 @@ mod tests {
             "{own:?}"
         );
 
+        // What was held before the variant came must not return with it gone.
+        std::fs::remove_dir_all(home.join(".cc-mirror")).unwrap();
+        assert!(scan().1 > 0, "read again");
+
         std::fs::remove_file(&path).unwrap();
         assert!(scan().0.is_empty());
+    }
+
+    /// A deleted transcript's cache entry goes with it, although its shard
+    /// would not be read otherwise.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_new_file_does_not_inherit_the_turns_of_a_deleted_one() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        for index in 0..20 {
+            let name = format!("n{index}");
+            std::fs::write(
+                project.join(format!("{name}.jsonl")),
+                claude_turn(&name, 100),
+            )
+            .unwrap();
+        }
+        let path = project.join("a.jsonl");
+        let own = || -> Vec<i64> {
+            let (messages, _) = scan_and_count_shards(&home, &["claude"]);
+            let inputs = messages.iter().map(|m| m.tokens.input);
+            inputs.filter(|input| *input != 100).collect()
+        };
+        let _hold = HoldSources::on();
+        own();
+        own();
+        // Only ever parsed, never held; then held as well.
+        for scans in [1, 3] {
+            std::fs::write(&path, claude_turn("old", 1000)).unwrap();
+            for _ in 0..scans {
+                assert_eq!(own(), [1000]);
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(own().is_empty());
+            std::fs::write(&path, claude_turn("new", 1)).unwrap();
+            assert_eq!(own(), [1], "after {scans} scans");
+            assert_eq!(own(), [1], "after {scans} scans");
+            std::fs::remove_file(&path).unwrap();
+            own();
+        }
     }
 
     // Issue #6: the agents report must dedup the simple_lane! clients
