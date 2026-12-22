@@ -20855,8 +20855,9 @@ mod tests {
         assert_eq!(msg.cost_source, CostSource::Estimated);
     }
 
-    /// Both pricing seams, the shared one and the streaming scan's cache, must
-    /// price a message at the rates in force when it was sent.
+    /// Every pricing path must price a message at the rates in force when it
+    /// was sent: the shared one, the streaming scan's cache, and that cache once
+    /// it is full and prices without storing.
     #[test]
     fn test_apply_pricing_uses_the_rates_in_force_at_the_message_timestamp() {
         let row = |off_peak: bool| -> pricing::ModelPricing {
@@ -20904,9 +20905,15 @@ mod tests {
             );
             let mut shared = message.clone();
             apply_pricing_if_available(&mut shared, Some(&service));
-            let mut streamed = message;
+            let mut streamed = message.clone();
             ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
             assert_eq!(shared.cost, streamed.cost);
+            let mut uncached = message;
+            let mut full = ScanPricingCache::new(Some(&service));
+            full.total_entries = ScanPricingCache::MAX_ENTRIES;
+            full.apply_pricing_if_available(&mut uncached);
+            assert!(full.entries.is_empty());
+            assert_eq!(shared.cost, uncached.cost);
             assert_eq!(shared.cost_source, CostSource::Estimated);
             shared.cost
         };
