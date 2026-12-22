@@ -250,8 +250,10 @@ struct Held {
 #[derive(Default)]
 struct HeldLane {
     sources: HashMap<PathBuf, Held>,
-    /// Every path scanned so far that has not been seen deleted.
+    /// The paths of the last scan.
     known: HashSet<PathBuf>,
+    /// See `Lookup::deleted`.
+    deleted: HashSet<PathBuf>,
 }
 
 type Store = HashMap<Lane, HeldLane>;
@@ -302,33 +304,42 @@ pub(crate) fn lookup(
             *slot = Some(Arc::clone(&held.source));
         }
     }
-    let scanned: HashSet<&PathBuf> = paths.iter().collect();
-    let deleted: Vec<PathBuf> = this
-        .known
-        .iter()
-        .filter(|path| !scanned.contains(path) && !path.exists())
-        .cloned()
-        .collect();
-    for path in &deleted {
-        this.known.remove(path);
-        this.sources.remove(path);
-    }
-    for path in paths {
-        if !this.known.contains(path) {
-            this.known.insert(path.clone());
-        }
-    }
-    store.retain(|_, held| {
+    let scanned: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let unlisted: Vec<PathBuf> = this.known.difference(&scanned).cloned().collect();
+    this.known = scanned;
+    store.retain(|key, held| {
         held.sources
             .retain(|_, held| now.duration_since(held.used) < UNUSED_LIMIT);
-        !held.sources.is_empty() || !held.known.is_empty()
+        key == lane || !held.sources.is_empty()
     });
     drop(store);
+    // Not under the lock: a folder that is gone from the settings may be slow.
+    let deleted: Vec<PathBuf> = unlisted
+        .into_par_iter()
+        .filter(|path| !path.exists())
+        .collect();
     let held = found
         .into_par_iter()
         .map(|source| source.filter(|source| source.is_current(shards)))
         .collect();
-    Lookup { held, deleted }
+    let mut store = lock();
+    let this = store.entry(lane.clone()).or_default();
+    this.deleted.extend(deleted);
+    Lookup {
+        held,
+        deleted: this.deleted.iter().cloned().collect(),
+    }
+}
+
+/// Call once the cache entries of `Lookup::deleted` have been pruned and that
+/// is saved; until then every lookup returns them again.
+pub(crate) fn forget_deleted(lane: &Lane, deleted: &[PathBuf]) {
+    if let Some(this) = lock().get_mut(lane) {
+        for path in deleted {
+            this.deleted.remove(path);
+            this.sources.remove(path);
+        }
+    }
 }
 
 pub(crate) fn hold(lane: &Lane, built: Vec<(PathBuf, HotSource)>) {

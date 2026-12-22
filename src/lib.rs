@@ -5394,7 +5394,8 @@ fn scan_messages_streaming_from_scan_result(
     let claude_shards =
         hold.then(|| message_cache::ShardStamps::read(cache_root.as_deref(), claude_identity));
     let holdable = HeldClaude::new(home_dir);
-    let claude_held = if hold {
+    // A scan for other clients has no paths here, which says nothing about them.
+    let claude_held = if hold && !claude_paths.is_empty() {
         hot_store::lookup(
             &claude_held_lane,
             claude_paths,
@@ -5410,14 +5411,14 @@ fn scan_messages_streaming_from_scan_result(
     let mut claude_cache = hold
         .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
         .flatten();
-    let has_own_cache = claude_cache.is_some();
+    let claude_has_own_cache = claude_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
         claude_cache.as_mut().unwrap_or(&mut source_cache);
     for (chunk, held_chunk) in claude_paths
         .chunks(PARSE_BATCH_SIZE)
         .zip(claude_held.held.chunks(PARSE_BATCH_SIZE))
     {
-        if !has_own_cache {
+        if !claude_has_own_cache {
             lane_cache.ensure_namespace_loaded(claude_identity);
         }
         let stage_a: Vec<(ClaudeStageA, Option<hot_store::HotSource>)> = chunk
@@ -5635,7 +5636,7 @@ fn scan_messages_streaming_from_scan_result(
         }
         hot_store::hold(&claude_held_lane, to_hold);
     }
-    if has_own_cache {
+    if claude_has_own_cache {
         lane_cache.save_if_dirty();
     }
     // Every Claude source has been read or re-parsed; drop clean Claude entries
@@ -5643,7 +5644,9 @@ fn scan_messages_streaming_from_scan_result(
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
     lane_cache.release_clean_namespace(claude_identity);
-    drop(claude_cache);
+    if claude_cache.is_some_and(|cache| cache.is_settled()) {
+        hot_store::forget_deleted(&claude_held_lane, &claude_held.deleted);
+    }
     for (key, mut m) in deferred_retained {
         if !passes_client(&m) {
             continue;
@@ -5674,7 +5677,7 @@ fn scan_messages_streaming_from_scan_result(
         home: home_dir.to_path_buf(),
         cache_root,
     };
-    let codex_held = if hold {
+    let codex_held = if hold && !codex_paths.is_empty() {
         hot_store::lookup(&codex_held_lane, codex_paths, None, &|_| true)
     } else {
         hot_store::Lookup {
@@ -5685,14 +5688,14 @@ fn scan_messages_streaming_from_scan_result(
     let mut codex_cache = hold
         .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
         .flatten();
-    let has_own_cache = codex_cache.is_some();
+    let codex_has_own_cache = codex_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
         codex_cache.as_mut().unwrap_or(&mut source_cache);
     for (chunk, held_chunk) in codex_paths
         .chunks(PARSE_BATCH_SIZE)
         .zip(codex_held.held.chunks(PARSE_BATCH_SIZE))
     {
-        if !has_own_cache {
+        if !codex_has_own_cache {
             lane_cache.ensure_namespace_loaded(codex_identity);
         }
         let stage_a: Vec<(CodexStageA, Option<hot_store::HotSource>)> = chunk
@@ -5873,12 +5876,14 @@ fn scan_messages_streaming_from_scan_result(
         hot_store::hold(&codex_held_lane, to_hold);
     }
 
-    if has_own_cache {
+    if codex_has_own_cache {
         lane_cache.save_if_dirty();
     }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
     lane_cache.release_clean_namespace(codex_identity);
-    drop(codex_cache);
+    if codex_cache.is_some_and(|cache| cache.is_settled()) {
+        hot_store::forget_deleted(&codex_held_lane, &codex_held.deleted);
+    }
 
     // ---- Simple file-backed lanes (per-lane dedup set, cache-aware) ----
     // Cache hit  → iterate cached.messages by reference (one clone per message),
@@ -6941,6 +6946,15 @@ fn scan_messages_streaming_from_scan_result(
     }
 
     source_cache.save_if_dirty();
+    // Lanes that loaded their whole namespace were pruned on the way.
+    if source_cache.is_settled() {
+        if !claude_has_own_cache {
+            hot_store::forget_deleted(&claude_held_lane, &claude_held.deleted);
+        }
+        if !codex_has_own_cache {
+            hot_store::forget_deleted(&codex_held_lane, &codex_held.deleted);
+        }
+    }
     Ok(())
 }
 
@@ -18036,6 +18050,7 @@ mod tests {
                 assert_eq!(own(), [1000]);
             }
             std::fs::remove_file(&path).unwrap();
+            scan_and_count_shards(&home, &["codex"]);
             assert!(own().is_empty());
             std::fs::write(&path, claude_turn("new", 1)).unwrap();
             assert_eq!(own(), [1], "after {scans} scans");
