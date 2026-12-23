@@ -1,6 +1,6 @@
-//! What `hot_store` holds and the parsed Antigravity databases, in one file per
-//! cache folder, so that the first
-//! scan of the next process also reads only the sources that changed.
+//! What `hot_store` holds and the parsed Antigravity databases, in one file in
+//! the process's own cache folder, so that the first scan of the next process
+//! also reads only the sources that changed.
 //!
 //! The file is a copy that can always be missing: every source in it is
 //! checked against its files before use, as one held in memory is, and what it

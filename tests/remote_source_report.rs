@@ -1402,3 +1402,33 @@ fn an_unreadable_source_does_not_stop_the_report_or_shorten_it() {
     set_mode(0o644);
     assert_eq!(format!("{:?}", during.unwrap()), format!("{before:?}"));
 }
+
+/// The owner of a source context can clear its cache folder (an agent that is
+/// uninstalled inside an app). The app's save at exit must not write usage
+/// there again.
+#[test]
+#[serial]
+fn held_sources_are_not_saved_in_the_cache_folder_of_a_source_context() {
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    write_codex_fixture(&home);
+    let cache = roots.path().join("source-cache");
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &cache,
+        ScannerSettings::default(),
+    );
+    let pricing = RemotePricingSnapshot::from_cache_root(roots.path().join("missing"));
+    tokscale_core::hold_unchanged_sources(true);
+    for _ in 0..2 {
+        aggregate_remote_usage_from_source_v1(&context, &query(), &pricing).unwrap();
+    }
+    let before = fs::read_dir(&cache).unwrap().count();
+    assert!(before > 0, "control: the scan used this folder");
+    tokscale_core::save_held_sources();
+    let after = fs::read_dir(&cache).unwrap().count();
+    tokscale_core::hold_unchanged_sources(false);
+    assert_eq!(after, before);
+}

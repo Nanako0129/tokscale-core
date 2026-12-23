@@ -40,7 +40,8 @@ pub(crate) fn set_enabled(on: bool) {
 /// Cache folders whose file (see `held_file`) this process has read.
 static READ: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
-/// Takes up what an earlier process saved for this cache folder, once.
+/// Takes up what an earlier process saved for this cache folder, once. Only the
+/// process's own has a file, see [`save`].
 pub(crate) fn read_saved(cache_root: &Path) {
     // Held while reading, so that a second scan waits for it.
     let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
@@ -64,17 +65,26 @@ pub(crate) fn read_saved(cache_root: &Path) {
     }
 }
 
-/// Writes what is held to one file per cache folder.
+/// Writes what is held for the process's own cache folder to its file. Not for
+/// the folder of an explicit source context: its owner can clear that folder,
+/// and must not find usage in it again when this process ends.
 pub(crate) fn save() {
     // In the order `read_saved` takes them.
     let read = READ.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if !is_enabled() {
+    let Some(root) = crate::message_cache::resolved_cache_root(None) else {
+        return;
+    };
+    // Before its file was read, it has more than this process does.
+    if !is_enabled() || !read.contains(&root) {
         return;
     }
-    let mut by_root: HashMap<PathBuf, Vec<(Lane, SavedLane)>> = HashMap::new();
+    let mut lanes = Vec::new();
     for (lane, held) in lock().iter() {
         // Without `shards` no scan of it has finished.
-        if let (Some(root), Some(shards)) = (lane.cache_root.clone(), held.shards.clone()) {
+        let Some(shards) = held.shards.clone() else {
+            continue;
+        };
+        if lane.cache_root.as_ref() == Some(&root) {
             // Those of the last scan: the others would never age out.
             let sources = held.sources.iter().filter(|(_, it)| it.used >= held.used);
             let saved = SavedLane {
@@ -84,27 +94,15 @@ pub(crate) fn save() {
                     .map(|(path, held)| (path.clone(), Arc::clone(&held.source)))
                     .collect(),
             };
-            by_root.entry(root).or_default().push((lane.clone(), saved));
+            lanes.push((lane.clone(), saved));
         }
     }
-    // Not tied to a cache folder: they go with the process's own.
-    let mut databases = crate::sessions::antigravity_cli::parsed_dbs();
-    let own_root = crate::message_cache::resolved_cache_root(None);
-    if let Some(root) = own_root.as_ref().filter(|_| !databases.is_empty()) {
-        // Before its file was read, it has more than this process does.
-        if read.contains(root) {
-            by_root.entry(root.clone()).or_default();
-        }
+    let databases = crate::sessions::antigravity_cli::parsed_dbs();
+    if lanes.is_empty() && databases.is_empty() {
+        return;
     }
-    for (root, lanes) in by_root {
-        let databases = if own_root.as_ref() == Some(&root) {
-            std::mem::take(&mut databases)
-        } else {
-            Vec::new()
-        };
-        if let Err(error) = crate::held_file::save(&root, &lanes, &databases) {
-            tracing::warn!(kind = ?error.kind(), "held sources were not saved");
-        }
+    if let Err(error) = crate::held_file::save(&root, &lanes, &databases) {
+        tracing::warn!(kind = ?error.kind(), "held sources were not saved");
     }
 }
 
