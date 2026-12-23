@@ -6,6 +6,7 @@ pub mod clients;
 pub mod fs_atomic;
 #[cfg(test)]
 mod grok_bot_attribution_tests;
+mod held_file;
 mod hot_store;
 mod message_cache;
 pub mod model_alias;
@@ -4570,6 +4571,14 @@ pub fn hold_unchanged_sources(on: bool) {
     hot_store::set_enabled(on);
 }
 
+/// Saves what [`hold_unchanged_sources`] keeps, so that the first scan of the
+/// next process is short too. Call it before the process exits, after
+/// [`flush_pending_cache_writes`]. Without it the next first scan is slow, not
+/// wrong.
+pub fn save_held_sources() {
+    hot_store::save();
+}
+
 /// The held copy of each Claude source, where it is still current.
 ///
 /// A cc-mirror variant can claim any folder outside `~/.claude/projects`, and
@@ -4593,36 +4602,36 @@ impl HeldClaude {
     }
 }
 
-/// A cache with only the shards of the sources that are not held, or `None`
-/// when nothing is held yet, a source was deleted, or those shards are a large
-/// part of the namespace. The namespace load used then also prunes entries of
-/// deleted sources, and frees each one once its lane is done.
+/// A cache with only the shards of the sources that are not held, of those gone,
+/// and the ones written since the last scan. `None` when there was no scan yet
+/// or that is a large part of the namespace; the namespace load used then frees
+/// each entry once its lane is done. Either way the entries of deleted sources
+/// are pruned from what is loaded.
 fn cache_beside_held(
-    context: Option<&ResolvedLocalSourceContext>,
+    cache_root: Option<&Path>,
     identity: message_cache::CacheIdentity,
     paths: &[PathBuf],
-    hot_store::Lookup { held, gone }: &hot_store::Lookup,
+    lookup: &hot_store::Lookup,
+    scan_roots: &[PathBuf],
 ) -> Option<message_cache::SourceMessageCache> {
-    let missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
+    let sources: Vec<(message_cache::CacheIdentity, &Path)> = paths
         .iter()
-        .zip(held)
+        .zip(&lookup.held)
         .filter(|(_, held)| held.is_none())
-        .map(|(path, _)| (identity, path.as_path()))
+        .map(|(path, _)| path)
+        .chain(&lookup.gone)
+        .map(|path| (identity, path.as_path()))
         .collect();
+    let mut shards = message_cache::shards_of(&sources);
+    shards.extend(lookup.changed.clone()?);
     const MOST_SHARDS: usize = 64; // of 256
-    if missing.len() == paths.len()
-        || !gone.is_empty()
-        || message_cache::distinct_shards(&missing) > MOST_SHARDS
-    {
+    if shards.len() > MOST_SHARDS {
         return None;
     }
-    Some(match context {
-        Some(context) => message_cache::SourceMessageCache::load_for_sources_from_root(
-            context.source_cache_dir(),
-            &missing,
-        ),
-        None => message_cache::SourceMessageCache::load_for_sources(&missing),
-    })
+    let mut cache = message_cache::SourceMessageCache::load_shards_from_root(cache_root, shards);
+    cache.set_scan_roots(scan_roots.to_vec());
+    cache.prune_missing_files_of(identity);
+    Some(cache)
 }
 
 /// Stage B for a held source: what the lane's cache-hit arm does to the
@@ -5650,30 +5659,43 @@ fn scan_messages_streaming_from_scan_result(
     // A `modified_after` scan already reads only the shards it needs.
     let hold = hot_store::is_enabled() && modified_after.is_none();
     let cache_root = message_cache::resolved_cache_root(context);
+    if let Some(root) = cache_root.as_ref().filter(|_| hold) {
+        hot_store::read_saved(root);
+    }
     let claude_held_lane = hot_store::Lane {
         client: "claude",
         home: home_dir.to_path_buf(),
         cache_root: cache_root.clone(),
     };
-    let claude_shards =
-        hold.then(|| message_cache::ShardStamps::read(cache_root.as_deref(), claude_identity));
+    let shard_stamps = |identity| {
+        let root = cache_root.as_deref().filter(|_| hold);
+        message_cache::ShardStamps::read(root, identity)
+    };
+    let scan_roots = source_cache.scan_roots().to_vec();
+    let is_deleted = |path: &Path| message_cache::source_is_deleted(path, &scan_roots);
+    let claude_shards = shard_stamps(claude_identity);
     let holdable = HeldClaude::new(home_dir);
     // A scan for other clients has no paths here, which says nothing about them.
     let claude_held = if hold && !claude_paths.is_empty() {
         hot_store::lookup(
             &claude_held_lane,
             claude_paths,
-            claude_shards.as_ref(),
+            &claude_shards,
+            true,
             &|path| holdable.may_hold(path),
+            &is_deleted,
         )
     } else {
         hot_store::Lookup {
             held: vec![None; claude_paths.len()],
-            gone: Vec::new(),
+            ..Default::default()
         }
     };
     let mut claude_cache = hold
-        .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
+        .then(|| {
+            let root = cache_root.as_deref();
+            cache_beside_held(root, claude_identity, claude_paths, &claude_held, &scan_roots)
+        })
         .flatten();
     let has_own_cache = claude_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
@@ -5705,7 +5727,7 @@ fn scan_messages_streaming_from_scan_result(
                             path,
                             &entry.fingerprint,
                             started,
-                            claude_shards.as_ref(),
+                            Some(&claude_shards),
                             Some(entry),
                         )
                     }),
@@ -5724,7 +5746,7 @@ fn scan_messages_streaming_from_scan_result(
                             path,
                             fingerprint,
                             started,
-                            claude_shards.as_ref(),
+                            Some(&claude_shards),
                             None,
                         )
                     }
@@ -5915,6 +5937,9 @@ fn scan_messages_streaming_from_scan_result(
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
     lane_cache.release_clean_namespace(claude_identity);
+    let claude_unsaved = claude_cache
+        .as_ref()
+        .map(|cache| cache.unsaved_shards(claude_identity));
     if let Some(cache) = claude_cache {
         source_cache.reads.absorb(cache.reads);
     }
@@ -5943,21 +5968,32 @@ fn scan_messages_streaming_from_scan_result(
     let mut codex_seen: HashSet<u128> = HashSet::new();
     let codex_paths = scan_result.get(ClientId::Codex);
     let mut codex_duplicates = duplicate_path_counts(codex_paths.iter().map(PathBuf::as_path));
+    let codex_shards = shard_stamps(codex_identity);
     let codex_held_lane = hot_store::Lane {
         client: "codex",
         home: home_dir.to_path_buf(),
-        cache_root,
+        cache_root: cache_root.clone(),
     };
     let codex_held = if hold && !codex_paths.is_empty() {
-        hot_store::lookup(&codex_held_lane, codex_paths, None, &|_| true)
+        hot_store::lookup(
+            &codex_held_lane,
+            codex_paths,
+            &codex_shards,
+            false,
+            &|_| true,
+            &is_deleted,
+        )
     } else {
         hot_store::Lookup {
             held: vec![None; codex_paths.len()],
-            gone: Vec::new(),
+            ..Default::default()
         }
     };
     let mut codex_cache = hold
-        .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
+        .then(|| {
+            let root = cache_root.as_deref();
+            cache_beside_held(root, codex_identity, codex_paths, &codex_held, &scan_roots)
+        })
         .flatten();
     let has_own_cache = codex_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
@@ -6154,6 +6190,9 @@ fn scan_messages_streaming_from_scan_result(
     }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
     lane_cache.release_clean_namespace(codex_identity);
+    let codex_unsaved = codex_cache
+        .as_ref()
+        .map(|cache| cache.unsaved_shards(codex_identity));
     if let Some(cache) = codex_cache {
         source_cache.reads.absorb(cache.reads);
     }
@@ -7282,12 +7321,25 @@ fn scan_messages_streaming_from_scan_result(
 
     source_cache.save_if_dirty();
     if hold {
-        for (lane, paths, held) in [
-            (&claude_held_lane, claude_paths, &claude_held),
-            (&codex_held_lane, codex_paths, &codex_held),
+        for (lane, paths, shards, held, unsaved) in [
+            (
+                &claude_held_lane,
+                claude_paths,
+                &claude_shards,
+                &claude_held,
+                claude_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(claude_identity)),
+            ),
+            (
+                &codex_held_lane,
+                codex_paths,
+                &codex_shards,
+                &codex_held,
+                codex_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(codex_identity)),
+            ),
         ] {
-            if held.gone.is_empty() || source_cache.is_saved() {
-                hot_store::scanned(lane, paths, &held.gone);
+            // Without paths the lane was not scanned.
+            if !paths.is_empty() {
+                hot_store::scanned(lane, paths, shards, &held.gone, unsaved);
             }
         }
     }
@@ -18180,7 +18232,7 @@ mod tests {
         (messages, message_cache::take_shard_reads().len())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn claude_turn(id: &str, input: i64) -> String {
         format!(
             r#"{{"type":"assistant","isSidechain":true,"sessionId":"parent","agentId":"1","timestamp":"2026-10-01T08:00:00.000Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#
@@ -18424,6 +18476,205 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert!(scan().0.is_empty());
+    }
+
+    /// The first scan of a process that starts with what an earlier one saved.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn test_saved_sources_make_the_first_scan_of_the_next_process_short() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        for index in 0..20 {
+            let name = format!("n{index}");
+            std::fs::write(
+                project.join(format!("{name}.jsonl")),
+                claude_turn(&name, 100),
+            )
+            .unwrap();
+        }
+        // One retained turn, which only the cache has.
+        let first = project.join("a.jsonl");
+        std::fs::write(&first, claude_turn("gone", 1) + &claude_turn("kept", 2)).unwrap();
+        let clients = ["claude", "codex"];
+        scan_and_count_shards(&home, &clients);
+        std::fs::write(&first, claude_turn("kept", 2)).unwrap();
+        write_codex_parent_replay_fixture(&home);
+        scan_and_count_shards(&home, &clients);
+        let (expected, _) = scan_and_count_shards(&home, &clients);
+        assert_eq!(expected.last().map(|m| m.client.as_str()), Some("codex"));
+        assert!(expected.iter().any(|m| m.tokens.input == 1), "control");
+
+        let _hold = HoldSources::on();
+        scan_and_count_shards(&home, &clients);
+        scan_and_count_shards(&home, &clients);
+        let restart = || {
+            crate::hold_unchanged_sources(false);
+            crate::hold_unchanged_sources(true);
+        };
+        restart();
+        let (_, shards) = scan_and_count_shards(&home, &clients);
+        assert!(shards > 1, "control: nothing was saved yet");
+        scan_and_count_shards(&home, &clients);
+        crate::save_held_sources();
+        restart();
+        crate::save_held_sources(); // before any scan: must not replace the file
+        assert_eq!(scan_and_count_shards(&home, &clients), (expected, 0));
+
+        // What happened while no process ran: one source grew, one was
+        // deleted, and a new one took the path of another deleted one.
+        crate::save_held_sources();
+        std::fs::write(&first, claude_turn("kept", 2) + &claude_turn("new", 3)).unwrap();
+        std::fs::remove_file(project.join("n0.jsonl")).unwrap();
+        std::fs::write(project.join("n1.jsonl"), claude_turn("other", 7)).unwrap();
+        restart();
+        let (after, shards) = scan_and_count_shards(&home, &clients);
+        let mut claude: Vec<i64> = after
+            .iter()
+            .filter(|m| m.client == "claude" && m.tokens.input != 100)
+            .map(|m| m.tokens.input)
+            .collect();
+        claude.sort_unstable();
+        assert_eq!(claude, [1, 2, 3, 7]);
+        assert!((1..=3).contains(&shards), "only theirs: {shards}");
+        crate::hold_unchanged_sources(false);
+        assert_eq!(scan_and_count_shards(&home, &clients).0, after);
+        crate::hold_unchanged_sources(true);
+
+        // A damaged file, or one of another format, is not used.
+        let file = dirs.path().join("cache/held-sources.bin");
+        let good = std::fs::read(&file).unwrap();
+        let mut bad = vec![
+            good[..good.len() / 2].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            b"x".to_vec(),
+        ];
+        for position in (8..good.len()).step_by(good.len() / 20 + 1) {
+            let mut damaged = good.clone();
+            damaged[position] ^= 0x55;
+            bad.push(damaged);
+        }
+        for bad in bad {
+            std::fs::write(&file, bad).unwrap();
+            restart();
+            assert_eq!(scan_and_count_shards(&home, &clients).0, after);
+        }
+    }
+
+    /// A config folder that was a link to another one, no longer scanned.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_second_name_of_a_cached_source_is_pruned_once_unused() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().canonicalize().unwrap().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("a.jsonl");
+        std::fs::write(&path, claude_turn("one", 1)).unwrap();
+        std::fs::create_dir_all(home.join(".claude-team")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".claude/projects"),
+            home.join(".claude-team/projects"),
+        )
+        .unwrap();
+        let other = home.join("elsewhere/projects/q/b.jsonl");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, claude_turn("two", 2)).unwrap();
+        let scan = |extra: &[&str]| {
+            let settings = scanner::ScannerSettings {
+                extra_scan_paths: std::collections::BTreeMap::from([(
+                    "claude".to_string(),
+                    extra.iter().map(|folder| home.join(folder)).collect(),
+                )]),
+                ..Default::default()
+            };
+            let mut inputs = Vec::new();
+            scan_messages_streaming(
+                home.to_str().unwrap(),
+                &["claude".to_string()],
+                None,
+                false,
+                &settings,
+                &|_| true,
+                &mut |m| inputs.push(m.tokens.input),
+            );
+            inputs.sort_unstable();
+            inputs
+        };
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
+        let second = home.join(".claude-team/projects/p/a.jsonl");
+        let cached = |path: &Path| {
+            message_cache::SourceMessageCache::load()
+                .get(identity, path)
+                .is_some()
+        };
+        scan(&["elsewhere/projects"]);
+        // What an older version left: the same source under the link.
+        let mut cache = message_cache::SourceMessageCache::load();
+        let entry = cache.get(identity, &path).unwrap();
+        let copy = message_cache::CachedSourceEntry::new(
+            identity,
+            &second,
+            entry.fingerprint.clone(),
+            entry.messages.clone(),
+            Vec::new(),
+            None,
+        );
+        cache.insert(copy);
+        cache.save_if_dirty();
+        assert!(cached(&second), "control");
+
+        // It alone still has a turn that was rewritten away before the real
+        // path was read.
+        let with_more = |extra: Option<(&str, i64)>| {
+            let mut cache = message_cache::SourceMessageCache::load();
+            let entry = cache.get(identity, &path).unwrap();
+            let mut messages = entry.messages.clone();
+            messages.truncate(1);
+            if let Some((key, output)) = extra {
+                let mut old = messages[0].clone();
+                old.dedup_key = Some(key.to_string());
+                old.tokens.output = output;
+                if messages[0].dedup_key == old.dedup_key {
+                    messages.clear();
+                }
+                messages.push(old);
+            }
+            let fingerprint = entry.fingerprint.clone();
+            cache.remove(identity, &second);
+            cache.save_if_dirty();
+            cache.insert(message_cache::CachedSourceEntry::new(
+                identity,
+                &second,
+                fingerprint,
+                messages,
+                Vec::new(),
+                None,
+            ));
+            cache.save_if_dirty();
+        };
+        for (key, output) in [("msg_old:req_old", 5), ("msg_one:req_one", 500)] {
+            with_more(Some((key, output)));
+            assert_eq!(scan(&[]), [1]);
+            assert!(cached(&second), "it has the only full copy of {key}");
+        }
+        with_more(None);
+
+        assert_eq!(scan(&[]), [1]);
+        assert!(!cached(&second));
+        assert!(cached(&path));
+        assert!(cached(&other), "not a second name of anything");
     }
 
     /// A deleted transcript's cache entry goes with it, although its shard is

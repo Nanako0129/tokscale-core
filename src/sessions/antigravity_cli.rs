@@ -56,21 +56,100 @@ use std::sync::{Mutex, OnceLock};
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file(path, "antigravity-cli")
+    parse_antigravity_db_file(path, CLI_CLIENT)
 }
 
 /// Parse an Antigravity IDE extension conversation database
 /// (`~/.gemini/antigravity/conversations/<uuid>.db`): the same `gen_metadata`
 /// format as the CLI, attributed to `antigravity-extension`.
 pub fn parse_antigravity_extension_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file(path, "antigravity-extension")
+    parse_antigravity_db_file(path, EXTENSION_CLIENT)
 }
 
 /// Maximum number of parsed conversation databases kept in memory at once.
-/// Large enough to keep several thousand finished conversations resident
-/// without reopening WAL files, while bounding RSS over long uptimes or
+/// It has to be more than there are: a scan reads all of them in turn, so one
+/// too many evicts each before its next use, and every scan parses them all
+/// again (about 20 s for 3,900). It only bounds memory over long uptimes or
 /// temporary-directory churn.
-const MAX_PARSED_DB_MEMO_ENTRIES: usize = 4096;
+const MAX_PARSED_DB_MEMO_ENTRIES: usize = 65_536;
+
+/// Identifies the code and tables that turn a database into messages, model
+/// aliases included: results another version saved are not used.
+pub(crate) fn db_parser_digest() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for source in [
+        include_str!("antigravity_cli.rs"),
+        include_str!("mod.rs"),
+        include_str!("utils.rs"),
+        include_str!("../pricing/aliases.rs"),
+        include_str!("../provider_identity.rs"),
+    ] {
+        hasher.update(source.len().to_le_bytes());
+        hasher.update(source);
+    }
+    hasher.finalize().into()
+}
+
+/// A memo entry as `held_file` saves it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedDb {
+    path: PathBuf,
+    extension: bool,
+    fingerprint: SourceFingerprint,
+    messages: Vec<UnifiedMessage>,
+}
+
+/// The memo's entries, for the next process.
+pub(crate) fn parsed_dbs() -> Vec<SavedDb> {
+    let Ok(memo) = parsed_db_memo().lock() else {
+        return Vec::new();
+    };
+    let entries = memo.entries.iter();
+    entries
+        // serde cannot write a path that is not UTF-8.
+        .filter(|((path, _), _)| path.to_str().is_some())
+        .map(|((path, client), entry)| SavedDb {
+            path: path.clone(),
+            extension: *client == EXTENSION_CLIENT,
+            fingerprint: entry.fingerprint.clone(),
+            messages: entry.messages.clone(),
+        })
+        .collect()
+}
+
+/// Puts what an earlier process saved in the memo, where this one has not
+/// parsed the database itself. Each is still checked against its files; those
+/// without one are dropped here, as nothing would ask for them again.
+pub(crate) fn remember_parsed_dbs(mut saved: Vec<SavedDb>) {
+    saved.retain(|db| db.path.exists());
+    let Ok(mut memo) = parsed_db_memo().lock() else {
+        return;
+    };
+    for mut db in saved {
+        // The time zone can be another one now.
+        for message in &mut db.messages {
+            message.date = super::timestamp_to_date(message.timestamp);
+        }
+        let client = if db.extension {
+            EXTENSION_CLIENT
+        } else {
+            CLI_CLIENT
+        };
+        let key = (db.path, client);
+        if !memo.entries.contains_key(&key) {
+            memo.insert_with_cap(
+                key,
+                db.fingerprint,
+                db.messages,
+                MAX_PARSED_DB_MEMO_ENTRIES,
+            );
+        }
+    }
+}
+
+const CLI_CLIENT: &str = "antigravity-cli";
+const EXTENSION_CLIENT: &str = "antigravity-extension";
 
 /// Parsed result of one conversation database, kept for as long as the
 /// database and its `-wal` keep the same fingerprint.
@@ -1062,6 +1141,47 @@ mod tests {
         );
         let _ = parse_antigravity_cli_file(&path);
         assert_eq!(uncached_parses_of(&path), 2);
+    }
+
+    #[test]
+    fn a_saved_database_is_not_reopened_by_the_next_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-saved.db");
+        write_minimal_conversation_db(&path);
+        let first = parse_antigravity_cli_file(&path);
+        let saved = || -> Vec<SavedDb> {
+            // Only this test's: the memo is shared with parallel tests.
+            let mut saved = parsed_dbs();
+            saved.retain(|db| db.path == path);
+            bincode::deserialize(&bincode::serialize(&saved).unwrap()).unwrap()
+        };
+        let forget = || {
+            let mut memo = parsed_db_memo().lock().unwrap();
+            memo.remove(&(path.clone(), CLI_CLIENT));
+        };
+        let mut before = saved();
+        assert_eq!(before.len(), 1);
+        before[0].messages[0].date = "saved in another time zone".to_string();
+        forget();
+        assert!(saved().is_empty(), "control");
+        remember_parsed_dbs(before);
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1);
+
+        // Changed while no process ran.
+        let before = saved();
+        forget();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        remember_parsed_dbs(before);
+        let _ = parse_antigravity_cli_file(&path);
+        assert_eq!(uncached_parses_of(&path), 2, "parsed again");
     }
 
     #[test]

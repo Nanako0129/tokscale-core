@@ -446,7 +446,7 @@ pub fn workspace_label_from_key(key: &str) -> Option<String> {
 }
 
 /// Convert Unix milliseconds to a local YYYY-MM-DD date string.
-fn timestamp_to_date(timestamp_ms: i64) -> String {
+pub(crate) fn timestamp_to_date(timestamp_ms: i64) -> String {
     timestamp_to_date_with_timezone(timestamp_ms, &chrono::Local)
 }
 

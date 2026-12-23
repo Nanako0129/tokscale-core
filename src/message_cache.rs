@@ -690,7 +690,7 @@ impl SourceFingerprint {
 /// Identity and change times of one file. A write moves the change time, which
 /// no API can set back, and a rename over the path changes the inode. A store
 /// through a memory map moves it only once the page is written back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
 pub(crate) struct FileStamp {
     dev: u64,
@@ -698,6 +698,29 @@ pub(crate) struct FileStamp {
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn device(&self) -> u64 {
+        self.dev
+    }
+
+    pub(crate) fn move_device(&mut self, from: u64, to: u64) {
+        if self.dev == from {
+            self.dev = to;
+        }
+    }
+}
+
+/// The versions that decide whether cached Claude and Codex messages are what
+/// this build would parse.
+pub(crate) fn cache_generation() -> Vec<u32> {
+    vec![
+        CACHE_FORMAT_VERSION,
+        CLAUDE_CACHE_FORMAT_VERSION,
+        parser_version(ClientId::Claude),
+        parser_version(ClientId::Codex),
+    ]
 }
 
 struct VerifiedSource {
@@ -761,10 +784,14 @@ pub(crate) fn resolved_cache_root(
 
 /// The stamps of one namespace's shard files. Each save replaces a shard's
 /// file, so an unchanged stamp means that no process has written to it.
+#[derive(Clone)]
 pub(crate) struct ShardStamps {
     identity: CacheIdentity,
-    by_index: Vec<Option<Option<FileStamp>>>,
+    by_index: SavedShardStamps,
 }
+
+/// The stamps alone, as `held_file` saves them. `None` is one not to trust.
+pub(crate) type SavedShardStamps = Vec<Option<Option<FileStamp>>>;
 
 impl ShardStamps {
     /// Take them before reading the shards: a write in between then counts as
@@ -782,22 +809,49 @@ impl ShardStamps {
 
     /// The shard `path` is cached in, and its stamp if there is one to trust.
     pub(crate) fn of(&self, path: &Path) -> Option<(usize, Option<FileStamp>)> {
-        let index = CacheKey::new(self.identity, path).shard().index;
+        let index = self.index_of(path);
         Some((index, self.by_index[index]?))
     }
 
     pub(crate) fn is_current(&self, (index, stamp): (usize, Option<FileStamp>)) -> bool {
-        self.by_index[index] == Some(stamp)
+        self.by_index.get(index) == Some(&Some(stamp))
+    }
+
+    /// The shards that some process may have written to since `earlier`.
+    pub(crate) fn changed_since(&self, earlier: &SavedShardStamps) -> HashSet<CacheShardKey> {
+        (0..CACHE_SHARD_COUNT)
+            .filter(|&index| {
+                let now = self.by_index[index];
+                now.is_none() || earlier.get(index) != Some(&now)
+            })
+            .map(|index| CacheShardKey {
+                namespace: self.identity.namespace.to_string(),
+                index,
+            })
+            .collect()
+    }
+
+    /// The stamps, except those of `unsaved` shards: these count as changed
+    /// from then on.
+    pub(crate) fn to_saved(&self, unsaved: &HashSet<usize>) -> SavedShardStamps {
+        let mut stamps = self.by_index.clone();
+        for &index in unsaved {
+            stamps[index] = None;
+        }
+        stamps
+    }
+
+    pub(crate) fn index_of(&self, path: &Path) -> usize {
+        CacheKey::new(self.identity, path).shard().index
     }
 }
 
-/// How many shard files `sources` are spread over.
-pub(crate) fn distinct_shards(sources: &[(CacheIdentity, &Path)]) -> usize {
+/// The shards `sources` are cached in.
+pub(crate) fn shards_of(sources: &[(CacheIdentity, &Path)]) -> HashSet<CacheShardKey> {
     sources
         .iter()
         .map(|(identity, path)| CacheKey::new(*identity, path).shard())
-        .collect::<HashSet<_>>()
-        .len()
+        .collect()
 }
 
 /// Whether unchanged stamps will keep meaning unchanged content: every change
@@ -1385,7 +1439,7 @@ impl CacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheShardKey {
+pub(crate) struct CacheShardKey {
     namespace: String,
     index: usize,
 }
@@ -1583,6 +1637,29 @@ pub(crate) struct CachedSourceEntry {
 }
 
 impl CachedSourceEntry {
+    /// Whether dropping `other` loses nothing: each of its turns is here too,
+    /// with at least its tokens (one copy can be from before a turn was final).
+    fn has_all_turns_of(&self, other: &Self) -> bool {
+        let turns: HashMap<&str, &crate::TokenBreakdown> = self
+            .messages
+            .iter()
+            .filter_map(|m| Some((m.dedup_key.as_deref()?, &m.tokens)))
+            .collect();
+        self.messages.len() >= other.messages.len()
+            && other.messages.iter().all(|m| {
+                let Some(key) = m.dedup_key.as_deref() else {
+                    return true;
+                };
+                turns.get(key).is_some_and(|mine| {
+                    mine.input >= m.tokens.input
+                        && mine.output >= m.tokens.output
+                        && mine.cache_read >= m.tokens.cache_read
+                        && mine.cache_write >= m.tokens.cache_write
+                        && mine.reasoning >= m.tokens.reasoning
+                })
+            })
+    }
+
     pub(crate) fn new(
         identity: CacheIdentity,
         path: &Path,
@@ -2102,7 +2179,7 @@ pub(crate) struct SourceMessageCache {
 /// Whether a cached source was deleted, as opposed to being out of reach: an
 /// unmounted disk or a revoked permission must not drop the history only the
 /// cache still holds. A path under no known root is kept.
-fn source_is_deleted(path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn source_is_deleted(path: &Path, roots: &[PathBuf]) -> bool {
     let not_found = |result: std::io::Result<fs::Metadata>| {
         result.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     };
@@ -2185,6 +2262,52 @@ impl SourceMessageCache {
         self.read_namespace_locked(&root, identity);
         self.overlay(pending);
         self.prune_missing_files_in(Some(identity.namespace));
+        self.prune_second_names(identity);
+    }
+
+    /// Prunes entries of sources that this scan does not cover and that are
+    /// also cached under their real path. A config folder that links to another
+    /// one leaves a full second set when it is removed from the settings, and
+    /// nothing else ever drops it, because its paths still exist. Turns that
+    /// only such an entry has are kept.
+    fn prune_second_names(&mut self, identity: CacheIdentity) {
+        if self.scan_roots.is_empty() {
+            return;
+        }
+        let mut real_folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut second_names = Vec::new();
+        for (key, entry) in &self.entries {
+            if key.namespace != identity.namespace {
+                continue;
+            }
+            let path = key.path.to_path_buf();
+            if self.scan_roots.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let real = real_folders
+                .entry(folder.to_path_buf())
+                .or_insert_with(|| fs::canonicalize(folder).ok());
+            if let Some(real) = real.as_ref().filter(|real| real.as_path() != folder) {
+                let real = CacheKey::new(identity, &real.join(name));
+                if self
+                    .entries
+                    .get(&real)
+                    .is_some_and(|real| real.has_all_turns_of(entry))
+                {
+                    second_names.push((key.clone(), entry.fingerprint.clone()));
+                }
+            }
+        }
+        for (key, fingerprint) in second_names {
+            self.entries.remove(&key);
+            self.dirty_keys.remove(&key);
+            self.deleted_keys
+                .insert(key, DeletionReason::Invalidated(fingerprint));
+            self.dirty = true;
+        }
     }
 
     fn read_namespace_locked(&mut self, root: &Path, identity: CacheIdentity) {
@@ -2342,7 +2465,12 @@ impl SourceMessageCache {
     /// so entries of deleted sources in unread shards stay on disk until a
     /// full load.
     pub(crate) fn load_for_sources(sources: &[(CacheIdentity, &Path)]) -> Self {
-        Self::load_with_root_and_limit_for(cache_dir(), MAX_CACHE_SHARD_BYTES, false, Some(sources))
+        Self::load_with_root_and_limit_for(
+            cache_dir(),
+            MAX_CACHE_SHARD_BYTES,
+            false,
+            Some(shards_of(sources)),
+        )
     }
 
     pub(crate) fn load_for_sources_from_root(
@@ -2353,7 +2481,20 @@ impl SourceMessageCache {
             cache_root.map(Path::to_path_buf),
             MAX_CACHE_SHARD_BYTES,
             true,
-            Some(sources),
+            Some(shards_of(sources)),
+        )
+    }
+
+    /// Like [`Self::load_for_sources_from_root`], with the shards themselves.
+    pub(crate) fn load_shards_from_root(
+        cache_root: Option<&Path>,
+        shards: HashSet<CacheShardKey>,
+    ) -> Self {
+        Self::load_with_root_and_limit_for(
+            cache_root.map(Path::to_path_buf),
+            MAX_CACHE_SHARD_BYTES,
+            true,
+            Some(shards),
         )
     }
 
@@ -2377,19 +2518,12 @@ impl SourceMessageCache {
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,
         cache_root_is_resolved: bool,
-        only: Option<&[(CacheIdentity, &Path)]>,
+        only: Option<HashSet<CacheShardKey>>,
     ) -> Self {
-        let wanted: Option<HashSet<CacheShardKey>> = only.map(|sources| {
-            sources
-                .iter()
-                .map(|(identity, path)| CacheKey::new(*identity, path).shard())
-                .collect()
-        });
         // Copied before reading, so a save in between is in the shard instead.
         let pending = cache_root.as_deref().map_or_else(Vec::new, |root| {
             Self::pending_entries(root, |key| {
-                wanted
-                    .as_ref()
+                only.as_ref()
                     .is_none_or(|shards| shards.contains(&key.shard()))
             })
         });
@@ -2403,7 +2537,7 @@ impl SourceMessageCache {
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,
         cache_root_is_resolved: bool,
-        only: Option<&[(CacheIdentity, &Path)]>,
+        only: Option<HashSet<CacheShardKey>>,
     ) -> Self {
         let unloaded = || Self {
             cache_root: if cache_root_is_resolved {
@@ -2416,10 +2550,15 @@ impl SourceMessageCache {
         };
         let failed_load = |path: &Path, error: &std::io::Error| {
             let mut cache = unloaded();
-            match only {
-                Some(sources) => {
-                    for (identity, _) in sources {
-                        cache.record_unloaded(*identity, path, error);
+            match &only {
+                Some(shards) => {
+                    let namespaces: HashSet<&str> =
+                        shards.iter().map(|shard| shard.namespace.as_str()).collect();
+                    for identity in namespaces
+                        .into_iter()
+                        .filter_map(CacheIdentity::current_for_namespace)
+                    {
+                        cache.record_unloaded(identity, path, error);
                     }
                 }
                 // A full load belongs to no one client.
@@ -2480,21 +2619,20 @@ impl SourceMessageCache {
                     cache.read_namespace(&shard_root, identity, max_shard_bytes);
                 }
             }
-            Some(sources) => {
-                let mut read: HashSet<CacheShardKey> = HashSet::new();
-                for (identity, path) in sources {
-                    let shard_key = CacheKey::new(*identity, path).shard();
-                    // Each shard once, however many sources map to it.
-                    if read.insert(shard_key.clone()) {
+            Some(shards) => {
+                for shard_key in &shards {
+                    if let Some(identity) =
+                        CacheIdentity::current_for_namespace(&shard_key.namespace)
+                    {
                         cache.read_shard(
-                            &shard_path(&shard_root, &shard_key),
-                            shard_key,
-                            *identity,
+                            &shard_path(&shard_root, shard_key),
+                            shard_key.clone(),
+                            identity,
                             max_shard_bytes,
                         );
                     }
                 }
-                cache.bounded_shards = Some(read);
+                cache.bounded_shards = Some(shards);
             }
         }
 
@@ -2761,8 +2899,32 @@ impl SourceMessageCache {
         self.prune_missing_files_in(None);
     }
 
-    pub(crate) fn is_saved(&self) -> bool {
-        !self.dirty
+    /// The shards of `identity`'s that it could not read, or has changes for
+    /// that are not written. `None` for all.
+    pub(crate) fn unsaved_shards(&self, identity: CacheIdentity) -> Option<HashSet<usize>> {
+        if self.unloaded_namespaces.contains(identity.namespace) {
+            return None;
+        }
+        let of_keys = self.dirty_keys.iter().chain(self.deleted_keys.keys());
+        let shards = of_keys
+            .filter(|key| key.namespace == identity.namespace)
+            .map(CacheKey::shard)
+            .chain(self.rewrite_shards.iter().cloned())
+            .chain(self.unreadable_shards.iter().cloned());
+        Some(
+            shards
+                .filter(|shard| shard.namespace == identity.namespace)
+                .map(|shard| shard.index)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn scan_roots(&self) -> &[PathBuf] {
+        &self.scan_roots
+    }
+
+    pub(crate) fn prune_missing_files_of(&mut self, identity: CacheIdentity) {
+        self.prune_missing_files_in(Some(identity.namespace));
     }
 
     /// Prunes entries whose source is gone, in one namespace or (`None`) all.
