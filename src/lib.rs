@@ -18366,15 +18366,18 @@ mod tests {
         assert_eq!(scan(&without), (vec![2], 0), "control: held");
         assert_eq!(scan(&with_turn).0, [2, 1], "another cache folder");
 
-        // Another process saves the retained turn into the first folder.
+        // Another process saves the retained turn into the first folder. Each
+        // folder has one source, so one shard; its number follows from the
+        // spelling of the path, which the walk chooses.
         let shard = |config: &Path| {
-            let index = message_cache::shard_index_for_test(
-                message_cache::CacheIdentity::for_client(ClientId::Claude),
-                &path,
-            );
-            config.join(format!(
-                "cache/source-message-cache-v2/claude/shard-{index:02x}.bin"
-            ))
+            let folder = config.join("cache/source-message-cache-v2/claude");
+            let mut files = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "bin"));
+            let shard = files.next().unwrap();
+            assert_eq!(files.next(), None);
+            shard
         };
         let incoming = dirs.path().join("incoming");
         std::fs::copy(shard(&with_turn), &incoming).unwrap();
