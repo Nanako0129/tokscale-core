@@ -38,10 +38,10 @@ const PROVIDER_ID: &str = "xai";
 const UNKNOWN_MODEL: &str = "grok-unknown";
 const COMPACTION_MIN_DROP_TOKENS: i64 = 32_000;
 const UNIFIED_LOG_DEDUP_PREFIX: &str = "grok-unified:";
-/// xAI stamps `costUsdTicks` as nano-USD (`1e9` ticks = $1). Observed magnitudes
-/// match that scale on real sessions; if the unit is ever proven different, only
-/// cost mapping changes.
-const COST_USD_TICKS_PER_DOLLAR: f64 = 1_000_000_000.0;
+/// 1 USD = 10^10 cost ticks, as xAI documents for its API
+/// (<https://docs.x.ai/developers/cost-tracking>). Grok Build's `costUsdTicks`
+/// is in the same unit.
+const COST_USD_TICKS_PER_DOLLAR: f64 = 10_000_000_000.0;
 
 type UnifiedGeneration = u64;
 type UnifiedProcessKey = (i64, UnifiedGeneration);
@@ -268,24 +268,26 @@ struct ParsedUsage {
 }
 
 impl ParsedUsage {
+    /// Reasoning is a subset of output, so it cannot make a row non-empty on
+    /// its own.
     fn has_positive_tokens(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.reasoning_tokens > 0
-            || self.cached_read_tokens > 0
+        self.input_tokens > 0 || self.output_tokens > 0 || self.cached_read_tokens > 0
     }
 
-    /// Grok's `inputTokens` includes cache reads. TokenBar totals sum every
-    /// bucket, so net uncached input into `input` and put cache in `cache_read`.
+    /// Grok's `inputTokens` includes cache reads and its `outputTokens`
+    /// includes reasoning. TokenBar totals sum every bucket, so both subsets
+    /// are netted out of their parent.
     fn token_breakdown(&self) -> TokenBreakdown {
         let cache_read = self.cached_read_tokens.max(0);
         let input = self.input_tokens.max(0).saturating_sub(cache_read);
+        let output = self.output_tokens.max(0);
+        let reasoning = self.reasoning_tokens.max(0).min(output);
         TokenBreakdown {
             input,
-            output: self.output_tokens.max(0),
+            output: output - reasoning,
             cache_read,
             cache_write: 0,
-            reasoning: self.reasoning_tokens.max(0),
+            reasoning,
             cache_write_1h: 0,
         }
     }
@@ -2370,12 +2372,13 @@ mod tests {
         assert_eq!(messages[0].model_id, "grok-4.5-build");
         // input nets out cache: 372794 - 314112 = 58682
         assert_eq!(messages[0].tokens.input, 58682);
-        assert_eq!(messages[0].tokens.output, 8021);
+        // output nets out reasoning: 8021 - 4144 = 3877
+        assert_eq!(messages[0].tokens.output, 3877);
         assert_eq!(messages[0].tokens.cache_read, 314112);
         assert_eq!(messages[0].tokens.reasoning, 4144);
         assert_eq!(messages[0].duration_ms, Some(136943));
         assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
-        assert!((messages[0].cost - 2.597236).abs() < 1e-9);
+        assert!((messages[0].cost - 0.2597236).abs() < 1e-9);
         assert_eq!(
             messages[0].dedup_key.as_deref(),
             Some("grok:session-1:turn:p1")
@@ -2383,14 +2386,15 @@ mod tests {
         assert!(messages[0].is_turn_start);
 
         assert_eq!(messages[1].tokens.input, 600); // 1000 - 400
-        assert_eq!(messages[1].tokens.output, 200);
+        assert_eq!(messages[1].tokens.output, 150); // 200 - 50
         assert_eq!(messages[1].tokens.cache_read, 400);
         assert_eq!(messages[1].tokens.reasoning, 50);
-        assert!((messages[1].cost - 1.0).abs() < 1e-12);
+        assert!((messages[1].cost - 0.1).abs() < 1e-12);
 
-        // in+out+cache+reason across both turns == raw Grok input+output+reason
-        // (cache is netted from input then re-added in the total).
-        assert_eq!(token_all(&messages), 372794 + 8021 + 4144 + 1000 + 200 + 50);
+        // All buckets across both turns == raw Grok input + output: cache reads
+        // and reasoning are subsets, netted from their parent and re-added by
+        // the total.
+        assert_eq!(token_all(&messages), 372794 + 8021 + 1000 + 200);
         // Must not collapse to context peak (~236k) or signals context.
         assert!(token_all(&messages) > 380_000);
         assert!(messages.iter().all(|m| m.dedup_key.as_deref() != Some("grok:session-1:signals")));
@@ -2550,7 +2554,7 @@ mod tests {
         assert_eq!(messages[0].tokens.output, 10);
         assert_eq!(messages[0].duration_ms, Some(42000));
         assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
-        assert!((messages[0].cost - 2.5).abs() < 1e-12);
+        assert!((messages[0].cost - 0.25).abs() < 1e-12);
         assert_eq!(messages[0].message_count, 1);
     }
 
@@ -2622,7 +2626,7 @@ mod tests {
         assert_eq!(messages[0].model_id, "grok-a");
         assert_eq!(messages[1].model_id, "grok-b");
 
-        let parent_cost = 2.5;
+        let parent_cost = 0.25;
         let total_before: f64 = messages.iter().map(|m| m.cost).sum();
         assert!(
             (total_before - parent_cost).abs() < 1e-12,
@@ -2754,7 +2758,7 @@ mod tests {
         let a = messages.iter().find(|m| m.model_id == "grok-a").unwrap();
         let b = messages.iter().find(|m| m.model_id == "grok-b").unwrap();
         assert_eq!(a.cost_source, CostSource::ProviderReported);
-        assert!((a.cost - 1.5).abs() < 1e-12);
+        assert!((a.cost - 0.15).abs() < 1e-12);
         assert_eq!(
             b.cost_source,
             CostSource::Unknown,
@@ -2791,9 +2795,79 @@ mod tests {
         let a = messages.iter().find(|m| m.model_id == "grok-a").unwrap();
         let b = messages.iter().find(|m| m.model_id == "grok-b").unwrap();
         assert_eq!(a.cost_source, CostSource::ProviderReported);
-        assert!((a.cost - 1.5).abs() < 1e-12);
+        assert!((a.cost - 0.15).abs() < 1e-12);
         assert_eq!(b.cost_source, CostSource::Estimated);
         // 100 input * 0.01 + 10 output * 0.02 = 1.2
         assert!((b.cost - 1.2).abs() < 1e-12);
+    }
+
+    /// xAI documents 1 USD = 10^10 ticks.
+    #[test]
+    fn reported_cost_uses_ten_billion_ticks_per_dollar() {
+        let (_temp, path) = write_fixture(
+            r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"costUsdTicks":37756000}},"_meta":{"agentTimestampMs":1700000000000}}}"#,
+            None,
+            None,
+        );
+
+        let messages = parse_grok_updates_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
+        assert!(
+            (messages[0].cost - 0.0037756).abs() < 1e-12,
+            "got {}",
+            messages[0].cost
+        );
+    }
+
+    #[test]
+    fn reasoning_tokens_are_netted_out_of_output() {
+        let (_temp, path) = write_fixture(
+            r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"inputTokens":1000,"outputTokens":200,"totalTokens":1200,"cachedReadTokens":400,"reasoningTokens":50}},"_meta":{"agentTimestampMs":1700000000000}}}"#,
+            None,
+            None,
+        );
+
+        let messages = parse_grok_updates_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.output, 150);
+        assert_eq!(messages[0].tokens.reasoning, 50);
+        // Grok's own totalTokens.
+        assert_eq!(messages[0].tokens.total(), 1200);
+    }
+
+    #[test]
+    fn reasoning_tokens_are_capped_at_output() {
+        let (_temp, path) = write_fixture(
+            r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"inputTokens":100,"outputTokens":20,"totalTokens":120,"reasoningTokens":30}},"_meta":{"agentTimestampMs":1700000000000}}}"#,
+            None,
+            None,
+        );
+
+        let messages = parse_grok_updates_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.output, 0);
+        assert_eq!(messages[0].tokens.reasoning, 20);
+        assert_eq!(messages[0].tokens.total(), 120);
+    }
+
+    #[test]
+    fn model_row_with_only_reasoning_does_not_take_the_parent_cost() {
+        // grok-a has no token left once reasoning is capped at its zero output,
+        // so it is not emitted; the parent cost must land on grok-b.
+        let (_temp, path) = write_fixture(
+            r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"costUsdTicks":2500000000,"modelUsage":{"grok-a":{"reasoningTokens":5},"grok-b":{"inputTokens":100,"outputTokens":10}}}},"_meta":{"agentTimestampMs":1700000000000}}}"#,
+            None,
+            None,
+        );
+
+        let messages = parse_grok_updates_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "grok-b");
+        assert!(
+            (messages[0].cost - 0.25).abs() < 1e-12,
+            "got {}",
+            messages[0].cost
+        );
     }
 }

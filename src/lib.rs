@@ -26272,7 +26272,7 @@ mod tests {
             .all(|message| { message.cost == 0.0 && message.cost_source == CostSource::Unknown }));
         let provider_raw = sessions::grok::parse_grok_file(&provider_updates);
         assert_eq!(provider_raw.len(), 1);
-        assert_eq!(provider_raw[0].cost, 1.25);
+        assert_eq!(provider_raw[0].cost, 0.125);
         assert_eq!(provider_raw[0].cost_source, CostSource::ProviderReported);
 
         let mut litellm = HashMap::new();
@@ -26386,7 +26386,7 @@ mod tests {
             .iter()
             .map(|message| message.cost)
             .sum::<f64>();
-        assert!((total_cost - (1.25 + expected_estimated_cost)).abs() < 1e-12);
+        assert!((total_cost - (0.125 + expected_estimated_cost)).abs() < 1e-12);
 
         let entries = aggregate_model_usage_entries(cold_materialized.clone(), &GroupBy::Model);
         let mut models = entries
