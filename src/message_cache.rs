@@ -687,14 +687,29 @@ impl SourceFingerprint {
     }
 }
 
-/// Identity and change times of one file. A write moves the change time, which
-/// no API can set back, and a rename over the path changes the inode. A store
-/// through a memory map moves it only once the page is written back.
+#[cfg(windows)]
+#[path = "file_stamp_windows.rs"]
+mod windows_stamp;
+
+/// NTFS has 128-bit file identifiers to give; `held_file` has another format
+/// number for them.
+#[cfg(windows)]
+type FileId = [u64; 2];
+#[cfg(not(windows))]
+type FileId = u64;
+
+/// Identity and change times of one file. A write moves the change time, and a
+/// rename over the path changes the identifier.
+///
+/// On macOS no API can set the change time back, and a store through a memory
+/// map moves it once the page is written back. On NTFS neither holds: a program
+/// can set it back, and a store through a map does not move it at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // no stamps
 pub(crate) struct FileStamp {
+    /// The device number; on Windows the volume serial number.
     dev: u64,
-    ino: u64,
+    ino: FileId,
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
@@ -705,8 +720,10 @@ impl FileStamp {
         self.dev
     }
 
+    /// Not on Windows: a volume keeps its serial number across restarts and
+    /// drive letters, so another one is another volume.
     pub(crate) fn move_device(&mut self, from: u64, to: u64) {
-        if self.dev == from {
+        if !cfg!(windows) && self.dev == from {
             self.dev = to;
         }
     }
@@ -733,7 +750,7 @@ struct VerifiedSource {
 const STAMP_SETTLE_SECS: i64 = 2;
 
 /// The files a Grok fingerprint reads, `None` per absent sibling. `None`
-/// overall (always, outside macOS) means nothing can be remembered.
+/// overall (always, outside macOS and Windows) means nothing can be remembered.
 fn grok_file_stamps(path: &Path) -> Option<Vec<Option<FileStamp>>> {
     grok_fingerprint_files(path)
         .iter()
@@ -767,7 +784,10 @@ pub(crate) fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) use windows_stamp::file_stamp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
     None
 }
@@ -800,7 +820,7 @@ impl ShardStamps {
         // Elsewhere a stamp may be an old answer of the file system's own cache.
         let folder = cache_root
             .map(|root| root.join(CACHE_SHARD_DIRNAME).join(identity.namespace))
-            .filter(|folder| on_local_apfs(folder));
+            .filter(|folder| on_trusted_volume(folder, None));
         let by_index = (0..CACHE_SHARD_COUNT)
             .map(|index| file_stamp(&folder.as_ref()?.join(shard_filename(index))))
             .collect();
@@ -855,8 +875,8 @@ pub(crate) fn shards_of(sources: &[(CacheIdentity, &Path)]) -> HashSet<CacheShar
 }
 
 /// Whether unchanged stamps will keep meaning unchanged content: every change
-/// time is settled, and every file is on a local APFS volume, which keeps a
-/// real change time (FAT and network file systems need not).
+/// time is settled, and every file is on a volume whose file system keeps a
+/// real change time (see [`on_trusted_volume`]).
 fn stamps_are_reliable(
     path: &Path,
     stamps: &[Option<FileStamp>],
@@ -875,8 +895,35 @@ pub(crate) fn stamps_settled(
     };
     let settled_before = now.as_secs() as i64 - STAMP_SETTLE_SECS;
     files.iter().zip(stamps).all(|(file, stamp)| {
-        stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
+        stamp.is_none_or(|stamp| {
+            stamp.changed.0 < settled_before && on_trusted_volume(file, Some(&stamp))
+        })
     })
+}
+
+/// Paths with a component of this name count as on a volume that does not
+/// qualify. A name, not a folder: a scan may spell a temporary folder through
+/// its links.
+#[cfg(test)]
+pub(crate) static TEST_UNTRUSTED: Mutex<Option<&str>> = Mutex::new(None);
+
+/// A local APFS volume on macOS, a local NTFS one on Windows. FAT and network
+/// file systems need not keep a change time. `stamp` is that of `path`, if it
+/// has been taken.
+fn on_trusted_volume(path: &Path, stamp: Option<&FileStamp>) -> bool {
+    #[cfg(test)]
+    if let Some(name) = *TEST_UNTRUSTED.lock().unwrap_or_else(|p| p.into_inner()) {
+        if path.iter().any(|component| component == name) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    return windows_stamp::on_local_ntfs(path, stamp.map(FileStamp::device));
+    #[cfg(not(windows))]
+    {
+        let _ = stamp;
+        on_local_apfs(path)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -897,7 +944,7 @@ fn on_local_apfs(path: &Path) -> bool {
     stats.f_flags & libc::MNT_LOCAL as u32 != 0 && name.to_bytes() == b"apfs"
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn on_local_apfs(_path: &Path) -> bool {
     false
 }
@@ -5199,7 +5246,7 @@ mod tests {
 
     /// A check of a Grok session with `now` moved past the settle window, and
     /// the number of files it sampled.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn grok_check_counting_reads(
         updates: &Path,
         cached: &SourceFingerprint,
@@ -5211,7 +5258,7 @@ mod tests {
         (status, SAMPLE_READS.get())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn test_grok_verified_session_is_not_read_again() {
         let dir = TempDir::new().unwrap();
@@ -5241,7 +5288,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn test_grok_memory_does_not_hide_a_change() {
         let dir = TempDir::new().unwrap();

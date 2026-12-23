@@ -7,8 +7,9 @@
 //!
 //! Off by default. It costs about 100 bytes per message, which only a process
 //! that scans again and again gets back. [`crate::hold_unchanged_sources`]
-//! turns it on. It holds something only where [`file_stamp`] works (macOS,
-//! local APFS); elsewhere every lookup misses.
+//! turns it on. It holds something only where [`file_stamp`] works and can be
+//! trusted (local APFS on macOS, local NTFS on Windows); elsewhere every lookup
+//! misses.
 
 use crate::held_file::SavedLane;
 use crate::message_cache::{
@@ -593,7 +594,7 @@ mod tests {
     }
 
     /// The sidecar was read, then deleted before the stamps were taken.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_source_whose_sidecar_is_gone_again_is_not_held() {
         let dir = tempfile::TempDir::new().unwrap();

@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 const FILE_NAME: &str = "held-sources.bin";
 /// Raise it when `HotSource`, or what `hot_store::compact` puts in one, changes.
-const FORMAT: u32 = 1;
+/// A Windows stamp has another layout, which the high bits tell apart: neither
+/// build reads the other's file.
+const FORMAT: u32 = 1 | if cfg!(windows) { 1 << 16 } else { 0 };
 /// Of the decompressed file; about 80 MB for a history of 580,000 messages.
 const MAX_BYTES: u64 = 2 << 30;
 
@@ -182,7 +184,8 @@ fn read(cache_root: &Path) -> Option<Saved> {
             databases,
         });
     };
-    // A volume can get another device number when the computer restarts.
+    // A volume can get another device number when the computer restarts (not on
+    // Windows, see `FileStamp::move_device`).
     let mut loaded = HashMap::new();
     for lane in lanes {
         let client = ["claude", "codex"]
