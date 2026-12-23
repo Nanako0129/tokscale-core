@@ -529,6 +529,10 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
     let messages_path = path.with_file_name("messages.jsonl");
+    // Opening a named pipe would wait for a writer.
+    if std::fs::metadata(&messages_path).is_ok_and(|metadata| !metadata.is_file()) {
+        return Vec::new();
+    }
     let jsonl_file = match crate::source_health::open(&messages_path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
@@ -1742,6 +1746,28 @@ not valid json at all
         fs::write(&session_path, session_json).unwrap();
         fs::write(sess_path.join("messages.jsonl"), messages_jsonl).unwrap();
         session_path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ide_session_whose_messages_are_a_named_pipe_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new().unwrap();
+        let messages = "{\"role\":\"user\",\"content\":\"hello\"}\n\
+            {\"role\":\"assistant\",\"content\":\"hello back\"}\n";
+        let session = create_ide_session_files(&dir, "w", "sess_1", r#"{"id": "s"}"#, messages);
+        assert_eq!(parse_kiro_file(&session).len(), 1, "control: it is read");
+        let pipe = session.with_file_name("messages.jsonl");
+        fs::remove_file(&pipe).unwrap();
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated string for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(parse_kiro_file(&session).len());
+        });
+        let parsed = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(parsed, Ok(0));
     }
 
     #[test]

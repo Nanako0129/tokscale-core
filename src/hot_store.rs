@@ -43,25 +43,40 @@ static READ: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Takes up what an earlier process saved for this cache folder, once. Only the
 /// process's own has a file, see [`save`].
 pub(crate) fn read_saved(cache_root: &Path) {
-    // Held while reading, so that a second scan waits for it.
+    let is_read = || {
+        let read = READ.lock().unwrap_or_else(|p| p.into_inner());
+        read.contains(cache_root)
+    };
+    if !is_enabled() || is_read() {
+        return;
+    }
+    // Without a lock: the first scan can be a background one on a thread that
+    // hardly gets any CPU, and one that a user waits for must not wait for it.
+    // Both then read the file, and the second finds everything in place.
+    let saved = crate::held_file::load(cache_root);
+    crate::sessions::antigravity_cli::remember_parsed_dbs(saved.databases);
+    let lanes: Vec<(Lane, HeldLane)> = saved
+        .lanes
+        .into_iter()
+        .map(|(lane, saved)| {
+            let mut held = HeldLane::new();
+            let used = held.used;
+            held.shards = Some(saved.shards);
+            held.known.extend(saved.known);
+            let sources = saved.sources.into_iter();
+            held.sources
+                .extend(sources.map(|(path, source)| (path, Held { source, used })));
+            (lane, held)
+        })
+        .collect();
     let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
     if !is_enabled() || !read.insert(cache_root.to_path_buf()) {
         return;
     }
-    let saved = crate::held_file::load(cache_root);
-    crate::sessions::antigravity_cli::remember_parsed_dbs(saved.databases);
     let mut store = lock();
-    for (lane, saved) in saved.lanes {
-        let held = store.entry(lane).or_insert_with(HeldLane::new);
-        if held.shards.is_some() {
-            continue; // a scan of this process has been there
-        }
-        let used = held.used;
-        held.shards = Some(saved.shards);
-        held.known.extend(saved.known);
-        for (path, source) in saved.sources {
-            held.sources.insert(path, Held { source, used });
-        }
+    for (lane, held) in lanes {
+        // Not over what a scan of this process has put there.
+        store.entry(lane).or_insert(held);
     }
 }
 
