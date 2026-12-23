@@ -97,7 +97,10 @@ pub(crate) fn save(
         })
         .collect();
     let path = cache_root.join(FILE_NAME);
-    let temporary = cache_root.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
+    // One name for every process: one that ends in the middle of a save leaves
+    // a file that the next save replaces. Two at once can spoil each other's
+    // file, which its checksum then shows.
+    let temporary = cache_root.join(format!(".{FILE_NAME}.tmp"));
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);

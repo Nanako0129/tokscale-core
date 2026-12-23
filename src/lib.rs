@@ -7646,6 +7646,17 @@ pub async fn generate_local_graph_report_with_source_context(
     context: &ResolvedLocalSourceContext,
     options: ReportOptions,
 ) -> Result<GraphResultWithContract, String> {
+    generate_local_graph_report_with_source_context_and_health(context, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// [`generate_local_graph_report_with_source_context`], with what the scan
+/// could not read; see [`generate_local_graph_report_with_health`].
+pub async fn generate_local_graph_report_with_source_context_and_health(
+    context: &ResolvedLocalSourceContext,
+    options: ReportOptions,
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     let pricing = resolve_graph_pricing(GraphPricingMode::BestEffort, || async {
         Ok(load_pricing_for_local_parse_with_context(Some(context)).await)
     })
@@ -7657,7 +7668,6 @@ pub async fn generate_local_graph_report_with_source_context(
         GraphPricingMode::BestEffort,
     )
     .await
-    .map(|(report, _)| report)
 }
 
 /// Generate the local graph without resolving or loading any pricing dataset.
@@ -7673,6 +7683,17 @@ pub async fn generate_local_graph_report_local_only_with_source_context(
     context: &ResolvedLocalSourceContext,
     options: ReportOptions,
 ) -> Result<GraphResultWithContract, String> {
+    generate_local_graph_report_local_only_with_source_context_and_health(context, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// [`generate_local_graph_report_local_only_with_source_context`], with what
+/// the scan could not read; see [`generate_local_graph_report_with_health`].
+pub async fn generate_local_graph_report_local_only_with_source_context_and_health(
+    context: &ResolvedLocalSourceContext,
+    options: ReportOptions,
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     generate_graph_with_loaded_pricing_inner(
         Some(context),
         options,
@@ -7680,7 +7701,6 @@ pub async fn generate_local_graph_report_local_only_with_source_context(
         GraphPricingMode::LocalOnly,
     )
     .await
-    .map(|(report, _)| report)
 }
 
 /// Streaming graph entry-point.
@@ -18546,6 +18566,14 @@ mod tests {
         crate::hold_unchanged_sources(false);
         assert_eq!(scan_and_count_shards(&home, &clients).0, after);
         crate::hold_unchanged_sources(true);
+
+        // What a process that ended in the middle of a save left behind goes
+        // with the next save.
+        let left = dirs.path().join("cache/.held-sources.bin.tmp");
+        std::fs::write(&left, b"half a file").unwrap();
+        scan_and_count_shards(&home, &clients);
+        crate::save_held_sources();
+        assert!(!left.exists());
 
         // A damaged file, or one of another format, is not used.
         let file = dirs.path().join("cache/held-sources.bin");

@@ -622,6 +622,27 @@ fn graph_entry_point_carries_the_health() {
     let _locked = Locked::new(&path);
     let (total, health) = graph();
     assert_eq!((total, health.is_complete()), (15, false));
+    // The same through the public entry point with a source context.
+    let context = ResolvedLocalSourceContext::capture(
+        Some(sandbox.home.path().to_path_buf()),
+        false,
+        scanner::ScannerSettings::default(),
+    )
+    .unwrap();
+    let options = ReportOptions {
+        clients: Some(vec!["claude".to_string()]),
+        ..Default::default()
+    };
+    let (report, health) = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(
+            generate_local_graph_report_local_only_with_source_context_and_health(
+                &context, options,
+            ),
+        )
+        .unwrap();
+    assert_eq!(report.into_graph().summary.total_tokens, 15);
+    assert!(!health.is_complete());
 }
 
 #[test]

@@ -43,13 +43,22 @@ static READ: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Takes up what an earlier process saved for this cache folder, once. Only the
 /// process's own has a file, see [`save`].
 pub(crate) fn read_saved(cache_root: &Path) {
-    // Held while reading, so that a second scan waits for it.
+    let is_read = || {
+        let read = READ.lock().unwrap_or_else(|p| p.into_inner());
+        read.contains(cache_root)
+    };
+    if !is_enabled() || is_read() {
+        return;
+    }
+    // Without a lock: the first scan can be a background one on a thread that
+    // hardly gets any CPU, and one that a user waits for must not wait for it.
+    // Both then read the file, and the second finds everything in place.
+    let saved = crate::held_file::load(cache_root);
+    crate::sessions::antigravity_cli::remember_parsed_dbs(saved.databases);
     let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
     if !is_enabled() || !read.insert(cache_root.to_path_buf()) {
         return;
     }
-    let saved = crate::held_file::load(cache_root);
-    crate::sessions::antigravity_cli::remember_parsed_dbs(saved.databases);
     let mut store = lock();
     for (lane, saved) in saved.lanes {
         let held = store.entry(lane).or_insert_with(HeldLane::new);
