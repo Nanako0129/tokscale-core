@@ -97,10 +97,8 @@ pub(crate) fn save(
         })
         .collect();
     let path = cache_root.join(FILE_NAME);
-    // One name for every process: one that ends in the middle of a save leaves
-    // a file that the next save replaces. Two at once can spoil each other's
-    // file, which its checksum then shows.
-    let temporary = cache_root.join(format!(".{FILE_NAME}.tmp"));
+    let temporary = cache_root.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
+    remove_leftovers(cache_root);
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -121,6 +119,27 @@ pub(crate) fn save(
         let _ = std::fs::remove_file(&temporary);
     }
     written
+}
+
+/// Removes the temporary files of processes that ended in the middle of a save.
+/// A save takes seconds, so one that is an hour old is nobody's.
+fn remove_leftovers(cache_root: &Path) {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    let prefix = format!(".{FILE_NAME}.");
+    let files = std::fs::read_dir(cache_root).into_iter().flatten().flatten();
+    for file in files {
+        let is_temporary = file
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".tmp"));
+        let is_old = || {
+            let modified = file.metadata().and_then(|metadata| metadata.modified());
+            modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD))
+        };
+        if is_temporary && is_old() {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
 }
 
 /// What `save` wrote for `cache_root`, or nothing if any of it is not as this

@@ -18568,12 +18568,20 @@ mod tests {
         crate::hold_unchanged_sources(true);
 
         // What a process that ended in the middle of a save left behind goes
-        // with the next save.
-        let left = dirs.path().join("cache/.held-sources.bin.tmp");
-        std::fs::write(&left, b"half a file").unwrap();
+        // with a later save. One that another process may still write stays.
+        let [left, in_use] = [1, 2].map(|process| {
+            let path = dirs.path().join("cache");
+            let path = path.join(format!(".held-sources.bin.{process}.tmp"));
+            std::fs::write(&path, b"half a file").unwrap();
+            path
+        });
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&left).unwrap();
+        file.set_modified(two_hours_ago).unwrap();
         scan_and_count_shards(&home, &clients);
         crate::save_held_sources();
         assert!(!left.exists());
+        assert!(in_use.exists());
 
         // A damaged file, or one of another format, is not used.
         let file = dirs.path().join("cache/held-sources.bin");

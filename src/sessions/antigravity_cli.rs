@@ -123,9 +123,6 @@ pub(crate) fn parsed_dbs() -> Vec<SavedDb> {
 /// without one are dropped here, as nothing would ask for them again.
 pub(crate) fn remember_parsed_dbs(mut saved: Vec<SavedDb>) {
     saved.retain(|db| db.path.exists());
-    let Ok(mut memo) = parsed_db_memo().lock() else {
-        return;
-    };
     for mut db in saved {
         // The time zone can be another one now.
         for message in &mut db.messages {
@@ -137,6 +134,11 @@ pub(crate) fn remember_parsed_dbs(mut saved: Vec<SavedDb>) {
             CLI_CLIENT
         };
         let key = (db.path, client);
+        // For each one again: a scan that a user waits for must not wait for
+        // a background thread to go through them all.
+        let Ok(mut memo) = parsed_db_memo().lock() else {
+            return;
+        };
         if !memo.entries.contains_key(&key) {
             memo.insert_with_cap(
                 key,
