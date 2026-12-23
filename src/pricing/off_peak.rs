@@ -54,8 +54,11 @@ impl OffPeakPricing {
         };
         let minute = (at.hour() * 60 + at.minute()) as u16;
         let calendar = match self.weekday_zone {
-            WeekdayZone::Utc => at,
-            WeekdayZone::Shanghai => at + Duration::hours(8),
+            WeekdayZone::Utc => Some(at),
+            WeekdayZone::Shanghai => at.checked_add_signed(Duration::hours(8)),
+        };
+        let Some(calendar) = calendar else {
+            return false;
         };
         let weekday = calendar.weekday().number_from_monday() as u8;
         self.windows.iter().any(|window| {
@@ -352,6 +355,19 @@ mod tests {
         // Saturday 16:00 UTC is Sunday in Shanghai.
         assert!(off_peak_at(&utc, "2026-12-19T16:00:00Z"));
         assert!(!off_peak_at(&shanghai, "2026-12-19T16:00:00Z"));
+    }
+
+    #[test]
+    fn a_timestamp_at_the_end_of_the_calendar_is_not_off_peak() {
+        let row = row(json!({
+            "input_cost_per_token": 1.5e-7,
+            "hours_utc": "00:00-00:00",
+            "weekday_timezone": "Asia/Shanghai",
+        }));
+        let block = row.off_peak_pricing.as_ref().unwrap();
+        let last = DateTime::<Utc>::MAX_UTC;
+        assert!(!block.applies_at(last.timestamp_millis()));
+        assert!(block.applies_at((last - Duration::hours(9)).timestamp_millis()));
     }
 
     #[test]
