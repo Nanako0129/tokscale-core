@@ -5302,6 +5302,10 @@ mod tests {
             let cached = SourceFingerprint::from_grok_path(&updates).unwrap();
             grok_check_counting_reads(&updates, &cached, 10);
             assert_eq!(grok_check_counting_reads(&updates, &cached, 10).1, 0);
+            // `settled_for` skips the two seconds a real scan waits. Windows
+            // moves its file times in steps of up to 16 ms, so a rewrite right
+            // here could keep the change time.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             cached
         };
         let changed = |cached: &SourceFingerprint| {
