@@ -7,8 +7,9 @@
 //!
 //! Off by default. It costs about 100 bytes per message, which only a process
 //! that scans again and again gets back. [`crate::hold_unchanged_sources`]
-//! turns it on. It holds something only where [`file_stamp`] works (macOS,
-//! local APFS); elsewhere every lookup misses.
+//! turns it on. It holds something only where [`file_stamp`] works and can be
+//! trusted (local APFS on macOS, local NTFS on Windows); elsewhere every lookup
+//! misses.
 
 use crate::held_file::SavedLane;
 use crate::message_cache::{
@@ -226,10 +227,17 @@ impl HotSource {
             .iter()
             .map(|file| file_stamp(file))
             .collect::<Option<Vec<_>>>()?;
-        // A file deleted since it was read has no stamp that could show it.
-        let existed = std::iter::once(true)
-            .chain(fingerprint.related_files.iter().map(|file| file.exists));
-        if !stamps.iter().map(Option::is_some).eq(existed) {
+        // A file deleted since it was read has no stamp that could show it, and
+        // one that grew under an open writer may not have a new change time yet
+        // (Windows promises that only for when the writer closes it).
+        let related = fingerprint.related_files.iter();
+        let sizes = std::iter::once(Some(fingerprint.size))
+            .chain(related.map(|file| file.exists.then_some(file.size)));
+        if !stamps
+            .iter()
+            .map(|stamp| stamp.map(|stamp| stamp.size()))
+            .eq(sizes)
+        {
             return None;
         }
         #[cfg(test)]
@@ -593,7 +601,7 @@ mod tests {
     }
 
     /// The sidecar was read, then deleted before the stamps were taken.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_source_whose_sidecar_is_gone_again_is_not_held() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -615,6 +623,21 @@ mod tests {
         let build = || HotSource::build(&path, &fingerprint, later, None, None);
         assert!(build().is_some(), "control");
         std::fs::remove_file(&sidecar).unwrap();
+        assert!(build().is_none());
+    }
+
+    /// A turn was appended after the read, and the change time does not say so.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_source_that_grew_after_it_was_read_is_not_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.jsonl");
+        std::fs::write(&path, "x").unwrap();
+        let fingerprint = SourceFingerprint::from_path(&path).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let build = || HotSource::build(&path, &fingerprint, later, None, None);
+        assert!(build().is_some(), "control");
+        std::fs::write(&path, "xy").unwrap();
         assert!(build().is_none());
     }
 }

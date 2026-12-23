@@ -4565,8 +4565,9 @@ fn claude_stage_a(
 /// between full scans (reports, graphs, window usage), so that a scan reads
 /// and parses only the sources that changed. For a process that scans again
 /// and again; costs about 100 bytes per message. Off by default; turning it
-/// off drops what is held. Only macOS can tell that a file is unchanged
-/// without reading it, so elsewhere this holds nothing.
+/// off drops what is held. It takes a file system that says whether a file
+/// changed without reading it: local APFS on macOS, local NTFS on Windows.
+/// Elsewhere this holds nothing.
 pub fn hold_unchanged_sources(on: bool) {
     hot_store::set_enabled(on);
 }
@@ -18196,10 +18197,10 @@ mod tests {
     }
 
     /// Turns holding on, with every file counted as settled, until dropped.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     struct HoldSources;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     impl HoldSources {
         fn on() -> Self {
             crate::hot_store::TEST_SETTLED_FOR.store(10, std::sync::atomic::Ordering::Relaxed);
@@ -18208,17 +18209,20 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     impl Drop for HoldSources {
         fn drop(&mut self) {
             crate::hold_unchanged_sources(false);
             crate::hot_store::TEST_SETTLED_FOR.store(0, std::sync::atomic::Ordering::Relaxed);
+            *message_cache::TEST_UNTRUSTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
 
     /// What a full scan of `home` hands its sink, in order, without the dedup
     /// keys (a held row has none), and how many cache shards it read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn scan_and_count_shards(home: &Path, clients: &[&str]) -> (Vec<UnifiedMessage>, usize) {
         let pricing = pricing::PricingService::new(
             HashMap::from([(
@@ -18252,14 +18256,14 @@ mod tests {
         (messages, message_cache::take_shard_reads().len())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn claude_turn(id: &str, input: i64) -> String {
         format!(
             r#"{{"type":"assistant","isSidechain":true,"sessionId":"parent","agentId":"1","timestamp":"2026-10-01T08:00:00.000Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#
         ) + "\n"
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_held_sources_give_the_same_messages_without_reading_the_cache() {
@@ -18333,7 +18337,7 @@ mod tests {
 
     /// Turns that left the transcript are only in the cache folder, so held
     /// rows belong to one folder and to what it held when they were read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_held_sources_follow_the_retained_turns_of_their_cache_folder() {
@@ -18362,15 +18366,18 @@ mod tests {
         assert_eq!(scan(&without), (vec![2], 0), "control: held");
         assert_eq!(scan(&with_turn).0, [2, 1], "another cache folder");
 
-        // Another process saves the retained turn into the first folder.
+        // Another process saves the retained turn into the first folder. Each
+        // folder has one source, so one shard; its number follows from the
+        // spelling of the path, which the walk chooses.
         let shard = |config: &Path| {
-            let index = message_cache::shard_index_for_test(
-                message_cache::CacheIdentity::for_client(ClientId::Claude),
-                &path,
-            );
-            config.join(format!(
-                "cache/source-message-cache-v2/claude/shard-{index:02x}.bin"
-            ))
+            let folder = config.join("cache/source-message-cache-v2/claude");
+            let mut files = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "bin"));
+            let shard = files.next().unwrap();
+            assert_eq!(files.next(), None);
+            shard
         };
         let incoming = dirs.path().join("incoming");
         std::fs::copy(shard(&with_turn), &incoming).unwrap();
@@ -18378,7 +18385,7 @@ mod tests {
         assert_eq!(scan(&without).0, [2, 1], "a shard written by another process");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_a_changed_source_is_not_served_from_memory() {
@@ -18499,7 +18506,7 @@ mod tests {
     }
 
     /// The first scan of a process that starts with what an earlier one saved.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_saved_sources_make_the_first_scan_of_the_next_process_short() {
@@ -18715,7 +18722,7 @@ mod tests {
 
     /// A deleted transcript's cache entry goes with it, although its shard is
     /// not read otherwise while the rest is held.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_a_new_file_does_not_inherit_the_turns_of_a_deleted_one() {
@@ -18759,6 +18766,144 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             own();
         }
+    }
+
+    /// A project of 20 unchanged transcripts beside `a.jsonl`, and the input
+    /// tokens a scan reports apart from theirs, with how many shards it read.
+    #[cfg(any(target_os = "macos", windows))]
+    struct OneAmongTwenty {
+        _dirs: tempfile::TempDir,
+        _env: EnvGuard,
+        home: PathBuf,
+        path: PathBuf,
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    impl OneAmongTwenty {
+        fn new() -> Self {
+            let dirs = tempfile::TempDir::new().unwrap();
+            let env = EnvGuard::set(&[
+                ("HOME", dirs.path().as_os_str()),
+                ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+            ]);
+            let home = dirs.path().join("home");
+            let project = home.join(".claude/projects/p");
+            std::fs::create_dir_all(&project).unwrap();
+            for index in 0..20 {
+                let name = format!("n{index}");
+                std::fs::write(
+                    project.join(format!("{name}.jsonl")),
+                    claude_turn(&name, 100),
+                )
+                .unwrap();
+            }
+            let path = project.join("a.jsonl");
+            std::fs::write(&path, claude_turn("one", 1)).unwrap();
+            Self {
+                _dirs: dirs,
+                _env: env,
+                home,
+                path,
+            }
+        }
+
+        fn scan(&self) -> (Vec<i64>, usize) {
+            let (messages, shards) = scan_and_count_shards(&self.home, &["claude"]);
+            let inputs = messages.iter().map(|m| m.tokens.input);
+            let mut own: Vec<i64> = inputs.filter(|input| *input != 100).collect();
+            own.sort_unstable();
+            (own, shards)
+        }
+
+        /// Scans until everything is held.
+        fn settle(&self) -> Vec<i64> {
+            self.scan();
+            self.scan();
+            let (own, shards) = self.scan();
+            assert_eq!(shards, 0, "control: everything is held");
+            own
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_see_the_appends_of_a_writer_that_stays_open() {
+        use std::io::Write;
+        let sources = OneAmongTwenty::new();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sources.path)
+            .unwrap();
+        let _hold = HoldSources::on();
+        assert_eq!(sources.settle(), [1]);
+        for (turns, id) in [(vec![1, 2], 2), (vec![1, 2, 3], 3), (vec![1, 2, 3, 4], 4)] {
+            writer
+                .write_all(claude_turn(&format!("w{id}"), id).as_bytes())
+                .unwrap();
+            assert_eq!(sources.scan().0, turns);
+            assert_eq!(sources.settle(), turns);
+        }
+    }
+
+    /// New content with the size and modification time of the old.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_are_not_served_for_a_file_that_only_looks_the_same() {
+        let sources = OneAmongTwenty::new();
+        let path = &sources.path;
+        let looks = || {
+            let metadata = std::fs::metadata(path).unwrap();
+            (metadata.len(), metadata.modified().unwrap())
+        };
+        let set_modified = |path: &Path, time| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let _hold = HoldSources::on();
+        assert_eq!(sources.settle(), [1]);
+
+        let before = looks();
+        std::fs::write(path, claude_turn("one", 2)).unwrap();
+        set_modified(path, before.1);
+        assert_eq!(looks(), before, "control: rewritten in place");
+        assert_eq!(sources.scan().0, [2]);
+        assert_eq!(sources.settle(), [2]);
+
+        // The same key, so that the retained turn of the old content does not
+        // come back beside the new one.
+        let replacement = path.with_extension("new");
+        std::fs::write(&replacement, claude_turn("one", 3)).unwrap();
+        set_modified(&replacement, before.1);
+        std::fs::rename(&replacement, path).unwrap();
+        assert_eq!(looks(), before, "control: renamed over");
+        assert_eq!(sources.scan().0, [3]);
+        assert_eq!(sources.settle(), [3]);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, claude_turn("one", 4)).unwrap();
+        set_modified(path, before.1);
+        assert_eq!(looks(), before, "control: deleted and created again");
+        assert_eq!(sources.scan().0, [4]);
+        assert_eq!(sources.settle(), [4]);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_nothing_is_held_from_a_volume_that_does_not_qualify() {
+        let sources = OneAmongTwenty::new();
+        sources.scan(); // writes the cache shards
+        let _hold = HoldSources::on();
+        *message_cache::TEST_UNTRUSTED.lock().unwrap() = Some(".claude");
+        for _ in 0..3 {
+            let (own, shards) = sources.scan();
+            assert_eq!(own, [1]);
+            assert!(shards > 1, "every source is looked up in the cache: {shards}");
+        }
+        *message_cache::TEST_UNTRUSTED.lock().unwrap() = None;
+        assert_eq!(sources.settle(), [1], "control: the same files qualify");
     }
 
     // Issue #6: the agents report must dedup the simple_lane! clients
