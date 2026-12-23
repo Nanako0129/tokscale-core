@@ -720,6 +720,10 @@ impl FileStamp {
         self.dev
     }
 
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
     /// Not on Windows: a volume keeps its serial number across restarts and
     /// drive letters, so another one is another volume.
     pub(crate) fn move_device(&mut self, from: u64, to: u64) {
