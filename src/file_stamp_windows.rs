@@ -309,24 +309,45 @@ fn volume_of(path: &Path) -> Option<Volume> {
     Some(Volume { serial, local_ntfs })
 }
 
-type Answers = HashMap<PathBuf, (Instant, Option<Volume>)>;
-static VOLUMES: LazyLock<Mutex<Answers>> = LazyLock::new(Mutex::default);
+/// Volume answers by folder. Those that have expired are dropped when another
+/// is added, at most once per lifetime, so only folders of the last two stay.
+struct Answers {
+    swept: Instant,
+    by_folder: HashMap<PathBuf, (Instant, Option<Volume>)>,
+}
+
+impl Answers {
+    fn get(&self, folder: &Path) -> Option<Option<Volume>> {
+        self.by_folder
+            .get(folder)
+            .filter(|(at, _)| at.elapsed() < VOLUME_ANSWER_LIFETIME)
+            .map(|(_, volume)| *volume)
+    }
+
+    fn insert(&mut self, folder: &Path, volume: Option<Volume>, now: Instant) {
+        if now.duration_since(self.swept) >= VOLUME_ANSWER_LIFETIME {
+            self.by_folder
+                .retain(|_, (at, _)| now.duration_since(*at) < VOLUME_ANSWER_LIFETIME);
+            self.swept = now;
+        }
+        self.by_folder.insert(folder.to_path_buf(), (now, volume));
+    }
+}
+
+static VOLUMES: LazyLock<Mutex<Answers>> = LazyLock::new(|| {
+    Mutex::new(Answers {
+        swept: Instant::now(),
+        by_folder: HashMap::new(),
+    })
+});
 
 fn volume_of_folder(folder: &Path) -> Option<Volume> {
-    let cached = VOLUMES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(folder)
-        .filter(|(at, _)| at.elapsed() < VOLUME_ANSWER_LIFETIME)
-        .map(|(_, volume)| *volume);
-    if let Some(volume) = cached {
+    let answers = || VOLUMES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(volume) = answers().get(folder) {
         return volume;
     }
     let volume = volume_of(folder);
-    VOLUMES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(folder.to_path_buf(), (Instant::now(), volume));
+    answers().insert(folder, volume, Instant::now());
     volume
 }
 
@@ -396,6 +417,19 @@ mod tests {
         assert_eq!(file_stamp(&link), file_stamp(&target));
         std::fs::remove_file(&target).unwrap();
         assert_eq!(file_stamp(&link), Some(None));
+    }
+
+    #[test]
+    fn an_expired_volume_answer_is_dropped() {
+        let start = Instant::now();
+        let mut answers = Answers {
+            swept: start,
+            by_folder: HashMap::new(),
+        };
+        answers.insert(Path::new("a"), None, start);
+        answers.insert(Path::new("b"), None, start + VOLUME_ANSWER_LIFETIME);
+        assert_eq!(answers.by_folder.len(), 1);
+        assert!(answers.by_folder.contains_key(Path::new("b")));
     }
 
     #[test]
