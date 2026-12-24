@@ -961,9 +961,12 @@ fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> 
 
     let wal_path = append_path_suffix(path, "-wal");
     match fs::metadata(&wal_path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+        Ok(metadata) if metadata.is_file() => {
+            // SQLite has to open an empty one as well.
             File::open(&wal_path).ok()?;
-            related_paths.push(("-wal".to_string(), wal_path));
+            if metadata.len() > 0 {
+                related_paths.push(("-wal".to_string(), wal_path));
+            }
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -8223,7 +8223,7 @@ fn source_with_related_mtime_ms(
     source: &Path,
     related_paths: impl IntoIterator<Item = PathBuf>,
 ) -> Option<u64> {
-    let mut latest = file_mtime_ms(source)?;
+    let mut latest = 0;
     for related in related_paths {
         let metadata = match std::fs::metadata(&related) {
             Ok(metadata) if message_cache::is_empty_wal(&related, metadata.len()) => continue,
@@ -8235,7 +8235,9 @@ fn source_with_related_mtime_ms(
         let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
         latest = latest.max(duration.as_millis() as u64);
     }
-    Some(latest)
+    // Last: a checkpoint between the two reads empties the `-wal`, which then
+    // no longer counts, and moves the time of the source.
+    Some(latest.max(file_mtime_ms(source)?))
 }
 
 fn roo_source_mtime_ms(ui_messages_path: &Path) -> Option<u64> {
