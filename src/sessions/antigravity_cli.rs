@@ -232,52 +232,6 @@ fn parsed_db_memo() -> &'static Mutex<ParsedDbMemo> {
     MEMO.get_or_init(|| Mutex::new(ParsedDbMemo::default()))
 }
 
-/// Opening a cleanly closed WAL-mode database in read-only mode causes SQLite
-/// to create an empty (0-byte) `-wal` file on disk. When `before` observed
-/// `-wal` absent, re-check once after parsing and adopt the refreshed
-/// fingerprint only if the main database is byte-for-byte identical and the
-/// newly present `-wal` is still 0 bytes (no writer frames). Any real DB or
-/// non-empty `-wal` mutation keeps `before` so the next scan reparses.
-fn reconcile_empty_wal_created_on_open(
-    path: &Path,
-    before: SourceFingerprint,
-) -> SourceFingerprint {
-    let wal_was_absent = before
-        .related_files
-        .iter()
-        .any(|related| related.suffix == "-wal" && !related.exists);
-    if !wal_was_absent {
-        return before;
-    }
-    let Some(FingerprintStatus::Changed(after)) =
-        SourceFingerprint::check_sqlite_path(path, Some(&before))
-    else {
-        return before;
-    };
-    let main_db_unchanged = after.size == before.size
-        && after.modified_ns == before.modified_ns
-        && after.sample_hashes == before.sample_hashes
-        && after.content_hash == before.content_hash;
-    let only_empty_wal_appeared = main_db_unchanged
-        && after.related_files.len() == before.related_files.len()
-        && before
-            .related_files
-            .iter()
-            .zip(after.related_files.iter())
-            .all(|(b, a)| {
-                if b.suffix == "-wal" && !b.exists {
-                    a.suffix == "-wal" && a.exists && a.size == 0
-                } else {
-                    a == b
-                }
-            });
-    if only_empty_wal_appeared {
-        after
-    } else {
-        before
-    }
-}
-
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
     let key = (path.to_path_buf(), client);
     let cached = parsed_db_memo()
@@ -298,11 +252,10 @@ fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMe
         Some(FingerprintStatus::Changed(fingerprint)) => {
             match parse_antigravity_db_file_uncached(path, client) {
                 Some(messages) => {
-                    let stored_fp = reconcile_empty_wal_created_on_open(path, fingerprint);
                     if let Ok(mut memo) = parsed_db_memo().lock() {
                         memo.insert_with_cap(
                             key,
-                            stored_fp,
+                            fingerprint,
                             messages.clone(),
                             MAX_PARSED_DB_MEMO_ENTRIES,
                         );
@@ -1284,6 +1237,48 @@ mod tests {
         assert!(memo.fingerprint(&k1).is_some(), "recently used k1 kept");
         assert!(memo.fingerprint(&k2).is_none(), "LRU k2 evicted");
         assert!(memo.fingerprint(&k3).is_some(), "newly inserted k3 kept");
+    }
+
+    /// What `agy` does to every conversation at once: open it, change nothing,
+    /// close it. That deletes the `-wal`, and the next read makes a new one.
+    #[test]
+    fn a_database_another_program_only_opened_and_closed_is_not_parsed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-reopened.db");
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE gen_metadata (idx integer, data blob, size integer);
+                 CREATE TABLE trajectory_metadata_blob (id text, data blob);",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        drop(writer);
+
+        let first = parse_antigravity_cli_file(&path);
+        assert_eq!((first.len(), uncached_parses_of(&path)), (1, 1));
+        let made_by_reading = std::fs::metadata(&wal).unwrap();
+        assert_eq!(made_by_reading.len(), 0);
+
+        let visitor = Connection::open(&path).unwrap();
+        visitor
+            .query_row("SELECT count(*) FROM gen_metadata", [], |_| Ok(()))
+            .unwrap();
+        drop(visitor);
+        assert!(!wal.exists(), "the last writer to close deletes the -wal");
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1, "absent after empty");
+
+        std::fs::write(&wal, b"").unwrap();
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1, "empty after absent");
     }
 
     #[test]
