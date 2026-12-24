@@ -8180,7 +8180,10 @@ fn local_source_change_token_inner(scan_result: &scanner::ScanResult) -> Result<
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for path in paths {
         path.hash(&mut hasher);
-        let state = std::fs::metadata(&path).ok().map(|metadata| {
+        let state = std::fs::metadata(&path).ok();
+        // Reading a database makes this file; it must not look like a change.
+        let state = state.filter(|metadata| !message_cache::is_empty_wal(&path, metadata.len()));
+        let state = state.map(|metadata| {
             let modified = metadata
                 .modified()
                 .ok()
@@ -8201,9 +8204,13 @@ fn probe_readable_dependency(path: &Path, optional: bool) -> std::io::Result<()>
     }
 }
 
-/// File mtime as unix ms; `None` on any stat failure.
+/// File mtime as unix ms; `None` on any stat failure and for an empty `-wal`.
 fn file_mtime_ms(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if message_cache::is_empty_wal(path, metadata.len()) {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(duration.as_millis() as u64)
 }
@@ -8219,6 +8226,7 @@ fn source_with_related_mtime_ms(
     let mut latest = file_mtime_ms(source)?;
     for related in related_paths {
         let metadata = match std::fs::metadata(&related) {
+            Ok(metadata) if message_cache::is_empty_wal(&related, metadata.len()) => continue,
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
@@ -8282,6 +8290,7 @@ fn antigravity_cli_db_mtime_ms(db: &Path) -> Option<u64> {
         Some(since_epoch.as_millis() as u64)
     };
     let wal = match std::fs::metadata(message_cache::append_path_suffix(db, "-wal")) {
+        Ok(meta) if meta.len() == 0 => None,
         Ok(meta) => Some(ms(meta)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
@@ -23974,7 +23983,7 @@ mod tests {
         set_mtime_relative_to_agy_threshold(&cli_db, db_offset_ms);
         if let Some(offset) = wal_offset_ms {
             let wal = temp_dir.path().join("conv.db-wal");
-            std::fs::File::create(&wal).unwrap();
+            std::fs::write(&wal, b"frames").unwrap();
             set_mtime_relative_to_agy_threshold(&wal, offset);
         }
         let claude_log = temp_dir.path().join("session.jsonl");
@@ -24012,6 +24021,34 @@ mod tests {
     #[test]
     fn test_modified_after_keeps_antigravity_cli_dbs_on_windows() {
         assert!(antigravity_cli_db_survives_prune(-2_000, Some(-1_000)));
+    }
+
+    /// Reading a database makes an empty `-wal` with the present time. That is
+    /// not new usage, for the pruning or for the change token.
+    #[test]
+    fn a_fresh_empty_wal_makes_no_antigravity_cli_db_recent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("conv.db");
+        std::fs::write(&db, b"x").unwrap();
+        set_mtime_relative_to_agy_threshold(&db, -5_000);
+        let mut scan = scanner::ScanResult::default();
+        scan.get_mut(ClientId::AntigravityCli).push(db.clone());
+        let state = || {
+            (
+                super::antigravity_cli_db_mtime_ms(&db),
+                super::latest_source_mtime_ms_from_scan(&scan),
+                super::local_source_change_token_inner(&scan).unwrap(),
+            )
+        };
+        let without = state();
+        assert_eq!(without.0, Some(AGY_PRUNE_THRESHOLD_MS - 5_000));
+
+        let wal = dir.path().join("conv.db-wal");
+        std::fs::write(&wal, b"").unwrap();
+        assert_eq!(state(), without, "an empty -wal");
+        std::fs::write(&wal, b"frames").unwrap();
+        let with = state();
+        assert!(with.0 > without.0 && with.1 > without.1 && with.2 != without.2);
     }
 
     #[test]
@@ -26920,7 +26957,7 @@ mod tests {
         let db = profile_dir.join("state.db");
         let wal = profile_dir.join("state.db-wal");
         std::fs::File::create(&db).unwrap();
-        std::fs::File::create(&wal).unwrap();
+        std::fs::write(&wal, b"frames").unwrap();
 
         let db_time =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -29849,7 +29886,7 @@ mod tests {
         let db = db_dir.join("db.sqlite");
         let wal = db_dir.join("db.sqlite-wal");
         std::fs::File::create(&db).unwrap();
-        std::fs::File::create(&wal).unwrap();
+        std::fs::write(&wal, b"frames").unwrap();
 
         let db_time =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);

@@ -961,7 +961,7 @@ fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> 
 
     let wal_path = append_path_suffix(path, "-wal");
     match fs::metadata(&wal_path) {
-        Ok(metadata) if metadata.is_file() => {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
             File::open(&wal_path).ok()?;
             related_paths.push(("-wal".to_string(), wal_path));
         }
@@ -985,7 +985,19 @@ fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> 
 impl RelatedFileFingerprint {
     fn from_path(suffix: String, path: &Path, mode: ContentHashMode) -> Option<Self> {
         let cached_path = CachedPath::from_path(path);
+        let absent = |suffix, path| Self {
+            suffix,
+            path,
+            exists: false,
+            size: 0,
+            modified_ns: 0,
+            sample_hashes: Vec::new(),
+            content_hash: [0; 32],
+        };
         match path.metadata() {
+            Ok(metadata) if is_empty_wal(&suffix, metadata.len()) => {
+                Some(absent(suffix, cached_path))
+            }
             Ok(_) => {
                 let (size, modified_ns, sample_hashes, content_hash) =
                     file_fingerprint_parts(path, mode)?;
@@ -999,15 +1011,9 @@ impl RelatedFileFingerprint {
                     content_hash,
                 })
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self {
-                suffix,
-                path: cached_path,
-                exists: false,
-                size: 0,
-                modified_ns: 0,
-                sample_hashes: Vec::new(),
-                content_hash: [0; 32],
-            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(absent(suffix, cached_path))
+            }
             Err(_) => None,
         }
     }
@@ -1106,6 +1112,16 @@ fn metadata_signature(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((metadata.len(), modified_ns))
 }
 
+/// Whether a file, named by its path or its suffix, holds nothing and so counts
+/// as absent: an empty `-wal`.
+/// SQLite deletes the `-wal` when the last connection that may write closes,
+/// and makes a new, empty one, with a new time, when a database is opened to
+/// read. With its time compared, every database another program had only opened
+/// and closed was parsed again: 3,960 of them for 7 with new content.
+pub(crate) fn is_empty_wal(name: impl AsRef<std::ffi::OsStr>, size: u64) -> bool {
+    size == 0 && name.as_ref().as_encoded_bytes().ends_with(b"-wal")
+}
+
 fn related_fingerprint_metadata_matches(
     related_paths: &[(String, PathBuf)],
     cached: &SourceFingerprint,
@@ -1125,7 +1141,14 @@ fn related_fingerprint_metadata_matches(
         if related.path != CachedPath::from_path(related_path) {
             return Some(false);
         }
+        // An entry written before empty files counted as absent can have one.
+        let recorded = related.exists && !is_empty_wal(suffix, related.size);
         match metadata_signature(related_path) {
+            Ok((size, _)) if is_empty_wal(suffix, size) => {
+                if recorded {
+                    return Some(false);
+                }
+            }
             Ok((size, modified_ns)) => {
                 if !related.exists || related.size != size || related.modified_ns != modified_ns {
                     return Some(false);
@@ -1135,7 +1158,7 @@ fn related_fingerprint_metadata_matches(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if related.exists {
+                if recorded {
                     return Some(false);
                 }
             }
