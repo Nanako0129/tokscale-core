@@ -110,6 +110,23 @@ const FULL_SESSION_LONG_CONTEXT_LITELLM_KEYS: &[&str] = &[
     "gpt-6.2-sol",
 ];
 
+/// Model ids whose vendor sells the model under a different API name, paired
+/// with the vendor's own LiteLLM key.
+///
+/// DeepSeek's API calls V4.1 Flash `deepseek-flash`, so no first-party row
+/// carries the id clients record, and `first_party_litellm_row`, which looks for
+/// a bare row under the model's own id, finds none. OpenRouter lists that id, but
+/// when DeepSeek is not among its endpoints the stored price is another host's.
+///
+/// @keep: `deepseek-flash` names whichever Flash DeepSeek serves today
+/// (V4.1-Flash-1214, https://api-docs.deepseek.com/quick_start/pricing). When it
+/// moves to a newer model, re-check these entries: usage of the ids below must
+/// not take the newer model's price.
+const FIRST_PARTY_ROWS: &[(&str, &str)] = &[
+    ("deepseek-v4.1-flash", "deepseek/deepseek-flash"),
+    ("deepseek-v4.1-flash-1214", "deepseek/deepseek-flash"),
+];
+
 const MIN_FUZZY_MATCH_LEN: usize = 5;
 
 /// Minimum length for a model name candidate after prefix/suffix stripping.
@@ -751,6 +768,9 @@ impl PricingLookup {
         if parse_provider_scoped_model_path(model_id).is_some() {
             return None;
         }
+        if let Some(result) = self.first_party_row(model_id, provider_id) {
+            return Some(result);
+        }
 
         if let Some(stripped) = strip_known_provider_prefix(model_id) {
             let prefix_matches_hint =
@@ -1183,6 +1203,30 @@ impl PricingLookup {
         let key = self.litellm_lower.get(model_id)?;
         let pricing = self.litellm.get(key)?;
         lookup_result_if_usable(pricing, "LiteLLM", key)
+    }
+
+    /// The vendor's own row for a model in [`FIRST_PARTY_ROWS`].
+    ///
+    /// A provider hint naming another host that prices the model itself keeps
+    /// that host's rate. Any other hint (a client, a gateway or a subscription
+    /// plan) says nothing about the price, so the vendor's applies.
+    fn first_party_row(&self, model_id: &str, provider_id: Option<&str>) -> Option<LookupResult> {
+        let (bare_id, key) = FIRST_PARTY_ROWS.iter().find(|(id, key)| {
+            model_id == *id
+                || key
+                    .split_once('/')
+                    .is_some_and(|(vendor, _)| model_id == format!("{vendor}/{id}"))
+        })?;
+        let names_vendor = provider_identity::matches_provider_hint(key, provider_id);
+        let names_other_host = !names_vendor
+            && (provider_identity::matches_provider_hint("openrouter/model", provider_id)
+                || self
+                    .exact_match_litellm_for_provider(bare_id, provider_id)
+                    .is_some());
+        if names_other_host {
+            return None;
+        }
+        self.exact_match_litellm(key)
     }
 
     fn exact_match_litellm_full(&self, model_id: &str) -> Option<LookupResult> {
@@ -8181,6 +8225,76 @@ mod tests {
                 "label: {label}"
             );
         }
+    }
+
+    /// V4.1 Flash as the live tables carry it: DeepSeek's row under its API
+    /// name, hosts under the model id, and an OpenRouter row at a host's price.
+    fn v41_flash_lookup(with_first_party: bool) -> PricingLookup {
+        let row = |input: f64| ModelPricing {
+            input_cost_per_token: Some(input),
+            output_cost_per_token: Some(input * 4.0),
+            cache_read_input_token_cost: Some(input / 50.0),
+            ..Default::default()
+        };
+        let mut litellm = HashMap::from([
+            ("fireworks_ai/deepseek-v4.1-flash".to_string(), row(4e-7)),
+            (
+                "resetdata/deepseek/deepseek-v4.1-flash".to_string(),
+                row(1.4e-7),
+            ),
+        ]);
+        if with_first_party {
+            litellm.insert("deepseek/deepseek-flash".to_string(), row(3e-7));
+        }
+        let openrouter = HashMap::from([("deepseek/deepseek-v4.1-flash".to_string(), row(1.3e-7))]);
+        PricingLookup::new(litellm, openrouter, HashMap::new())
+    }
+
+    #[test]
+    fn v41_flash_takes_deepseeks_own_price_whatever_client_or_plan_recorded_it() {
+        let lookup = v41_flash_lookup(true);
+        for (model, hint) in [
+            ("deepseek-v4.1-flash", None),
+            ("deepseek-v4.1-flash", Some("deepseek")),
+            ("deepseek-v4.1-flash", Some("openai")),
+            ("deepseek-v4.1-flash", Some("opencode_go_subscription")),
+            ("deepseek-v4.1-flash", Some("opencode-next-v2-dev")),
+            ("deepseek-v4.1-flash-1214", None),
+            ("deepseek/deepseek-v4.1-flash", None),
+            ("deepseek/deepseek-v4.1-flash", Some("openai")),
+            ("opencode-go/deepseek-v4.1-flash", None),
+            ("opencode-go/deepseek-v4.1-flash", Some("openai")),
+        ] {
+            let result = lookup
+                .lookup_with_provider(model, hint)
+                .unwrap_or_else(|| panic!("{model} with {hint:?} must price"));
+            assert_eq!(
+                result.matched_key, "deepseek/deepseek-flash",
+                "{model} with {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v41_flash_keeps_the_price_of_a_host_the_hint_names() {
+        let lookup = v41_flash_lookup(true);
+        for (hint, key) in [
+            ("fireworks", "fireworks_ai/deepseek-v4.1-flash"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash"),
+        ] {
+            let result = lookup
+                .lookup_with_provider("deepseek-v4.1-flash", Some(hint))
+                .unwrap();
+            assert_eq!(result.matched_key, key, "{hint}");
+        }
+    }
+
+    #[test]
+    fn v41_flash_still_prices_when_the_first_party_row_is_missing() {
+        let result = v41_flash_lookup(false)
+            .lookup_with_provider("deepseek-v4.1-flash", Some("openai"))
+            .unwrap();
+        assert_eq!(result.matched_key, "deepseek/deepseek-v4.1-flash");
     }
 
     /// Folding `deepseek-ai` into `deepseek` widens the provider-hint

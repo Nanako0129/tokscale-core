@@ -1265,6 +1265,24 @@ mod tests {
     }
 
     #[test]
+    fn custom_override_wins_over_a_first_party_row() {
+        let custom = HashMap::from([(
+            "deepseek-v4.1-flash".into(),
+            model_pricing(0.000002, 0.000008),
+        )]);
+        let litellm = HashMap::from([(
+            "deepseek/deepseek-flash".into(),
+            model_pricing(0.0000003, 0.0000012),
+        )]);
+        let service = custom_service(custom, litellm, HashMap::new());
+
+        for model in ["deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash"] {
+            let result = service.lookup_with_source(model, None).unwrap();
+            assert_eq!(result.source, "Custom", "{model}");
+        }
+    }
+
+    #[test]
     fn custom_override_wins_over_openrouter() {
         let mut custom = HashMap::new();
         custom.insert("grok-code".into(), model_pricing(0.000002, 0.000008));
