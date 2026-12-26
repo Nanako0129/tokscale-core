@@ -278,7 +278,7 @@ mod tests {
     fn the_database_parser_is_the_one_reviewed() {
         assert_eq!(
             database_parser_digest(),
-            "3346aca71a9b9abbaa74d7ee607fcdcb75985be2ceecbc72fa8e9b9f1513478e",
+            "aafa96f2cb787908af9e696584c31c19b4dd28283d70d5defe414e694204d7fa",
             "code that can change what a database is parsed to has changed. If the same \
              database now gives other messages, give DATABASES another value, or users keep \
              the old ones. Then put the new digest here."

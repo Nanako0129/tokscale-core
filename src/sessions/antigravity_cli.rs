@@ -83,7 +83,7 @@ pub(crate) struct SavedDb {
 }
 
 /// An entry for the file at `path`, with no messages.
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) fn saved_db_for_test(path: &Path) -> SavedDb {
     let Some(FingerprintStatus::Changed(fingerprint)) =
         SourceFingerprint::check_sqlite_path(path, None)
