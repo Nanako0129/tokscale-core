@@ -8,7 +8,7 @@
 
 use crate::hot_store::{key_hash, HotSource, Lane};
 use crate::message_cache::{cache_generation, file_stamp, SavedShardStamps};
-use crate::sessions::antigravity_cli::{db_parser_digest, SavedDb};
+use crate::sessions::antigravity_cli::SavedDb;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -25,7 +25,22 @@ const FORMAT: u32 = 1 | if cfg!(windows) { 1 << 16 } else { 0 };
 /// Of the decompressed file; about 80 MB for a history of 580,000 messages.
 const MAX_BYTES: u64 = 2 << 30;
 
-/// The file is used only if this is equal to what this build would write.
+/// Names what the saved messages of a database are. Give it any other value when
+/// the same database now gives other messages, or `SavedDb` another layout.
+///
+/// Not for a change that leaves the messages as they are: the first scan after
+/// the update then reads every database again, 17 GB and most of 17-19 s on one
+/// computer, and a user waits for it. `the_database_parser_is_the_one_reviewed`
+/// asks the question at every change.
+///
+/// The value is what Syrtis 3.1.1 wrote, so its files are still used.
+const DATABASES: [u8; 32] = [
+    0xe9, 0x8b, 0xed, 0x05, 0xe7, 0x1f, 0x49, 0x16, 0x9a, 0x1d, 0x66, 0xb0, 0xc0, 0x40, 0x21, 0xfb,
+    0xbb, 0xc5, 0x45, 0xfb, 0xe5, 0x34, 0x3f, 0x4a, 0x6d, 0xb1, 0x45, 0x50, 0x72, 0x02, 0x56, 0xb1,
+];
+
+/// The file is used only if this is equal to what this build would write. If
+/// `databases` alone is not, the rest of the file is used.
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Header {
     format: u32,
@@ -42,7 +57,7 @@ impl Header {
         Self {
             format: FORMAT,
             cache: cache_generation(),
-            databases: db_parser_digest(),
+            databases: DATABASES,
             key_check: ((key >> 64) as u64, key as u64),
         }
     }
@@ -144,8 +159,8 @@ fn remove_leftovers(cache_root: &Path) {
     }
 }
 
-/// What `save` wrote for `cache_root`, or nothing if any of it is not as this
-/// build would have written it.
+/// What `save` wrote for `cache_root`: the parts that are as this build would
+/// have written them.
 pub(crate) fn load(cache_root: &Path) -> Saved {
     read(cache_root).unwrap_or_default()
 }
@@ -170,11 +185,22 @@ fn read(cache_root: &Path) -> Option<Saved> {
         .with_limit(1024)
         .deserialize_from(&mut rest)
         .ok()?;
-    if header != Header::current() {
+    let current = Header::current();
+    let has_databases = header.databases == current.databases;
+    let expected = Header {
+        databases: header.databases,
+        ..current
+    };
+    if header != expected {
         return None;
     }
-    let (saved_device, lanes, databases): (Option<u64>, Vec<LaneOnDisk>, Vec<SavedDb>) =
-        bincode::deserialize(rest).ok()?;
+    let (saved_device, lanes): (Option<u64>, Vec<LaneOnDisk>) =
+        bincode::deserialize_from(&mut rest).ok()?;
+    let databases: Vec<SavedDb> = if has_databases {
+        bincode::deserialize_from(&mut rest).ok()?
+    } else {
+        Vec::new()
+    };
     // Without stamps, as on other platforms, there is nothing to check a held
     // source with. The databases have fingerprints.
     let device = file_stamp(cache_root).flatten().map(|stamp| stamp.device());
@@ -220,4 +246,94 @@ fn read(cache_root: &Path) -> Option<Saved> {
         lanes: loaded,
         databases,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    /// The code that turns a database into messages, without comments, blank
+    /// lines and tests.
+    fn database_parser_digest() -> String {
+        let mut hasher = Sha256::new();
+        for source in [
+            include_str!("sessions/antigravity_cli.rs"),
+            include_str!("sessions/mod.rs"),
+            include_str!("sessions/utils.rs"),
+            include_str!("pricing/aliases.rs"),
+            include_str!("provider_identity.rs"),
+        ] {
+            let lines = source.lines().map(str::trim);
+            for line in lines.take_while(|line| *line != "mod tests {") {
+                if !line.is_empty() && !line.starts_with("//") {
+                    hasher.update(line);
+                    hasher.update("\n");
+                }
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn the_database_parser_is_the_one_reviewed() {
+        assert_eq!(
+            database_parser_digest(),
+            "3346aca71a9b9abbaa74d7ee607fcdcb75985be2ceecbc72fa8e9b9f1513478e",
+            "code that can change what a database is parsed to has changed. If the same \
+             database now gives other messages, give DATABASES another value, or users keep \
+             the old ones. Then put the new digest here."
+        );
+    }
+
+    /// An update that changes the database parser must not cost the Claude and
+    /// Codex sources, and must not bring its old messages back.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn databases_of_another_parser_leave_the_rest_of_the_file_usable() {
+        use super::*;
+        let folder = tempfile::tempdir().unwrap();
+        let database = folder.path().join("a.db");
+        std::fs::write(&database, b"any file").unwrap();
+        let saved = crate::sessions::antigravity_cli::saved_db_for_test(&database);
+        let lane = Lane {
+            client: "claude",
+            home: folder.path().to_path_buf(),
+            cache_root: Some(folder.path().to_path_buf()),
+        };
+        let held = SavedLane {
+            shards: SavedShardStamps::default(),
+            known: vec![folder.path().join("a.jsonl")],
+            sources: Vec::new(),
+        };
+        save(folder.path(), &[(lane.clone(), held)], &[saved]).unwrap();
+        let loaded = load(folder.path());
+        assert_eq!(
+            (loaded.lanes.len(), loaded.databases.len()),
+            (1, 1),
+            "control"
+        );
+
+        let file = folder.path().join(FILE_NAME);
+        let good = zstd::decode_all(std::fs::File::open(&file).unwrap()).unwrap();
+        let at = |field: &[u8]| {
+            let found = good.windows(field.len()).position(|part| part == field);
+            found.expect("the header has it")
+        };
+        let with = |position: usize| {
+            let mut other = good.clone();
+            other[position] ^= 1;
+            std::fs::write(&file, zstd::encode_all(&other[..], 1).unwrap()).unwrap();
+            let loaded = load(folder.path());
+            (loaded.lanes, loaded.databases.len())
+        };
+        let (lanes, databases) = with(at(&DATABASES));
+        assert_eq!(databases, 0);
+        assert_eq!(lanes[&lane].known, [folder.path().join("a.jsonl")]);
+
+        // The format, a cache version, and the check of the hasher.
+        for position in [0, 12, at(&DATABASES) + DATABASES.len()] {
+            let (lanes, databases) = with(position);
+            assert_eq!((lanes.len(), databases), (0, 0), "byte {position}");
+        }
+    }
 }

@@ -73,24 +73,6 @@ pub fn parse_antigravity_extension_file(path: &Path) -> Vec<UnifiedMessage> {
 /// temporary-directory churn.
 const MAX_PARSED_DB_MEMO_ENTRIES: usize = 65_536;
 
-/// Identifies the code and tables that turn a database into messages, model
-/// aliases included: results another version saved are not used.
-pub(crate) fn db_parser_digest() -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for source in [
-        include_str!("antigravity_cli.rs"),
-        include_str!("mod.rs"),
-        include_str!("utils.rs"),
-        include_str!("../pricing/aliases.rs"),
-        include_str!("../provider_identity.rs"),
-    ] {
-        hasher.update(source.len().to_le_bytes());
-        hasher.update(source);
-    }
-    hasher.finalize().into()
-}
-
 /// A memo entry as `held_file` saves it.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedDb {
@@ -98,6 +80,22 @@ pub(crate) struct SavedDb {
     extension: bool,
     fingerprint: SourceFingerprint,
     messages: Vec<UnifiedMessage>,
+}
+
+/// An entry for the file at `path`, with no messages.
+#[cfg(test)]
+pub(crate) fn saved_db_for_test(path: &Path) -> SavedDb {
+    let Some(FingerprintStatus::Changed(fingerprint)) =
+        SourceFingerprint::check_sqlite_path(path, None)
+    else {
+        panic!("no fingerprint of {path:?}");
+    };
+    SavedDb {
+        path: path.to_path_buf(),
+        extension: false,
+        fingerprint,
+        messages: Vec::new(),
+    }
 }
 
 /// The memo's entries, for the next process.
