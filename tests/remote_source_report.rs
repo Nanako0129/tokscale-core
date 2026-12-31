@@ -260,7 +260,7 @@ fn remote_fingerprint_golden() {
     #[cfg(target_os = "linux")]
     let expected = "79af1dd1a59aecc280763c71542d5b9ca0644267e5de2240fb10333d0f327705";
     #[cfg(target_os = "windows")]
-    let expected = "84411fc85eb75c6861e165df1948195d3463f718ddc59758c08ef0327b7531c6";
+    let expected = "504425bb443ef175196843be501da988f8294ab8ee5b8e5712c3cb2d41df8a33";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(

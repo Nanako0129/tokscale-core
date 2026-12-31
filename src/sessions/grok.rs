@@ -1140,7 +1140,8 @@ fn read_agent_host_metadata(path: &Path) -> GrokMetadata {
         model_id: sibling(path, "grok-session-model")
             .and_then(|model| read_file_or_none(&model))
             .map(|model| String::from_utf8_lossy(&model).trim().to_string())
-            .filter(|model| !model.is_empty()),
+            // One short line: anything else in this file is not a model id.
+            .filter(|model| (1..=128).contains(&model.len()) && !model.contains(char::is_control)),
         timestamp: file_modified_timestamp_ms(path),
         workspace_label: workspace_key.as_deref().and_then(workspace_label_from_key),
         workspace_key,
@@ -3161,6 +3162,22 @@ mod tests {
         assert_eq!(model(&snapshot), "grok-4.7");
         snapshot["session"]["primaryModelId"] = Value::Null;
         assert_eq!(model(&snapshot), "grok-from-file");
+    }
+
+    #[test]
+    fn grok_session_model_file_is_read_only_as_one_short_line() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("grok-session-model");
+        for (content, expected) in [
+            ("grok-4.7\n", Some("grok-4.7")),
+            ("", None),
+            ("two\nlines", None),
+            (&"x".repeat(129), None),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            let metadata = read_agent_host_metadata(&temp.path().join("usage.json"));
+            assert_eq!(metadata.model_id.as_deref(), expected, "{content:?}");
+        }
     }
 
     #[test]
