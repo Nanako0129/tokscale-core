@@ -19,6 +19,12 @@
 //! **Unified log:** recent releases also write per-inference token buckets to
 //! the global `~/.grok/logs/unified.jsonl`, which replaces legacy/update rows
 //! for covered sessions via `prefer_unified_log_messages`.
+//!
+//! **Agent host (Grok Build 2.x):** sessions move to
+//! `~/.grok/agent-host/sessions/<session-id>/usage.json`, one snapshot per
+//! session that is rewritten after each turn, and the two logs above no longer
+//! receive usage. The turn objects have the same shape as the `usage` of a
+//! `turn_completed` update.
 
 
 use super::utils::{
@@ -38,6 +44,11 @@ const PROVIDER_ID: &str = "xai";
 const UNKNOWN_MODEL: &str = "grok-unknown";
 const COMPACTION_MIN_DROP_TOKENS: i64 = 32_000;
 const UNIFIED_LOG_DEDUP_PREFIX: &str = "grok-unified:";
+const AGENT_HOST_DEDUP_PREFIX: &str = "grok-agent-host:";
+/// Two records of one session that end this close together are the same turn.
+/// Grok Build 1.x wrote its two records of a turn at most 157 ms apart (308
+/// real turns), including interrupted turns whose token counts disagree.
+const SAME_TURN_END_MS: u64 = 1_000;
 /// 1 USD = 10^10 cost ticks, as xAI documents for its API
 /// (<https://docs.x.ai/developers/cost-tracking>). Grok Build's `costUsdTicks`
 /// is in the same unit.
@@ -1057,14 +1068,168 @@ pub fn parse_grok_file(path: &Path) -> Vec<UnifiedMessage> {
     match path.file_name().and_then(|name| name.to_str()) {
         Some("updates.jsonl") => parse_grok_updates_file(path),
         Some("unified.jsonl") => parse_grok_unified_log_file(path),
+        Some("usage.json") => parse_grok_agent_host_file(path),
         _ => Vec::new(),
     }
+}
+
+/// Parses a Grok Build 2.x `agent-host/sessions/<session-id>/usage.json`: one
+/// row per turn and model. The session total is read only when no turn is
+/// listed, since tokens it holds beyond the turns have no date and may already
+/// be in a log.
+fn parse_grok_agent_host_file(path: &Path) -> Vec<UnifiedMessage> {
+    let Some(snapshot) = read_json(path) else {
+        return Vec::new();
+    };
+    let session = &snapshot["session"];
+    let mut metadata = read_agent_host_metadata(path);
+    let session_model =
+        extract_string(session.get("primaryModelId")).or_else(|| metadata.model_id.take());
+    let updated_at = snapshot
+        .get("updatedAt")
+        .and_then(parse_timestamp_value)
+        .unwrap_or(metadata.timestamp);
+
+    let mut messages = Vec::new();
+    let mut emit = |usage: &Value, timestamp: i64, index: usize, turn_id: Option<&str>| {
+        metadata.model_id =
+            extract_string(usage.get("primaryModelId")).or_else(|| session_model.clone());
+        messages.extend(emit_usage_messages(
+            usage,
+            &metadata,
+            UNKNOWN_MODEL,
+            timestamp,
+            index,
+            turn_id,
+        ));
+    };
+
+    let turns = snapshot["turns"].as_array().map_or(&[][..], Vec::as_slice);
+    for (index, turn) in turns.iter().enumerate() {
+        let ended_at = turn.get("endedAt").and_then(parse_timestamp_value);
+        let turn_id = turn.get("turnId").and_then(Value::as_str);
+        emit(turn, ended_at.unwrap_or(updated_at), index, turn_id);
+    }
+
+    if turns.is_empty() {
+        emit(session, updated_at, 0, None);
+    }
+
+    for message in &mut messages {
+        message.dedup_key = message
+            .dedup_key
+            .take()
+            .map(|key| format!("{AGENT_HOST_DEDUP_PREFIX}{key}"));
+    }
+    messages
+}
+
+/// `meta.json` names the workspace, `grok-session-model` holds the model id as
+/// plain text. The directory name is the session id, as for 1.x sessions.
+fn read_agent_host_metadata(path: &Path) -> GrokMetadata {
+    let workspace_key = sibling(path, "meta.json")
+        .and_then(|meta| read_json(&meta))
+        .and_then(|meta| extract_string(meta["workspacePaths"].get(0)))
+        .and_then(|workspace| normalize_workspace_key(&workspace));
+    GrokMetadata {
+        session_id: path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_string()),
+        model_id: sibling(path, "grok-session-model")
+            .and_then(|model| read_file_or_none(&model))
+            .map(|model| String::from_utf8_lossy(&model).trim().to_string())
+            .filter(|model| !model.is_empty()),
+        timestamp: file_modified_timestamp_ms(path),
+        workspace_label: workspace_key.as_deref().and_then(workspace_label_from_key),
+        workspace_key,
+    }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&read_file_or_none(path)?).ok()
+}
+
+/// Selects the rows to report from every Grok source: the logs' own precedence,
+/// then the agent-host turns that no log has recorded. Rows from the logs are
+/// the same with and without agent-host files.
+pub fn prefer_unified_log_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let (agent_host, logged): (Vec<_>, Vec<_>) =
+        messages.into_iter().partition(is_agent_host_message);
+    let mut selected = prefer_unified_over_legacy(logged);
+    if agent_host.is_empty() {
+        return selected;
+    }
+
+    let mut logged_by_session: HashMap<&str, Vec<&UnifiedMessage>> = HashMap::new();
+    for message in &selected {
+        logged_by_session
+            .entry(&message.session_id)
+            .or_default()
+            .push(message);
+    }
+    for rows in logged_by_session.values_mut() {
+        rows.sort_by_key(|message| message.timestamp);
+    }
+    let unlogged: Vec<UnifiedMessage> = agent_host
+        // The rows of one turn are adjacent, and only its first starts a turn.
+        .chunk_by(|_, next| !next.is_turn_start)
+        .filter(|turn| {
+            !logged_by_session
+                .get(&*turn[0].session_id)
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.timestamp.abs_diff(turn[0].timestamp) <= SAME_TURN_END_MS)
+                        || run_adds_up_to(rows, turn)
+                })
+        })
+        .flatten()
+        .cloned()
+        .collect();
+    selected.extend(unlogged);
+    selected
+}
+
+/// Whether some run of consecutive `rows` holds exactly the tokens of `turn`,
+/// bucket by bucket. That finds the same turn as one legacy row, as one row per
+/// model, or as one unified row per inference, whose clocks are earlier.
+fn run_adds_up_to(rows: &[&UnifiedMessage], turn: &[UnifiedMessage]) -> bool {
+    let buckets = |message: &UnifiedMessage| {
+        let tokens = &message.tokens;
+        [
+            tokens.input,
+            tokens.output,
+            tokens.cache_read,
+            tokens.reasoning,
+        ]
+        .map(i128::from)
+    };
+    let mut left = [0; 4];
+    for message in turn {
+        let tokens = buckets(message);
+        (0..4).for_each(|bucket| left[bucket] += tokens[bucket]);
+    }
+    let mut start = 0;
+    for (end, row) in rows.iter().enumerate() {
+        let tokens = buckets(row);
+        (0..4).for_each(|bucket| left[bucket] -= tokens[bucket]);
+        while start <= end && left.iter().any(|tokens| *tokens < 0) {
+            let tokens = buckets(rows[start]);
+            (0..4).for_each(|bucket| left[bucket] += tokens[bucket]);
+            start += 1;
+        }
+        if left == [0; 4] {
+            return true;
+        }
+    }
+    false
 }
 
 /// Uses the richer, per-inference unified log for sessions it covers. Legacy
 /// updates remain a fallback for sessions absent from that log, avoiding an
 /// additive merge of two representations of the same activity.
-pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+fn prefer_unified_over_legacy(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     let unified_sessions: HashSet<String> = messages
         .iter()
         .filter(|message| is_unified_log_message(message))
@@ -1145,6 +1310,13 @@ fn is_unified_log_message(message: &UnifiedMessage) -> bool {
         .dedup_key
         .as_deref()
         .is_some_and(|key| key.starts_with(UNIFIED_LOG_DEDUP_PREFIX))
+}
+
+fn is_agent_host_message(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with(AGENT_HOST_DEDUP_PREFIX))
 }
 
 fn unified_log_process_start_pid(value: &Value) -> Option<i64> {
@@ -2869,5 +3041,203 @@ mod tests {
             "got {}",
             messages[0].cost
         );
+    }
+
+    /// The synthetic snapshot of Nanako0129/syrtis#704, with a model file and
+    /// workspace beside it.
+    const AGENT_HOST_SNAPSHOT: &str = r#"{
+      "sessionId": "session-1",
+      "updatedAt": "2026-12-01T10:05:00.000000+00:00",
+      "session": {
+        "inputTokens": 10000, "outputTokens": 500, "cachedReadTokens": 6000,
+        "cacheCreationTokens": 0, "reasoningTokens": 200, "totalTokens": 10500,
+        "modelCalls": 2, "turnCount": 1, "primaryModelId": "grok-4.7",
+        "modelUsage": {"grok-4.7": {
+          "inputTokens": 10000, "outputTokens": 500, "cachedReadTokens": 6000,
+          "cacheCreationTokens": 0, "reasoningTokens": 200, "totalTokens": 10500,
+          "modelCalls": 2
+        }}
+      },
+      "turns": [{
+        "turnNumber": 1, "endedAt": "2026-12-01T10:05:00.000000+00:00",
+        "turnId": "turn-a",
+        "inputTokens": 10000, "outputTokens": 500, "cachedReadTokens": 6000,
+        "cacheCreationTokens": 0, "reasoningTokens": 200, "totalTokens": 10500,
+        "modelCalls": 2, "turnCount": 1, "primaryModelId": "grok-4.7",
+        "modelUsage": {"grok-4.7": {
+          "inputTokens": 10000, "outputTokens": 500, "cachedReadTokens": 6000,
+          "cacheCreationTokens": 0, "reasoningTokens": 200, "totalTokens": 10500,
+          "modelCalls": 2
+        }}
+      }]
+    }"#;
+
+    fn agent_host_rows(snapshot: &str) -> Vec<UnifiedMessage> {
+        let temp = tempfile::TempDir::new().unwrap();
+        let session = temp.path().join(".grok/agent-host/sessions/session-1");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("meta.json"),
+            r#"{"workspacePaths":["/Users/me/project"]}"#,
+        )
+        .unwrap();
+        std::fs::write(session.join("grok-session-model"), "grok-from-file\n").unwrap();
+        std::fs::write(session.join("usage.json"), snapshot).unwrap();
+        parse_grok_file(&session.join("usage.json"))
+    }
+
+    fn log_row(
+        key: &str,
+        timestamp: i64,
+        [input, output, cached, reasoning]: [i64; 4],
+    ) -> UnifiedMessage {
+        UnifiedMessage::new_with_dedup(
+            CLIENT_ID,
+            "grok-build",
+            PROVIDER_ID,
+            "session-1",
+            timestamp,
+            TokenBreakdown {
+                input,
+                output,
+                cache_read: cached,
+                reasoning,
+                ..Default::default()
+            },
+            0.0,
+            Some(key.to_string()),
+        )
+    }
+
+    #[test]
+    fn agent_host_snapshot_counts_each_turn_once() {
+        let rows = agent_host_rows(AGENT_HOST_SNAPSHOT);
+
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.tokens.total(), 10_500);
+        assert_eq!(
+            row.tokens,
+            TokenBreakdown {
+                input: 4_000,
+                output: 300,
+                cache_read: 6_000,
+                reasoning: 200,
+                ..Default::default()
+            }
+        );
+        assert_eq!(row.model_id, "grok-4.7");
+        assert_eq!(row.session_id, "session-1");
+        assert_eq!(row.timestamp, 1_796_119_500_000);
+        assert_eq!(row.workspace_key.as_deref(), Some("/Users/me/project"));
+        assert_eq!(row.workspace_label.as_deref(), Some("project"));
+        assert_eq!(row.message_count, 1);
+        // No `costUsdTicks`, so the row is left to the price table.
+        assert_eq!(row.cost_source, CostSource::Unknown);
+    }
+
+    #[test]
+    fn agent_host_session_total_counts_only_without_listed_turns() {
+        let mut snapshot: Value = serde_json::from_str(AGENT_HOST_SNAPSHOT).unwrap();
+        snapshot["session"]["modelUsage"]["grok-4.7"]["inputTokens"] = 13_000.into();
+        assert_eq!(token_all(&agent_host_rows(&snapshot.to_string())), 10_500);
+
+        snapshot["turns"] = serde_json::json!([]);
+        let rows = agent_host_rows(&snapshot.to_string());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(token_all(&rows), 13_500);
+        assert_eq!(rows[0].model_id, "grok-4.7");
+        assert_eq!(rows[0].timestamp, 1_796_119_500_000);
+    }
+
+    #[test]
+    fn agent_host_turn_without_a_model_takes_the_session_model() {
+        let model = |snapshot: &Value| agent_host_rows(&snapshot.to_string())[0].model_id.clone();
+        let mut snapshot: Value = serde_json::from_str(AGENT_HOST_SNAPSHOT).unwrap();
+        snapshot["turns"][0]["modelUsage"] = Value::Null;
+        snapshot["turns"][0]["primaryModelId"] = "grok-of-turn".into();
+        assert_eq!(model(&snapshot), "grok-of-turn");
+        snapshot["turns"][0]["primaryModelId"] = Value::Null;
+        assert_eq!(model(&snapshot), "grok-4.7");
+        snapshot["session"]["primaryModelId"] = Value::Null;
+        assert_eq!(model(&snapshot), "grok-from-file");
+    }
+
+    #[test]
+    fn agent_host_turn_already_in_a_log_is_not_counted_again() {
+        let agent_host = agent_host_rows(AGENT_HOST_SNAPSHOT);
+        let earlier = log_row("grok:session-1:turn:0", 1_000, [900, 90, 0, 9]);
+        let later = log_row("grok:session-1:turn:2", 9_000, [800, 80, 0, 8]);
+        // The same turn, as each log writes it.
+        let as_legacy = vec![log_row(
+            "grok:session-1:turn:1",
+            5_000,
+            [4_000, 300, 6_000, 200],
+        )];
+        let as_unified = vec![
+            log_row("grok-unified:b", 5_000, [1_500, 100, 6_000, 50]),
+            log_row("grok-unified:a", 4_000, [2_500, 200, 0, 150]),
+        ];
+        for same_turn in [as_legacy, as_unified] {
+            let logged: Vec<_> = if is_unified_log_message(&same_turn[0]) {
+                let mut rows = same_turn;
+                rows.push(log_row("grok-unified:0", 1_000, [900, 90, 0, 9]));
+                rows.push(log_row("grok-unified:9", 9_000, [800, 80, 0, 8]));
+                rows
+            } else {
+                [vec![earlier.clone(), later.clone()], same_turn].concat()
+            };
+            let alone = prefer_unified_log_messages(logged.clone());
+            let both = [agent_host.clone(), logged].concat();
+            assert_eq!(prefer_unified_log_messages(both), alone);
+        }
+    }
+
+    #[test]
+    fn agent_host_turn_that_ends_with_a_logged_turn_is_the_same_turn() {
+        // An interrupted turn: the log holds fewer tokens than the snapshot.
+        let agent_host = agent_host_rows(AGENT_HOST_SNAPSHOT);
+        let end = agent_host[0].timestamp;
+        for (offset, expected) in [(-157, 1), (1_000, 1), (-1_001, 2), (1_001, 2)] {
+            let logged = log_row(
+                "grok:session-1:turn:1",
+                end + offset,
+                [3_000, 200, 5_000, 90],
+            );
+            let rows =
+                prefer_unified_log_messages([agent_host.clone(), vec![logged.clone()]].concat());
+            assert_eq!(rows.len(), expected, "{offset}");
+            assert_eq!(rows[0], logged);
+        }
+    }
+
+    #[test]
+    fn agent_host_turns_no_log_has_are_added_to_the_same_session() {
+        let agent_host = agent_host_rows(AGENT_HOST_SNAPSHOT);
+        for prefix in ["grok:session-1:turn", "grok-unified"] {
+            let logged = vec![
+                log_row(&format!("{prefix}:1"), 1_000, [4_000, 300, 6_000, 199]),
+                log_row(&format!("{prefix}:2"), 2_000, [800, 80, 0, 8]),
+            ];
+            let expected = [logged.clone(), agent_host.clone()].concat();
+            let both = [agent_host.clone(), logged].concat();
+            assert_eq!(prefer_unified_log_messages(both), expected, "{prefix}");
+        }
+
+        // Another session's row with the same tokens says nothing about this one.
+        let mut other = log_row("grok:session-2:turn:1", 1_000, [4_000, 300, 6_000, 200]);
+        other.session_id = "session-2".into();
+        let both = [agent_host.clone(), vec![other]].concat();
+        assert_eq!(prefer_unified_log_messages(both).len(), 2);
+    }
+
+    #[test]
+    fn agent_host_turn_with_impossible_buckets_does_not_stop_the_scan() {
+        let mut snapshot: Value = serde_json::from_str(AGENT_HOST_SNAPSHOT).unwrap();
+        snapshot["turns"][0]["modelUsage"]["grok-4.7"]["cachedReadTokens"] = i64::MAX.into();
+        let mut rows = agent_host_rows(&snapshot.to_string());
+        assert!(!rows.is_empty());
+        rows.push(log_row("grok:session-1:turn:1", 1_000, [1, 1, 0, 0]));
+        prefer_unified_log_messages(rows);
     }
 }

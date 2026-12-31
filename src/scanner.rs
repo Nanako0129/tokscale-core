@@ -740,8 +740,8 @@ fn file_matches_pattern(root_path: &Path, path: &Path, pattern: &str) -> bool {
         // depth under `muse/sessions/`, including `subagent/<uuid>/`.
         "session.jsonl" => file_name == "session.jsonl",
         "events.jsonl" => file_name == "events.jsonl",
-        // Grok Build ACP session updates and unified inference log.
-        "updates.jsonl" => file_name == "updates.jsonl",
+        // Grok Build session updates (1.x) and agent-host snapshots (2.x).
+        "updates.jsonl" => file_name == "updates.jsonl" || is_grok_agent_host_usage(path),
         "unified.jsonl" => file_name == "unified.jsonl",
         "ui_messages.json" => file_name == "ui_messages.json",
         "session-usage.json" => file_name == "session-usage.json",
@@ -1316,20 +1316,52 @@ fn supports_extra_dir_scanning(client_id: ClientId) -> bool {
     )
 }
 
-fn push_grok_unified_log_candidates(candidates: &mut Vec<PathBuf>, scan_root: &Path) {
-    candidates.push(scan_root.join("logs/unified.jsonl"));
-    if scan_root.file_name().and_then(|name| name.to_str()) == Some("sessions") {
-        if let Some(grok_home) = scan_root.parent() {
-            candidates.push(grok_home.join("logs/unified.jsonl"));
-        }
+fn is_named(path: &Path, name: &str) -> bool {
+    path.file_name().is_some_and(|file_name| file_name == name)
+}
+
+/// The Grok home that owns a `sessions` directory: its parent for 1.x, and one
+/// level further up for `agent-host/sessions` (2.x).
+fn grok_home_of_sessions(sessions: &Path) -> Option<&Path> {
+    if !is_named(sessions, "sessions") {
+        return None;
+    }
+    let parent = sessions.parent()?;
+    if is_named(parent, "agent-host") {
+        parent.parent()
+    } else {
+        Some(parent)
     }
 }
 
-fn grok_unified_log_path_from_updates(updates_path: &Path) -> Option<PathBuf> {
-    updates_path
+/// `agent-host/sessions/<session-id>/usage.json`. Grok Build 1.x also writes a
+/// `usage.json` beside each `updates.jsonl`, which repeats the same turns.
+fn is_grok_agent_host_usage(path: &Path) -> bool {
+    is_named(path, "usage.json")
+        && path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|sessions| sessions.ends_with("agent-host/sessions"))
+}
+
+/// Grok Build 2.x keeps its sessions beside the 1.x `sessions` directory, so a
+/// root that names the latter needs a second root.
+fn grok_agent_host_root(scan_root: &Path) -> Option<PathBuf> {
+    let root = grok_home_of_sessions(scan_root)?.join("agent-host/sessions");
+    (root != scan_root).then_some(root)
+}
+
+fn push_grok_unified_log_candidates(candidates: &mut Vec<PathBuf>, scan_root: &Path) {
+    candidates.push(scan_root.join("logs/unified.jsonl"));
+    if let Some(grok_home) = grok_home_of_sessions(scan_root) {
+        candidates.push(grok_home.join("logs/unified.jsonl"));
+    }
+}
+
+fn grok_unified_log_path_from_session_file(session_file: &Path) -> Option<PathBuf> {
+    session_file
         .ancestors()
-        .find(|ancestor| ancestor.file_name().and_then(|name| name.to_str()) == Some("sessions"))
-        .and_then(Path::parent)
+        .find_map(grok_home_of_sessions)
         .map(|grok_home| grok_home.join("logs/unified.jsonl"))
 }
 
@@ -2113,6 +2145,15 @@ fn scan_all_clients_resolved_inner(
     if enabled.contains(&ClientId::Claude) {
         result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
     }
+    let agent_host_roots: Vec<PathBuf> = tasks
+        .iter()
+        .filter(|(client_id, ..)| *client_id == ClientId::Grok)
+        .filter_map(|(_, root, _)| grok_agent_host_root(root))
+        .filter(|root| context.admits_scan_root(root))
+        .collect();
+    for root in agent_host_roots {
+        tasks.push((ClientId::Grok, root, ClientId::Grok.data().pattern));
+    }
     let scan_results = run_scan_tasks(tasks, |path| path.as_path(), &exclusions, &mut result);
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut file_keys = FileKeys::default();
@@ -2127,7 +2168,7 @@ fn scan_all_clients_resolved_inner(
         result
             .get(ClientId::Grok)
             .iter()
-            .filter_map(|path| grok_unified_log_path_from_updates(path)),
+            .filter_map(|path| grok_unified_log_path_from_session_file(path)),
     );
     for path in grok_unified_paths {
         result
@@ -2674,6 +2715,14 @@ fn scan_all_clients_with_env_strategy_inner(
     if enabled.contains(&ClientId::Claude) {
         result.check_claude_discovery_roots(Path::new(&home_dir), &exclusions);
     }
+    let agent_host_roots: Vec<PathBuf> = tasks
+        .iter()
+        .filter(|(client_id, ..)| *client_id == ClientId::Grok)
+        .filter_map(|(_, root, _)| grok_agent_host_root(Path::new(root)))
+        .collect();
+    for root in agent_host_roots {
+        push_unique_scan_task(&mut tasks, &mut seen_scan_roots, ClientId::Grok, root);
+    }
     let scan_results = run_scan_tasks(
         tasks,
         |path| Path::new(path.as_str()),
@@ -2696,7 +2745,7 @@ fn scan_all_clients_with_env_strategy_inner(
         result
             .get(ClientId::Grok)
             .iter()
-            .filter_map(|path| grok_unified_log_path_from_updates(path)),
+            .filter_map(|path| grok_unified_log_path_from_session_file(path)),
     );
 
     for path in grok_unified_paths {
@@ -6945,6 +6994,70 @@ mod tests {
             assert!(!files
                 .iter()
                 .any(|path| path == &grok_home.join("logs/archive/unified.jsonl")));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn grok_agent_host_snapshots_are_found_from_every_spelling_of_a_grok_home() {
+        let mut env = EnvGuard::capture(&["GROK_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("GROK_HOME");
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let snapshot = "agent-host/sessions/session-2/usage.json";
+
+        // Grok Build 2.x alone: no 1.x `sessions` directory at all.
+        let primary = home.join(".grok");
+        touch(&primary.join(snapshot));
+        touch(&primary.join("agent-host/sessions/session-2/meta.json"));
+        touch(&primary.join("logs/unified.jsonl"));
+        let found = vec![primary.join(snapshot), primary.join("logs/unified.jsonl")];
+        for result in scan_both_entries(home, "grok", false, &ScannerSettings::default()) {
+            assert_eq!(result.get(ClientId::Grok), &found);
+        }
+
+        // 1.x writes a `usage.json` of its own beside `updates.jsonl`.
+        let other = home.join("other-grok");
+        let updates = other.join("sessions/%2Ftmp/session-1/updates.jsonl");
+        touch(&updates);
+        touch(&updates.with_file_name("usage.json"));
+        touch(&other.join(snapshot));
+        touch(&other.join("logs/unified.jsonl"));
+        let mut both = found.clone();
+        both.extend([
+            other.join(snapshot),
+            other.join("logs/unified.jsonl"),
+            updates,
+        ]);
+        both.sort();
+        for root in [other.clone(), other.join("sessions")] {
+            let settings = ScannerSettings {
+                extra_scan_paths: exclude("grok", &[&root]),
+                ..Default::default()
+            };
+            for result in scan_both_entries(home, "grok", false, &settings) {
+                assert_eq!(result.get(ClientId::Grok), &both, "{}", root.display());
+            }
+        }
+        let settings = ScannerSettings {
+            extra_scan_paths: exclude("grok", &[&other.join("agent-host/sessions")]),
+            excluded_scan_paths: exclude("grok", &[&primary.join("agent-host")]),
+            ..Default::default()
+        };
+        let mut snapshots = vec![
+            other.join(snapshot),
+            other.join("logs/unified.jsonl"),
+            primary.join("logs/unified.jsonl"),
+        ];
+        snapshots.sort();
+        for result in scan_both_entries(home, "grok", false, &settings) {
+            assert_eq!(result.get(ClientId::Grok), &snapshots);
+        }
+
+        env.set("GROK_HOME", other.to_str().unwrap());
+        for result in scan_both_entries(home, "grok", true, &ScannerSettings::default()) {
+            assert!(result.get(ClientId::Grok).contains(&other.join(snapshot)));
         }
     }
 

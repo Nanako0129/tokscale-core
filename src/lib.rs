@@ -8003,15 +8003,11 @@ fn latest_source_mtime_ms_from_scan(scan_result: &scanner::ScanResult) -> u64 {
         let journal = message_cache::jcode_journal_path(snapshot);
         latest = latest.max(file_mtime_ms(&journal).unwrap_or(0));
     }
-    // Legacy Grok sessions reconcile sibling metadata that can change without
-    // touching updates.jsonl. The self-contained unified log is already covered
-    // by the primary-file scan above.
+    // Grok sessions read sibling metadata that can change without touching the
+    // scanned file. The self-contained unified log has none.
     for source in scan_result.get(ClientId::Grok) {
-        if source.file_name().and_then(|name| name.to_str()) != Some("updates.jsonl") {
-            continue;
-        }
         if let Some(parent) = source.parent() {
-            for sibling in message_cache::GROK_METADATA_SIBLINGS {
+            for sibling in message_cache::grok_metadata_siblings(source) {
                 latest = latest.max(file_mtime_ms(&parent.join(sibling)).unwrap_or(0));
             }
         }
@@ -8137,14 +8133,12 @@ fn local_source_change_token_inner(scan_result: &scanner::ScanResult) -> Result<
         paths.push(message_cache::jcode_journal_path(snapshot));
     }
     for source in scan_result.get(ClientId::Grok) {
-        if source.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl") {
-            if let Some(parent) = source.parent() {
-                paths.extend(
-                    message_cache::GROK_METADATA_SIBLINGS
-                        .into_iter()
-                        .map(|name| parent.join(name)),
-                );
-            }
+        if let Some(parent) = source.parent() {
+            paths.extend(
+                message_cache::grok_metadata_siblings(source)
+                    .iter()
+                    .map(|name| parent.join(name)),
+            );
         }
     }
     for client in [ClientId::RooCode, ClientId::KiloCode, ClientId::Cline] {
@@ -8304,20 +8298,15 @@ fn antigravity_cli_db_mtime_ms(db: &Path) -> Option<u64> {
     Some(wal.map_or(db_ms, |wal_ms| wal_ms.max(db_ms)))
 }
 
-/// Newest mtime for a Grok source and every file that affects its parse. The
-/// unified log is self-contained; legacy updates include metadata siblings kept
-/// in lockstep with `SourceFingerprint::from_grok_path`. `None` keeps the source
+/// Newest mtime for a Grok source and every file that affects its parse, the
+/// siblings its cache fingerprint covers. `None` keeps the source
 /// during pruning because over-parsing is safer than silently dropping usage.
 fn grok_source_mtime_ms(source_path: &Path) -> Option<u64> {
     let mut latest = file_mtime_ms(source_path)?;
-    if source_path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-        return Some(latest);
-    }
-
     let Some(parent) = source_path.parent() else {
         return Some(latest);
     };
-    for name in message_cache::GROK_METADATA_SIBLINGS {
+    for name in message_cache::grok_metadata_siblings(source_path) {
         let sibling = parent.join(name);
         if sibling.exists() {
             latest = latest.max(file_mtime_ms(&sibling)?);
@@ -26315,6 +26304,100 @@ mod tests {
     #[serial_test::serial]
     fn test_latest_source_mtime_ms_probes_grok_events() {
         latest_source_mtime_ms_probes_grok_sibling("events.jsonl");
+    }
+
+    // Nanako0129/syrtis#704: Grok Build 2.x writes only agent-host snapshots.
+    #[test]
+    #[serial_test::serial]
+    fn grok_agent_host_usage_reaches_every_lane_and_follows_its_siblings() {
+        let source_home = tempfile::TempDir::new().unwrap();
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        let home = source_home.path().to_str().unwrap().to_string();
+        let clients = vec!["grok".to_string()];
+        let settings = scanner::ScannerSettings::default();
+
+        // Session `resumed` ran one turn under 1.x and a second one under 2.x,
+        // whose snapshot lists both.
+        let legacy = source_home
+            .path()
+            .join(".grok/sessions/%2Ftmp%2Fproject/resumed");
+        let agent_host = source_home.path().join(".grok/agent-host/sessions/resumed");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&agent_host).unwrap();
+        std::fs::write(
+            legacy.join("updates.jsonl"),
+            r#"{"method":"session/update","params":{"sessionId":"resumed","update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":60,"reasoningTokens":4,"totalTokens":110}},"_meta":{"agentTimestampMs":1700000001000}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_host.join("usage.json"),
+            r#"{"updatedAt":"2023-11-14T22:30:00Z",
+              "session":{"inputTokens":400,"outputTokens":30,"cachedReadTokens":160,"reasoningTokens":9},
+              "turns":[
+                {"turnId":"a","endedAt":"2023-11-14T22:13:25Z","inputTokens":100,"outputTokens":10,"cachedReadTokens":60,"reasoningTokens":4,"primaryModelId":"grok-4.7"},
+                {"turnId":"b","endedAt":"2023-11-14T22:30:00Z","inputTokens":300,"outputTokens":20,"cachedReadTokens":100,"reasoningTokens":5,"primaryModelId":"grok-4.7"}
+              ]}"#,
+        )
+        .unwrap();
+
+        let options = || LocalParseOptions {
+            home_dir: Some(home.clone()),
+            use_env_roots: false,
+            clients: Some(clients.clone()),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: settings.clone(),
+            modified_after: None,
+        };
+        let lanes = || {
+            let materialized = parse_all_messages_with_pricing_with_env_strategy(
+                &home, &clients, None, false, &settings, None,
+            );
+            let mut streamed = Vec::new();
+            scan_messages_streaming(
+                &home,
+                &clients,
+                None,
+                false,
+                &settings,
+                &|_| true,
+                &mut |message| streamed.push(message.clone()),
+            );
+            let counted: i64 = parse_local_clients(options())
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum();
+            assert_eq!(materialized, streamed);
+            assert_eq!(counted, 430);
+            assert_eq!(
+                streamed.iter().map(|m| m.tokens.total()).sum::<i64>(),
+                430
+            );
+            streamed
+        };
+        let first = lanes();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].model_id, "grok-4.7");
+        assert_eq!(first[1].workspace_key, None);
+        assert_eq!(lanes(), first, "cache hits must report the same rows");
+
+        // `meta.json` arrives later, and `usage.json` does not change.
+        let token = local_source_change_token(&options()).unwrap();
+        std::fs::write(
+            agent_host.join("meta.json"),
+            r#"{"workspacePaths":["/tmp/project"]}"#,
+        )
+        .unwrap();
+        assert_ne!(local_source_change_token(&options()).unwrap(), token);
+        assert_eq!(lanes()[1].workspace_key.as_deref(), Some("/tmp/project"));
     }
 
     #[test]
