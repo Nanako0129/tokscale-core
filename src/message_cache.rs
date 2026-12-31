@@ -232,6 +232,23 @@ pub(crate) struct RelatedFileFingerprint {
 pub(crate) const GROK_METADATA_SIBLINGS: [&str; 3] =
     ["signals.json", "summary.json", "events.jsonl"];
 
+/// The files beside a Grok source that its parser also reads. The unified log
+/// has none.
+pub(crate) fn grok_metadata_siblings(path: &Path) -> &'static [&'static str] {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("unified.jsonl") => &[],
+        Some("usage.json") => &["meta.json", "grok-session-model"],
+        _ => &GROK_METADATA_SIBLINGS,
+    }
+}
+
+fn grok_sibling_paths(path: &Path) -> impl Iterator<Item = (String, PathBuf)> + '_ {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    grok_metadata_siblings(path)
+        .iter()
+        .map(move |name| (name.to_string(), parent.join(name)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FingerprintStatus {
     /// Size and nanosecond mtime still match for the source and every parser
@@ -317,18 +334,15 @@ impl SourceFingerprint {
         Self::from_path_with_related_mode(path, related, ContentHashMode::SamplesOnly)
     }
 
-    /// Fingerprint for a Grok `updates.jsonl` session and every sibling read by
-    /// its parser for rollup and session metadata.
+    /// Fingerprint for a Grok source and every sibling read by its parser for
+    /// rollup and session metadata.
     #[cfg(test)]
     pub(crate) fn from_grok_path(path: &Path) -> Option<Self> {
-        if path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-            return Self::from_path_samples_only(path);
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let related_paths = ["signals.json", "summary.json", "events.jsonl"]
-            .into_iter()
-            .map(|name| (name.to_string(), parent.join(name)));
-        Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)
+        Self::from_path_with_related_mode(
+            path,
+            grok_sibling_paths(path),
+            ContentHashMode::SamplesOnly,
+        )
     }
 
     /// Fingerprint for a Kiro source file. IDE sessions consume a sibling
@@ -536,14 +550,7 @@ impl SourceFingerprint {
         cached: Option<&Self>,
         mode: ContentHashMode,
     ) -> Option<FingerprintStatus> {
-        if path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-            return Self::check_path_with_related_mode(path, std::iter::empty(), cached, mode);
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let related_paths = ["signals.json", "summary.json", "events.jsonl"]
-            .into_iter()
-            .map(|name| (name.to_string(), parent.join(name)));
-        Self::check_path_with_related_mode(path, related_paths, cached, mode)
+        Self::check_path_with_related_mode(path, grok_sibling_paths(path), cached, mode)
     }
 
     pub(crate) fn check_kiro_path_samples_only(
@@ -763,12 +770,9 @@ fn grok_file_stamps(path: &Path) -> Option<Vec<Option<FileStamp>>> {
 }
 
 fn grok_fingerprint_files(path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![path.to_path_buf()];
-    if path.file_name().and_then(|name| name.to_str()) != Some("unified.jsonl") {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        files.extend(GROK_METADATA_SIBLINGS.map(|name| parent.join(name)));
-    }
-    files
+    std::iter::once(path.to_path_buf())
+        .chain(grok_sibling_paths(path).map(|(_, sibling)| sibling))
+        .collect()
 }
 
 /// `Some(None)` for a file that does not exist.
