@@ -2091,13 +2091,14 @@ enum DeletionReason {
 /// The longest a tick's append-only results stay unwritten while this process
 /// runs, whether or not a full refresh happens. Writing one means rewriting
 /// its whole shard, so a session in progress costs its full size each time.
-/// What a crash loses is parsed again from the source.
+/// What a crash loses is parsed again from the source, unless the source was
+/// rewritten without it before the next scan.
 const MAX_DEFER: Duration = Duration::from_secs(30 * 60);
 
 /// Entries a tick parsed but did not write, per cache folder. Every loader in
 /// this process lays them over what it reads, and any save that rewrites their
-/// shard merges them in. No other save writes them: full refreshes come every
-/// few minutes, and would undo the wait.
+/// shard merges them in. No other save writes them, unless a write failed: full
+/// refreshes come every few minutes, and would undo the wait.
 #[derive(Default)]
 struct PendingWrites {
     roots: HashMap<PathBuf, PendingRoot>,
@@ -2108,6 +2109,10 @@ struct PendingRoot {
     entries: HashMap<CacheKey, CachedSourceEntry>,
     /// When the flusher thread writes them if nothing else has.
     deadline: Instant,
+    /// Set when they are to be written, and gone with them once they are. The
+    /// next full refresh repeats a write that failed: it may hold a turn that
+    /// its source no longer has.
+    write_due: bool,
 }
 
 static PENDING: LazyLock<Mutex<PendingWrites>> = LazyLock::new(Mutex::default);
@@ -2148,6 +2153,7 @@ impl PendingWrites {
             .or_insert_with(|| PendingRoot {
                 entries: HashMap::new(),
                 deadline: Instant::now() + defer_window(),
+                write_due: false,
             });
         if let Some(older) = pending.entries.remove(&key) {
             entry = merge_generations(entry, Some(older));
@@ -3049,10 +3055,11 @@ impl SourceMessageCache {
 
     /// A tick's cache (one from [`Self::load_for_sources`]) holds plain
     /// appends back in [`PENDING`]. Held entries are written along with a shard
-    /// that is written anyway, or all by [`Self::open_to_write_held`]'s save.
+    /// that is written anyway, or all by [`Self::open_to_write_held`]'s save
+    /// and, if that or a tick's own write failed, by the next full refresh.
     fn save_if_dirty_with_limit(&mut self, max_shard_bytes: u64) {
         let tick = self.bounded_shards.is_some();
-        if !self.dirty && !self.writes_held {
+        if !self.dirty && tick {
             return;
         }
 
@@ -3067,7 +3074,11 @@ impl SourceMessageCache {
         // Held until the shards are written, so no other thread of this
         // process adds to what this save is about to write and forget.
         let mut pending = pending_writes();
-        if !self.dirty && !pending.roots.contains_key(&root) {
+        let write_due = pending.roots.get_mut(&root).is_some_and(|held| {
+            held.write_due |= self.writes_held;
+            held.write_due && !tick
+        });
+        if !self.dirty && !write_due {
             return;
         }
 
@@ -3161,7 +3172,7 @@ impl SourceMessageCache {
                     .push(key.clone());
             }
         }
-        if self.writes_held {
+        if write_due {
             affected_shards.extend(pending_by_shard.keys().cloned());
         }
 
@@ -3342,6 +3353,9 @@ impl SourceMessageCache {
             if let Some(entry) = self.entries.get(key) {
                 pending.hold(root, key.clone(), entry.clone());
             }
+        }
+        if let Some(held) = pending.roots.get_mut(root) {
+            held.write_due = true;
         }
     }
 }
@@ -9938,10 +9952,11 @@ mod tests {
             assert_eq!(fixture.seen_by(&fixture.tick()), ["t1", "t2"]);
             assert_eq!(fixture.seen_by(&fixture.full()), ["t1", "t2"]);
             unblock();
-            assert!(flush_pending_cache_writes());
+            fixture.full().save_if_dirty();
             assert_eq!(fixture.on_disk(), ["t1", "t2"]);
 
-            // A tick's immediate write that fails.
+            // A tick's immediate write that fails. Its source no longer has t1
+            // and t2, so the next full refresh must not leave them in memory.
             std::fs::write(&fixture.source, b"t\n").unwrap();
             let mut cache = fixture.tick();
             cache.insert(fixture.entry(&["t1", "t2", "t3"], &["t1", "t2"]));
@@ -9949,7 +9964,7 @@ mod tests {
             cache.save_if_dirty();
             drop(cache);
             unblock();
-            assert!(flush_pending_cache_writes());
+            fixture.full().save_if_dirty();
             assert_eq!(fixture.on_disk(), ["t1", "t2", "t3"]);
 
             // A full refresh that fails holds nothing: it can be everything.
