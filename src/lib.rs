@@ -31544,9 +31544,8 @@ mod tests {
             LocalTailScanOutcome::Unchanged { source_token } if source_token == tok_after_compact
         ));
 
-        // A tick holds appends back; a save over the isolated root writes them.
-        message_cache::SourceMessageCache::open_from_root(Some(isolated_cache.path()))
-            .save_if_dirty();
+        // A tick holds appends back until they are flushed.
+        assert!(crate::flush_pending_cache_writes());
 
         // Cache shards must be written ONLY under isolated_cache, never global_home.
         assert!(
