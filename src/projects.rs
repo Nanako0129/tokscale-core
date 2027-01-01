@@ -78,13 +78,17 @@ pub struct ProjectModelUsage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectReportEntry {
-    /// The project folder, or what stands for a project that has none.
+    /// Tells the rows apart: the project folder, or what stands for a project
+    /// that has none. A worktree's row has both folders, because one folder can
+    /// have held worktrees of two projects.
     pub key: String,
     pub kind: ProjectKind,
     pub name: String,
     pub path: Option<String>,
     /// Worktrees counted into this project that were used in the range.
     pub worktrees: u32,
+    /// The project's name, where the row is one worktree of it.
+    pub worktree_of: Option<String>,
     /// Most tokens first.
     pub clients: Vec<String>,
     pub usage: ProjectTokens,
@@ -104,6 +108,7 @@ type ByModel = HashMap<(String, String), ProjectTokens>;
 
 /// What the messages of the range say.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 struct Recorded {
     /// The usage of each folder per client.
     folders: HashMap<String, HashMap<String, ByModel>>,
@@ -112,21 +117,27 @@ struct Recorded {
 }
 
 /// Usage per project, from the same deduplicated and priced messages as every
-/// other report.
-pub async fn get_projects_report(options: ReportOptions) -> Result<ProjectReport, String> {
-    get_projects_report_inner(None, options).await
+/// other report. A worktree counts into its repository, or is a row of its own
+/// with `split_worktrees`.
+pub async fn get_projects_report(
+    options: ReportOptions,
+    split_worktrees: bool,
+) -> Result<ProjectReport, String> {
+    get_projects_report_inner(None, options, split_worktrees).await
 }
 
 pub async fn get_projects_report_with_source_context(
     context: &ResolvedLocalSourceContext,
     options: ReportOptions,
+    split_worktrees: bool,
 ) -> Result<ProjectReport, String> {
-    get_projects_report_inner(Some(context), options).await
+    get_projects_report_inner(Some(context), options, split_worktrees).await
 }
 
 async fn get_projects_report_inner(
     context: Option<&ResolvedLocalSourceContext>,
     options: ReportOptions,
+    split_worktrees: bool,
 ) -> Result<ProjectReport, String> {
     let start = Instant::now();
     let (clients, exact) = split_report_client_filter(&options);
@@ -176,7 +187,7 @@ async fn get_projects_report_inner(
         Folders::new(&context)
     };
 
-    let entries = group(recorded, &mut folders);
+    let entries = group(recorded, &mut folders, split_worktrees);
     folders.remember();
     Ok(ProjectReport {
         entries,
@@ -217,7 +228,11 @@ struct Collected {
     models: HashMap<String, (ProjectTokens, HashMap<String, i64>)>,
 }
 
-fn group(recorded: Recorded, folders: &mut Folders) -> Vec<ProjectReportEntry> {
+fn group(
+    recorded: Recorded,
+    folders: &mut Folders,
+    split_worktrees: bool,
+) -> Vec<ProjectReportEntry> {
     folders.conversations = recorded.conversations;
     let recorded = recorded.folders;
     let places = folders.places(
@@ -228,7 +243,15 @@ fn group(recorded: Recorded, folders: &mut Folders) -> Vec<ProjectReportEntry> {
     let mut projects: HashMap<Place, Collected> = HashMap::new();
     for (folder, clients) in recorded {
         for (client, models) in clients {
-            let (place, worktree) = places[&(folder.clone(), is_claude(&client))].clone();
+            let (mut place, mut worktree) = places[&(folder.clone(), is_claude(&client))].clone();
+            if let (true, Place::Project(of)) = (split_worktrees, &place) {
+                if let Some(path) = worktree.take() {
+                    place = Place::Worktree {
+                        path,
+                        of: of.clone(),
+                    };
+                }
+            }
             let project = projects.entry(place).or_default();
             project.worktrees.extend(worktree);
             for ((provider, model), usage) in models {
@@ -259,6 +282,10 @@ fn group(recorded: Recorded, folders: &mut Folders) -> Vec<ProjectReportEntry> {
                 })
                 .collect();
             models.sort_by(|a, b| highest_first(&a.usage, &b.usage).then(a.model.cmp(&b.model)));
+            let worktree_of = match &place {
+                Place::Worktree { of, .. } => Some(folder_name(of, &folders.home)),
+                _ => None,
+            };
             let (kind, key, name, path) = place.describe(&folders.home);
             ProjectReportEntry {
                 key,
@@ -266,6 +293,7 @@ fn group(recorded: Recorded, folders: &mut Folders) -> Vec<ProjectReportEntry> {
                 name,
                 path,
                 worktrees: project.worktrees.len() as u32,
+                worktree_of,
                 clients: most_first(project.clients),
                 usage: project.usage,
                 models,
@@ -292,6 +320,11 @@ fn most_first(tokens: HashMap<String, i64>) -> Vec<String> {
 enum Place {
     /// A folder.
     Project(String),
+    /// A worktree with its own row, and the folder of its project.
+    Worktree {
+        path: String,
+        of: String,
+    },
     /// A name a client gives its workspace instead of a folder.
     Named(String),
     Temporary,
@@ -302,13 +335,17 @@ impl Place {
     fn describe(self, home: &str) -> (ProjectKind, String, String, Option<String>) {
         match self {
             Self::Project(path) => {
-                let name = if path == home {
-                    "~".to_string()
-                } else {
-                    let last = path.rsplit('/').find(|part| !part.is_empty());
-                    last.unwrap_or(&path).to_string()
-                };
+                let name = folder_name(&path, home);
                 (ProjectKind::Project, path.clone(), name, Some(path))
+            }
+            Self::Worktree { path, of } => {
+                let name = folder_name(&path, home);
+                (
+                    ProjectKind::Project,
+                    format!("{of}:{path}"),
+                    name,
+                    Some(path),
+                )
             }
             Self::Named(name) => (ProjectKind::Project, name.clone(), name, None),
             Self::Temporary => (
@@ -322,12 +359,22 @@ impl Place {
     }
 }
 
+fn folder_name(path: &str, home: &str) -> String {
+    if path == home {
+        return "~".to_string();
+    }
+    let last = path.rsplit('/').find(|part| !part.is_empty());
+    last.unwrap_or(path).to_string()
+}
+
 /// The project of a folder. A project folder belongs to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Belongs {
     project: String,
-    #[serde(default)]
-    worktree: bool,
+    /// The worktree the folder is in. Its top folder if that was seen, else the
+    /// recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<String>,
 }
 
 /// How `Folders::resolve` knows.
@@ -435,8 +482,7 @@ impl Folders {
         }
     }
 
-    /// The place of each recorded folder, and the folder itself where it is a
-    /// worktree. Keyed with whether Claude recorded it, because Claude's name
+    /// The place of each recorded folder, and the worktree it is in. Keyed with whether Claude recorded it, because Claude's name
     /// for a folder means nothing to another client.
     fn places<'a>(
         &mut self,
@@ -503,7 +549,7 @@ impl Folders {
                 Some(folder) => folder,
                 None => {
                     return Ok(match self.memory.folders.get(recorded) {
-                        Some(known) => belongs(known, recorded),
+                        Some(known) => belongs(known),
                         None => (Place::Named(self.short_name(recorded)), None),
                     })
                 }
@@ -518,7 +564,7 @@ impl Folders {
             Found::Sure(found) => {
                 let itself = Belongs {
                     project: found.project.clone(),
-                    worktree: false,
+                    worktree: None,
                 };
                 self.learn(&folder, &found);
                 self.learn(&found.project, &itself);
@@ -529,7 +575,7 @@ impl Folders {
         if folder != recorded {
             self.learn(recorded, &found);
         }
-        Ok(belongs(&found, &folder))
+        Ok(belongs(&found))
     }
 
     fn learn(&mut self, name: &str, found: &Belongs) {
@@ -543,9 +589,9 @@ impl Folders {
     /// remembered, and that before every rule: a repository further up is the
     /// last one, since a deleted worktree can have been of another.
     fn resolve(&self, folder: &str, depth: u8) -> Found {
-        let own = |project: &str, worktree| Belongs {
+        let own = |project: &str, worktree: Option<&str>| Belongs {
             project: project.to_string(),
-            worktree,
+            worktree: worktree.map(str::to_string),
         };
         let allowed = !self.must_not_touch(folder);
         if allowed && Path::new(folder).is_dir() {
@@ -555,17 +601,17 @@ impl Folders {
             }
             // A link into a folder that must not be looked at.
             if self.must_not_touch(&real) {
-                return Found::Sure(own(&real, false));
+                return Found::Sure(own(&real, None));
             }
             let found = match self.repository(&real) {
-                Some((repository, linked)) => own(&repository, linked),
-                None => own(&real, false),
+                Some((repository, linked)) => own(&repository, linked.as_deref()),
+                None => own(&real, None),
             };
             // A deleted worktree can leave files behind, and without its `.git`
             // the folder no longer says whose it was.
-            let says = found.worktree || Path::new(&real).join(".git").exists();
+            let says = found.worktree.is_some() || Path::new(&real).join(".git").exists();
             let known = self.memory.folders.get(folder);
-            return match known.filter(|known| known.worktree && !says) {
+            return match known.filter(|known| known.worktree.is_some() && !says) {
                 Some(known) => Found::Likely(known.clone()),
                 None => Found::Sure(found),
             };
@@ -578,7 +624,9 @@ impl Folders {
         }
         // Where a deleted worktree was made, which can be a worktree as well.
         let of = |parent: &str| match self.resolve(parent, depth + 1) {
-            Found::Sure(found) | Found::Likely(found) => Found::Likely(own(&found.project, true)),
+            Found::Sure(found) | Found::Likely(found) => {
+                Found::Likely(own(&found.project, Some(folder)))
+            }
             other => other,
         };
         const DEEPEST: u8 = 4;
@@ -619,15 +667,15 @@ impl Folders {
             .filter(|parent| !self.must_not_touch(parent))
             .and_then(|parent| self.repository(&parent));
         Found::Likely(match around {
-            Some((repository, linked)) => own(&repository, linked),
-            None => own(folder, false),
+            Some((repository, linked)) => own(&repository, linked.as_deref()),
+            None => own(folder, None),
         })
     }
 
-    /// The repository that holds `folder`, and whether `folder` is in a linked
-    /// worktree of it. The home folder is none: a repository of dotfiles there
+    /// The repository that holds `folder`, and the linked worktree of it that
+    /// `folder` is in. The home folder is none: a repository of dotfiles there
     /// does not hold every project below.
-    fn repository(&self, folder: &str) -> Option<(String, bool)> {
+    fn repository(&self, folder: &str) -> Option<(String, Option<String>)> {
         for folder in Path::new(folder).ancestors() {
             let name = normalize_workspace_key(&folder.to_string_lossy())?;
             if name == self.home {
@@ -635,7 +683,7 @@ impl Folders {
             }
             let git = folder.join(".git");
             match std::fs::metadata(&git) {
-                Ok(data) if data.is_dir() => return Some((name, false)),
+                Ok(data) if data.is_dir() => return Some((name, None)),
                 Ok(_) => {
                     let text = std::fs::read_to_string(&git).ok()?;
                     let target = text.trim().strip_prefix("gitdir:")?.trim();
@@ -652,8 +700,8 @@ impl Folders {
                         })
                         .and_then(|main| normalize_workspace_key(&main.to_string_lossy()));
                     return Some(match linked {
-                        Some(main) => (self.real_path(&main), true),
-                        None => (name, false),
+                        Some(main) => (self.real_path(&main), Some(name)),
+                        None => (name, None),
                     });
                 }
                 Err(_) => {}
@@ -781,10 +829,10 @@ fn without_parents(path: &Path) -> PathBuf {
     plain
 }
 
-fn belongs(found: &Belongs, folder: &str) -> (Place, Option<String>) {
+fn belongs(found: &Belongs) -> (Place, Option<String>) {
     (
         Place::Project(found.project.clone()),
-        found.worktree.then(|| folder.to_string()),
+        found.worktree.clone(),
     )
 }
 
@@ -973,9 +1021,10 @@ mod tests {
         let beside = disk.path("code/app-worktrees/deleted/src");
         let claude = disk.path("code/app/.claude/worktrees/deleted");
         let folders = &mut disk.folders();
-        for folder in [&linked, &inside, &beside, &claude] {
+        for folder in [&linked, &beside, &claude] {
             assert_eq!(place(folders, folder, "codex"), worktree(&app, folder));
         }
+        assert_eq!(place(folders, &inside, "codex"), worktree(&app, &linked));
         // The same ending without a repository of that name is a plain folder.
         let other = disk.path("code/other-worktrees/x");
         assert_eq!(place(folders, &other, "codex"), project(&other));
@@ -1052,12 +1101,12 @@ mod tests {
             &inside,
             &Belongs {
                 project: app.clone(),
-                worktree: true,
+                worktree: Some(inside.clone()),
             },
         );
         disk.worktree("work/other", "work/wt/fix");
         let found = place(&mut folders, &inside, "codex");
-        assert_eq!(found, worktree(&other, &inside));
+        assert_eq!(found, worktree(&other, &linked));
         // So does a new repository.
         fs::remove_file(disk.home.join("work/wt/fix/.git")).unwrap();
         disk.repository("work/wt/fix");
@@ -1146,8 +1195,8 @@ mod tests {
         assert_eq!(
             written,
             serde_json::json!({"version": 1,
-                "folders": {&linked: {"project": &app, "worktree": true},
-                    &app: {"project": &app, "worktree": false}}})
+                "folders": {&linked: {"project": &app, "worktree": &linked},
+                    &app: {"project": &app}}})
         );
         // The same answer again writes nothing.
         fs::remove_file(&path).unwrap();
@@ -1338,7 +1387,8 @@ mod tests {
     }
 
     /// The example of issue Nanako0129/syrtis#615: $3 on the main checkout, $2 on
-    /// a linked worktree and $1 without a folder are $5 and $1.
+    /// a linked worktree and $1 without a folder are $5 and $1, or $3, $2 and $1
+    /// with the worktrees on their own.
     #[test]
     fn the_rows_add_up_to_everything_that_was_used() {
         let disk = Disk::new();
@@ -1371,8 +1421,28 @@ mod tests {
                     usage(tokens, cost),
                 );
         }
-        let entries = group(recorded, &mut disk.folders());
+        let split = group(recorded.clone(), &mut disk.folders(), true);
+        let rows: Vec<_> = split
+            .iter()
+            .map(|row| {
+                let of = row.worktree_of.as_deref();
+                (row.usage.cost, row.name.as_str(), of, row.path.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (3.0, "app", None, Some(app.as_str())),
+                (2.0, "fix-1", Some("app"), Some(linked.as_str())),
+                (1.0, "", None, None)
+            ]
+        );
+        assert!(split.iter().all(|row| row.worktrees == 0));
+        assert_eq!(split[1].key, format!("{app}:{linked}"));
+
+        let entries = group(recorded, &mut disk.folders(), false);
         assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|row| row.worktree_of.is_none()));
         let [project, rest] = &entries[..] else {
             unreachable!()
         };
@@ -1451,10 +1521,11 @@ mod tests {
         )
         .unwrap();
         for (since, input, messages) in [(None, 1200, 3), (Some("2026-12-15"), 1100, 2)] {
-            let by_options = get_projects_report(options(since)).await.unwrap();
-            let by_context = get_projects_report_with_source_context(&context, options(since))
-                .await
-                .unwrap();
+            let by_options = get_projects_report(options(since), false).await.unwrap();
+            let by_context =
+                get_projects_report_with_source_context(&context, options(since), false)
+                    .await
+                    .unwrap();
             for report in [by_options, by_context] {
                 let [entry] = &report.entries[..] else {
                     panic!("{:?}", report.entries)
@@ -1464,6 +1535,18 @@ mod tests {
                 assert_eq!(entry.worktrees, 1);
                 assert_eq!(entry.clients, ["codex", "claude"]);
             }
+        }
+        for report in [
+            get_projects_report(options(None), true).await.unwrap(),
+            get_projects_report_with_source_context(&context, options(None), true)
+                .await
+                .unwrap(),
+        ] {
+            let paths: BTreeSet<_> = report.entries.iter().map(|row| row.path.clone()).collect();
+            assert_eq!(
+                paths,
+                BTreeSet::from([Some(app.clone()), Some(linked.clone())])
+            );
         }
     }
 }
