@@ -13,6 +13,7 @@ pub mod model_alias;
 mod parser;
 pub mod paths;
 pub mod pricing;
+mod projects;
 mod provider_identity;
 #[cfg(all(test, unix))]
 mod read_failure_tests;
@@ -33,6 +34,10 @@ pub use model_alias::{
 };
 pub use parser::*;
 pub use pricing::{RemotePricingDiagnostic, RemotePricingSnapshot};
+pub use projects::{
+    get_projects_report, get_projects_report_with_source_context, ProjectKind, ProjectModelUsage,
+    ProjectReport, ProjectReportEntry, ProjectTokens,
+};
 pub use remote_report::{
     aggregate_remote_usage_v1, RemoteAgentsRecordV1, RemoteGraphRecordV1, RemoteHourlyRecordV1,
     RemoteModelsRecordV1, RemoteUsageBundleV1, RemoteUsageError, RemoteUsageQueryV1,
