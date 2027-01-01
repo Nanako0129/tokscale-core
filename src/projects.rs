@@ -574,8 +574,12 @@ impl Folders {
                 };
                 self.learn(&folder, &found);
                 self.learn(&found.project, &itself);
+                // The disk is right about the top folder too. A conversation is
+                // not always, so it only fills a gap.
                 if let Some(worktree) = &found.worktree {
-                    self.learn(worktree, &found);
+                    if Path::new(&folder).is_dir() || !self.memory.folders.contains_key(worktree) {
+                        self.learn(worktree, &found);
+                    }
                 }
                 found
             }
@@ -619,8 +623,9 @@ impl Folders {
                 .as_ref()
                 .map(|(repository, linked)| linked.as_ref().unwrap_or(repository));
             let known = self.memory.folders.get(folder).filter(|known| {
-                let worktree = known.worktree.as_deref();
-                worktree.is_some_and(|known| !top.is_some_and(|top| is_within(top, known)))
+                known.worktree.as_deref().is_some_and(|known| {
+                    is_within(&real, known) && !top.is_some_and(|top| is_within(top, known))
+                })
             });
             return match (known, &repository) {
                 (Some(known), _) => Found::Likely(known.clone()),
@@ -647,17 +652,25 @@ impl Folders {
                 .filter(|parent| !self.must_not_touch(parent))
                 .and_then(|parent| self.repository(&parent))
         };
-        // The project of a worktree is that of the folder it was made in, which
-        // can be a worktree as well. `named` is the worktree by its name. One
-        // that is still there says itself where it begins.
-        let of = |parent: &str, named: &str, start: usize| match self.resolve(parent, depth + 1) {
-            Found::Sure(found) | Found::Likely(found) => {
-                let there = around()
-                    .and_then(|(_, linked)| linked)
-                    .filter(|there| there.starts_with(&folder[..start]));
-                Found::Likely(own(&found.project, Some(there.as_deref().unwrap_or(named))))
+        // A worktree that is still there says itself what it is. Else its project
+        // is that of the folder it was made in, which can be a worktree as well,
+        // and `named` is where it began by its name.
+        let of = |parent: &str, named: &str, start: usize| {
+            if let Some((repository, Some(there))) = around() {
+                if there.starts_with(&folder[..start]) {
+                    return Found::Likely(own(&repository, Some(&there)));
+                }
             }
-            other => other,
+            match self.resolve(parent, depth + 1) {
+                Found::Sure(found) | Found::Likely(found) => {
+                    Found::Likely(own(&found.project, Some(named)))
+                }
+                Found::Orca { repository, .. } => Found::Orca {
+                    repository,
+                    workspace: named.to_string(),
+                },
+                Found::Temporary => Found::Temporary,
+            }
         };
         const DEEPEST: u8 = 4;
         if depth < DEEPEST {
@@ -1107,9 +1120,69 @@ mod tests {
                 );
             }
         }
+        // A worktree made in a deleted workspace is none of its folders.
+        let workspace = "orca/workspaces/app/gone";
+        let made_there = format!("{workspace}/.claude/worktrees/x");
+        for below in ["", "/src"] {
+            let folder = disk.path(&format!("{made_there}{below}"));
+            assert_eq!(place(&mut folders, &folder, "codex"), in_it(&made_there));
+        }
+        // One that is still there tells its project as well.
+        let other = disk.repository("code/other");
+        let there = disk.worktree("code/other", "code/app-worktrees/other");
+        assert_eq!(
+            place(&mut folders, &format!("{there}/gone"), "codex"),
+            worktree(&other, &there)
+        );
         // The name of a worktree beside the repository can have a `/`.
         for gone in ["code/app-worktrees/feat/a", "code/app-worktrees/feat/b"] {
             assert_eq!(place(&mut folders, &disk.path(gone), "codex"), in_it(gone));
+        }
+    }
+
+    /// What was remembered of a folder is about what it was. A link that leads
+    /// elsewhere now is that place.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_moved_on_is_where_it_leads_now() {
+        let disk = Disk::new();
+        let (app, other) = (disk.repository("code/app"), disk.repository("code/other"));
+        let first = disk.worktree("code/app", "wt/a");
+        let second = disk.worktree("code/other", "wt/b");
+        let link = disk.path("current");
+        for (to, project) in [(&first, &app), (&second, &other)] {
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            let mut folders = disk.folders();
+            assert_eq!(place(&mut folders, &link, "codex"), worktree(project, to));
+            folders.remember();
+        }
+    }
+
+    /// The conversation of a subagent can have run in another repository than
+    /// the one its worktree is of.
+    #[test]
+    fn a_conversation_does_not_overwrite_what_the_disk_said() {
+        let disk = Disk::new();
+        let (app, other) = (disk.repository("code/app"), disk.repository("code/other"));
+        let below = ".gemini/antigravity-cli/worktrees/main/fix";
+        let linked = disk.worktree("code/app", below);
+        let mut folders = disk.folders();
+        assert_eq!(
+            place(&mut folders, &linked, "codex"),
+            worktree(&app, &linked)
+        );
+        folders.remember();
+        fs::remove_dir_all(disk.home.join(below)).unwrap();
+        for folder in [format!("{linked}/src"), linked.clone()] {
+            let mut folders = disk.folders();
+            folders.conversations = HashMap::from([("main".to_string(), other.clone())]);
+            place(&mut folders, &folder, "codex");
+            assert_eq!(
+                place(&mut folders, &linked, "codex"),
+                worktree(&app, &linked)
+            );
+            folders.remember();
         }
     }
 
