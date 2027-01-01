@@ -1469,7 +1469,7 @@ impl PricingLookup {
         usage: &TokenBreakdown,
     ) -> Option<CostEstimate> {
         let entry = self.lookup_entry(model_id, provider_id)?;
-        Some(compute_cost_and_coverage_for_cached(&entry, usage, None))
+        Some(compute_cost_and_coverage_for_cached(&entry, usage, None, false))
     }
 
     pub fn calculate_cost_with_provider(
@@ -1483,11 +1483,19 @@ impl PricingLookup {
     }
 }
 
+/// `sums_requests`: `usage` adds up several requests. No prompt size can be read
+/// from it, so it is priced at the base rates and not at a long-prompt tier that
+/// perhaps no single request reached.
 pub(crate) fn compute_cost_and_coverage_for_cached(
     entry: &CachedResult,
     usage: &TokenBreakdown,
     timestamp_ms: Option<i64>,
+    sums_requests: bool,
 ) -> CostEstimate {
+    if sums_requests {
+        let base = flat_card(entry.pricing_at(timestamp_ms), false);
+        return compute_cost_and_coverage(&base, false, false, usage);
+    }
     compute_cost_and_coverage(
         entry.pricing_at(timestamp_ms),
         entry.full_session_long_context,
@@ -1599,7 +1607,12 @@ fn request_card_100k(pricing: &ModelPricing, usage: &TokenBreakdown) -> ModelPri
         .max(0)
         .saturating_add(usage.cache_read.max(0))
         .saturating_add(usage.cache_write.max(0));
-    let long = prompt > REQUEST_THRESHOLD_100K_TOKENS;
+    flat_card(pricing, prompt > REQUEST_THRESHOLD_100K_TOKENS)
+}
+
+/// The base rates of a row without its tiers, or its above-100K rates where
+/// `long` and the row has them.
+fn flat_card(pricing: &ModelPricing, long: bool) -> ModelPricing {
     let pick = |base: Option<f64>, above: Option<f64>| {
         above
             .filter(|rate| long && is_valid_price_value(*rate))

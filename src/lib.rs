@@ -5075,6 +5075,7 @@ impl<'a> ScanPricingCache<'a> {
                     &entry,
                     &message.tokens,
                     Some(message.timestamp),
+                    sums_requests(message),
                 );
                 apply_cost_estimate(message, estimate);
                 return;
@@ -5088,6 +5089,7 @@ impl<'a> ScanPricingCache<'a> {
             entry,
             &message.tokens,
             Some(message.timestamp),
+            sums_requests(message),
         );
         apply_cost_estimate(message, estimate);
     }
@@ -7773,6 +7775,20 @@ fn pricing_multiplier(message: &UnifiedMessage) -> f64 {
     }
 }
 
+/// Whether the record adds up several requests. The long-prompt tiers go by the
+/// prompt of one request, which such a record does not tell.
+///
+/// Zed stores a thread's total, Goose, Hermes and Mux a session's. Reasonix and
+/// Droid rows say how many requests they stand for. One case is not recognized:
+/// a Droid session without a transcript is one record with a count of 1.
+fn sums_requests(message: &UnifiedMessage) -> bool {
+    match message.client.as_str() {
+        "zed" | "goose" | "hermes" | "mux" => true,
+        "reasonix" | "droid" => message.message_count > 1,
+        _ => false,
+    }
+}
+
 fn apply_cost_estimate(message: &mut UnifiedMessage, estimate: pricing::lookup::CostEstimate) {
     let calculated_cost = estimate.cost * pricing_multiplier(message);
 
@@ -7806,6 +7822,7 @@ fn apply_pricing_if_available(
         Some(&message.provider_id),
         &message.tokens,
         Some(message.timestamp),
+        sums_requests(message),
     ) else {
         return;
     };
@@ -16109,6 +16126,86 @@ mod tests {
         assert_eq!(canonical_model_id("gemini-4-argon-c"), "gemini-4-argon-c");
     }
 
+    /// A record that adds up several requests is priced at the base rates: its
+    /// size says nothing about the prompt of one request. One row of each kind
+    /// of tier: whole request above 100K, whole request above 272K, and only the
+    /// tokens above 200K.
+    #[test]
+    fn a_record_of_several_requests_reaches_no_prompt_tier() {
+        let row = |above: fn(&mut pricing::ModelPricing)| {
+            let mut row = pricing::ModelPricing {
+                input_cost_per_token: Some(1e-6),
+                output_cost_per_token: Some(2e-6),
+                ..Default::default()
+            };
+            above(&mut row);
+            row
+        };
+        let models = [
+            (
+                "claude-haiku-5-5",
+                row(|row| row.input_cost_per_token_above_100k_tokens = Some(5e-6)),
+            ),
+            (
+                "gpt-5.5",
+                row(|row| row.input_cost_per_token_above_272k_tokens = Some(5e-6)),
+            ),
+            (
+                "some-model",
+                row(|row| row.input_cost_per_token_above_200k_tokens = Some(5e-6)),
+            ),
+        ];
+        let service = pricing::PricingService::new(
+            models
+                .iter()
+                .map(|(model, row)| (model.to_string(), row.clone()))
+                .collect(),
+            HashMap::new(),
+        );
+        let cost = |client: &str, model: &str, requests: i32| {
+            let mut message = UnifiedMessage::new(
+                client,
+                model,
+                "fixture",
+                "s1",
+                1_733_011_200_000,
+                TokenBreakdown {
+                    input: 300_000,
+                    output: 1_000,
+                    ..Default::default()
+                },
+                0.0,
+            );
+            message.message_count = requests;
+            let mut streamed = message.clone();
+            apply_pricing_if_available(&mut message, Some(&service));
+            ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
+            assert_eq!(message.cost, streamed.cost, "{client} {model}");
+            assert_eq!(message.cost_source, streamed.cost_source);
+            message.cost
+        };
+        let base = 300_000.0 * 1e-6 + 1_000.0 * 2e-6;
+        for (model, _) in &models {
+            for (client, requests) in [
+                ("zed", 1),
+                ("goose", 1),
+                ("hermes", 40),
+                ("mux", 1),
+                ("reasonix", 2),
+                ("droid", 2),
+            ] {
+                let cost = cost(client, model, requests);
+                assert!((cost - base).abs() < 1e-9, "{client} {model}: {cost}");
+            }
+            // One request of that size does reach the tier.
+            for (client, requests) in [("claude", 1), ("claude", 2), ("reasonix", 1), ("droid", 1)]
+            {
+                let cost = cost(client, model, requests);
+                assert!(cost > base * 1.5, "{client} {model}: {cost}");
+            }
+        }
+    }
+
     #[test]
     fn model_aliases_fold_grouping_only_not_canonical_or_pricing() {
         let _guard = crate::model_alias::lock_global_alias_tests();
@@ -21291,7 +21388,8 @@ mod tests {
     /// the shipping report cold and warm, and the count lane. The cold report
     /// stores each archive as a complete cache entry that the next scan hits
     /// exactly (its decoded length never equals the archive's size, which is
-    /// what a plain rollout's entry is checked against).
+    /// what a plain rollout's entry is checked against). An archive beside its
+    /// plain file is not read at all.
     #[test]
     #[serial_test::serial]
     fn codex_compressed_rollouts_count_like_plain_ones_on_every_lane() {
@@ -21371,6 +21469,10 @@ mod tests {
                 let cache = message_cache::SourceMessageCache::load();
                 let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
                 for archive in &archives {
+                    if keep_plain == Some(true) {
+                        assert!(cache.get(identity, archive).is_none());
+                        continue;
+                    }
                     let entry = cache.get(identity, archive).expect("archive cached");
                     let fingerprint = message_cache::SourceFingerprint::from_path(archive).unwrap();
                     assert!(
