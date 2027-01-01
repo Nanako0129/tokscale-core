@@ -4567,7 +4567,8 @@ fn claude_stage_a(
 /// and again; costs about 100 bytes per message. Off by default; turning it
 /// off drops what is held. It takes a file system that says whether a file
 /// changed without reading it: local APFS on macOS, local NTFS on Windows.
-/// Elsewhere this holds nothing.
+/// Elsewhere this holds nothing. Full scans then hold appends back like a
+/// live-tail tick: call [`flush_pending_cache_writes`] before the process exits.
 pub fn hold_unchanged_sources(on: bool) {
     hot_store::set_enabled(on);
 }
@@ -5533,6 +5534,9 @@ fn scan_messages_streaming_from_scan_result(
     } else {
         message_cache::SourceMessageCache::open()
     };
+    if context.is_some_and(ResolvedLocalSourceContext::cache_folder_can_go) {
+        source_cache.write_held_too();
+    }
 
     source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
     record_discovery_failures(&mut scan_result, &source_cache);
@@ -18846,6 +18850,61 @@ mod tests {
         }
     }
 
+    /// Uninstalling a remote agent deletes its cache folder while the app it is
+    /// part of goes on.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_remote_scan_leaves_nothing_to_write_into_its_cache_folder() {
+        use std::io::Write;
+        let sources = OneAmongTwenty::new();
+        let beside = |name: &str| sources.home.with_file_name(name);
+        let [config, data, cache] = ["config", "data", "source-cache"].map(beside);
+        let settings = scanner::ScannerSettings::default();
+        let fingerprint = crate::RemoteSourceContextV1::preview_fingerprint(
+            &sources.home,
+            &config,
+            &data,
+            &cache,
+            &settings,
+        )
+        .unwrap();
+        let context = crate::RemoteSourceContextV1::new(
+            &sources.home,
+            &config,
+            &data,
+            &cache,
+            settings,
+            crate::RemoteSourceScopeTokenV1::new(fingerprint, 1),
+        )
+        .unwrap();
+        let query = crate::RemoteUsageQueryV1 {
+            clients: vec!["claude".to_owned()],
+            start_date: "2026-10-01".to_owned(),
+            end_date_exclusive: "2026-10-02".to_owned(),
+            timezone: "UTC".to_owned(),
+            tzdb_revision: "2026c".to_owned(),
+        };
+        let pricing = crate::RemotePricingSnapshot::from_cache_root(beside("pricing"));
+        let scan = || {
+            crate::aggregate_remote_usage_from_source_v1(&context, &query, &pricing).unwrap();
+        };
+
+        let _hold = HoldSources::on();
+        scan();
+        scan();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sources.path)
+            .unwrap()
+            .write_all(claude_turn("two", 2).as_bytes())
+            .unwrap();
+        scan();
+        std::fs::remove_dir_all(&cache).expect("control: the scans wrote it");
+        assert!(crate::flush_pending_cache_writes());
+        assert!(!cache.exists(), "a deleted cache came back");
+    }
+
     /// New content with the size and modification time of the old.
     #[cfg(any(target_os = "macos", windows))]
     #[test]
@@ -31544,9 +31603,8 @@ mod tests {
             LocalTailScanOutcome::Unchanged { source_token } if source_token == tok_after_compact
         ));
 
-        // A tick holds appends back; a save over the isolated root writes them.
-        message_cache::SourceMessageCache::open_from_root(Some(isolated_cache.path()))
-            .save_if_dirty();
+        // A tick holds appends back until they are flushed.
+        assert!(crate::flush_pending_cache_writes());
 
         // Cache shards must be written ONLY under isolated_cache, never global_home.
         assert!(

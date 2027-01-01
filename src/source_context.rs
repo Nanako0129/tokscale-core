@@ -748,6 +748,13 @@ impl ResolvedLocalSourceContext {
         self.injected_remote
     }
 
+    /// Whether the cache folder is a remote producer's own, which its owner can
+    /// delete while this process goes on. A scan may leave nothing to be
+    /// written into it later.
+    pub(crate) fn cache_folder_can_go(&self) -> bool {
+        self.injected_remote
+    }
+
     /// Whether a discovered scan root may actually be scanned.
     ///
     /// Most roots are pure functions of the approved roots and need no check.
