@@ -2210,6 +2210,7 @@ fn scan_all_clients_resolved_inner(
     }
 
     prefer_cursor_json_over_csv(result.get_mut(ClientId::Cursor));
+    prefer_codex_rollout_over_archive(result.get_mut(ClientId::Codex));
     exclusions.sweep(&mut result);
     exclusions.report_unreadable(&mut result);
 
@@ -2787,6 +2788,7 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     prefer_cursor_json_over_csv(result.get_mut(ClientId::Cursor));
+    prefer_codex_rollout_over_archive(result.get_mut(ClientId::Codex));
     exclusions.sweep(&mut result);
     exclusions.report_unreadable(&mut result);
 
@@ -2808,6 +2810,27 @@ fn prefer_cursor_json_over_csv(files: &mut Vec<PathBuf>) {
         .map(|path| path.with_extension(""))
         .collect();
     files.retain(|path| !(is_ext(path, "csv") && json_stems.contains(&path.with_extension(""))));
+}
+
+/// Drop each Codex `<name>.jsonl.zst` whose `<name>.jsonl` is beside it, as
+/// Codex's own reader does (`should_skip_compressed_sibling`). Both stay when
+/// Codex stops between writing one and deleting the other, and the plain file
+/// can then grow on while the archive is stale.
+fn prefer_codex_rollout_over_archive(files: &mut Vec<PathBuf>) {
+    let is_archive = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".jsonl.zst"))
+    };
+    if !files.iter().any(|path| is_archive(path)) {
+        return;
+    }
+    let plain: HashSet<PathBuf> = files
+        .iter()
+        .filter(|path| !is_archive(path))
+        .cloned()
+        .collect();
+    files.retain(|path| !(is_archive(path) && plain.contains(&path.with_extension(""))));
 }
 
 pub fn scan_all_clients(home_dir: &str, clients: &[String]) -> ScanResult {
@@ -6501,7 +6524,7 @@ mod tests {
     /// Codex replaces a week-old rollout with `<name>.jsonl.zst` (upstream
     /// #1423). Both scanners find archives under every Codex root — sessions,
     /// archived sessions and the headless root — and nothing else ending in
-    /// `.zst`.
+    /// `.zst`, nor an archive whose plain rollout is still beside it.
     #[test]
     #[serial]
     fn codex_compressed_rollouts_are_found_under_every_codex_root() {
@@ -6519,6 +6542,8 @@ mod tests {
             home.join(".codex/sessions/2026/10/01/rollout-a.jsonl.zst"),
             home.join(".codex/sessions/2026/10/01/rollout-b.jsonl"),
             home.join(".codex/archived_sessions/rollout-c.jsonl.zst"),
+            // The same name in another folder is another file.
+            home.join(".codex/archived_sessions/rollout-b.jsonl.zst"),
             headless.join("codex/rollout-d.jsonl.zst"),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -6528,6 +6553,8 @@ mod tests {
         for decoy in [
             home.join(".codex/sessions/2026/10/01/notes.zst"),
             home.join(".codex/sessions/2026/10/01/rollout-e.json.zst"),
+            // Left behind beside its plain file, which is the one to read.
+            home.join(".codex/sessions/2026/10/01/rollout-b.jsonl.zst"),
         ] {
             fs::write(decoy, b"x").unwrap();
         }
