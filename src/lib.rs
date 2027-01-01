@@ -4567,7 +4567,8 @@ fn claude_stage_a(
 /// and again; costs about 100 bytes per message. Off by default; turning it
 /// off drops what is held. It takes a file system that says whether a file
 /// changed without reading it: local APFS on macOS, local NTFS on Windows.
-/// Elsewhere this holds nothing.
+/// Elsewhere this holds nothing. Full scans then hold appends back like a
+/// live-tail tick: call [`flush_pending_cache_writes`] before the process exits.
 pub fn hold_unchanged_sources(on: bool) {
     hot_store::set_enabled(on);
 }
