@@ -322,12 +322,24 @@ impl Place {
     }
 }
 
-/// The project of a folder that is not the project folder itself.
+/// The project of a folder. A project folder belongs to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Belongs {
     project: String,
     #[serde(default)]
     worktree: bool,
+}
+
+/// How `Folders::resolve` knows.
+enum Found {
+    /// From the disk, or from a conversation that may be missing in the next
+    /// range: worth remembering.
+    Sure(Belongs),
+    /// From memory, from the name alone, or from the folders around it.
+    Likely(Belongs),
+    /// A deleted Orca workspace: all that is known is the repository's name.
+    Orca(String),
+    Temporary,
 }
 
 const MEMORY_FILE: &str = "project-folders.json";
@@ -344,10 +356,13 @@ impl Memory {
     /// stay as it is. A damaged one is empty, since nothing in it can be used.
     fn read(path: &Path) -> Option<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(memory) => (memory.version <= MEMORY_VERSION).then_some(memory),
-                Err(_) => Some(Self::default()),
-            },
+            Ok(bytes) => {
+                // The version on its own: the rest can have another shape.
+                let any: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let version = any["version"].as_u64().unwrap_or_default();
+                (version <= MEMORY_VERSION.into())
+                    .then(|| serde_json::from_value(any).unwrap_or_default())
+            }
             Err(error) => (error.kind() == std::io::ErrorKind::NotFound).then(Self::default),
         }
     }
@@ -411,7 +426,7 @@ impl Folders {
 
     fn at(home: &Path, claude_projects: Vec<PathBuf>, memory_path: PathBuf) -> Self {
         Self {
-            home: normalize_workspace_key(&home.to_string_lossy()).unwrap_or_default(),
+            home: real_path(&home.to_string_lossy()),
             claude_projects,
             conversations: HashMap::new(),
             memory: Memory::read(&memory_path).unwrap_or_default(),
@@ -441,14 +456,17 @@ impl Folders {
                 Err(orca) => waiting.push((key, orca)),
             }
         }
-        // `…/orca/workspaces/<repository>/<name>` says the repository's name and
-        // not where it is. One project of that name among the others is it.
+        // One project of that name is the repository. Those of earlier reports
+        // count too, so the answer does not change with the range.
+        let known = self.memory.folders.values().map(|known| &known.project);
+        let in_range = places.values().filter_map(|(place, _)| match place {
+            Place::Project(path) => Some(path),
+            _ => None,
+        });
         let mut by_name: HashMap<&str, BTreeSet<&str>> = HashMap::new();
-        for (place, _) in places.values() {
-            if let Place::Project(path) = place {
-                let name = path.rsplit('/').next().unwrap_or_default();
-                by_name.entry(name).or_default().insert(path);
-            }
+        for path in known.chain(in_range) {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            by_name.entry(name).or_default().insert(path);
         }
         let found: Vec<_> = waiting
             .into_iter()
@@ -456,18 +474,15 @@ impl Folders {
                 let project = by_name
                     .get(repository.as_str())
                     .filter(|paths| paths.len() == 1)
-                    .and_then(|paths| paths.first())
-                    .map(|project| project.to_string());
-                (key, path, project)
+                    .and_then(|paths| paths.first());
+                let place = match project {
+                    Some(project) => (Place::Project(project.to_string()), Some(path)),
+                    None => (Place::Project(path), None),
+                };
+                (key, place)
             })
             .collect();
-        for (key, path, project) in found {
-            let place = match project {
-                Some(project) => (Place::Project(project), Some(path)),
-                None => (Place::Project(path), None),
-            };
-            places.insert(key, place);
-        }
+        places.extend(found);
         places
     }
 
@@ -496,116 +511,127 @@ impl Folders {
         } else {
             return Ok((Place::Named(recorded.to_string()), None));
         };
-        if self.is_temporary(&folder) {
-            return Ok((Place::Temporary, None));
-        }
-        let (mut found, mut sure) = self.project_of(&folder);
-        if !sure {
-            // The worktree of a subagent belongs to where its conversation ran.
-            // That can be another subagent's worktree, so a few steps up.
-            let mut above = folder.as_str();
-            for _ in 0..4 {
-                let Some(parent) =
-                    antigravity_parent(above).and_then(|id| self.conversations.get(id))
-                else {
-                    break;
+        let found = match self.resolve(&folder, 0) {
+            Found::Temporary => return Ok((Place::Temporary, None)),
+            Found::Orca(repository) => return Err((folder, repository)),
+            Found::Likely(found) => found,
+            Found::Sure(found) => {
+                let itself = Belongs {
+                    project: found.project.clone(),
+                    worktree: false,
                 };
-                above = parent;
+                self.learn(&folder, &found);
+                self.learn(&found.project, &itself);
+                found
             }
-            if above != folder && antigravity_parent(above).is_none() {
-                if self.is_temporary(above) {
-                    return Ok((Place::Temporary, None));
-                }
-                let (parent, _) = self.project_of(above);
-                found = Belongs {
-                    project: parent.project,
-                    worktree: true,
-                };
-                sure = true;
-            }
-        }
-        if !sure {
-            if let Some(known) = self.memory.folders.get(&folder) {
-                return Ok(belongs(known, &folder));
-            }
-            if let Some(repository) = orca_repository(&folder) {
-                return Err((folder.clone(), repository.to_string()));
-            }
-        }
-        // The project folder itself needs no memory, except under Claude's name
-        // for it, which cannot be read back once the transcripts are gone.
-        if sure {
-            for name in [
-                Some(folder.as_str()),
-                (folder != recorded).then_some(recorded),
-            ] {
-                let Some(name) = name.filter(|name| *name != found.project) else {
-                    continue;
-                };
-                if self.memory.folders.get(name) != Some(&found) {
-                    self.memory.folders.insert(name.to_string(), found.clone());
-                    self.learned.insert(name.to_string(), found.clone());
-                }
-            }
+        };
+        // Claude's name cannot be read back once the transcripts are gone.
+        if folder != recorded {
+            self.learn(recorded, &found);
         }
         Ok(belongs(&found, &folder))
     }
 
-    /// The project of `folder`, and whether that is known for sure: from the
-    /// folder's name, or from a folder that exists.
-    fn project_of(&self, folder: &str) -> (Belongs, bool) {
+    fn learn(&mut self, name: &str, found: &Belongs) {
+        if self.memory.folders.get(name) != Some(found) {
+            self.memory.folders.insert(name.to_string(), found.clone());
+            self.learned.insert(name.to_string(), found.clone());
+        }
+    }
+
+    /// The project of `folder`. What the disk says comes before what was
+    /// remembered, and that before every rule: a repository further up is the
+    /// last one, since a deleted worktree can have been of another.
+    fn resolve(&self, folder: &str, depth: u8) -> Found {
         let own = |project: &str, worktree| Belongs {
             project: project.to_string(),
             worktree,
         };
-        // Claude Code makes its worktrees inside the repository.
-        let (start, worktree) = match folder.split_once("/.claude/worktrees/") {
-            Some((repository, _)) => (repository, true),
-            None => (folder, false),
+        let allowed = !self.must_not_touch(folder);
+        if allowed && Path::new(folder).is_dir() {
+            let real = self.real_path(folder);
+            if self.is_temporary(&real) {
+                return Found::Temporary;
+            }
+            // A link into a folder that must not be looked at.
+            if self.must_not_touch(&real) {
+                return Found::Sure(own(&real, false));
+            }
+            return Found::Sure(match self.repository(&real) {
+                Some((repository, linked)) => own(&repository, linked),
+                None => own(&real, false),
+            });
+        }
+        if self.is_temporary(folder) {
+            return Found::Temporary;
+        }
+        if let Some(known) = self.memory.folders.get(folder) {
+            return Found::Likely(known.clone());
+        }
+        // Where a deleted worktree was made, which can be a worktree as well.
+        let of = |parent: &str| match self.resolve(parent, depth + 1) {
+            Found::Sure(found) | Found::Likely(found) => Found::Likely(own(&found.project, true)),
+            other => other,
         };
-        if self.must_not_touch(start) {
-            return (own(start, worktree), worktree);
-        }
-        if Path::new(start).is_dir() {
-            return match self.repository(start) {
-                Some((repository, linked)) => (own(&repository, worktree || linked), true),
-                None => (own(&real_path(start), worktree), true),
-            };
-        }
-        // `<repository>-worktrees/<name>` beside the repository.
-        if let Some((repository, _)) = start.split_once("-worktrees/") {
-            if Path::new(repository).join(".git").exists() {
-                return (own(&real_path(repository), true), true);
+        const DEEPEST: u8 = 4;
+        if depth < DEEPEST {
+            // Claude Code makes its worktrees inside the repository.
+            if let Some((repository, _)) = folder.split_once("/.claude/worktrees/") {
+                if repository != self.home {
+                    return of(repository);
+                }
+            }
+            // `<repository>-worktrees/<name>` beside the repository.
+            if let Some((repository, _)) = folder.split_once("-worktrees/") {
+                if allowed && Path::new(repository).join(".git").exists() {
+                    return of(repository);
+                }
+            }
+            // The worktree of a subagent belongs to where its conversation ran.
+            if let Some(parent) =
+                antigravity_parent(folder).and_then(|id| self.conversations.get(id))
+            {
+                match of(parent) {
+                    Found::Likely(found) if antigravity_parent(&found.project).is_some() => {}
+                    Found::Likely(found) => return Found::Sure(found),
+                    other => return other,
+                }
             }
         }
-        // Deleted. What is left of its path can still be inside a repository.
-        let parent = Path::new(start)
+        if let Some(repository) = orca_repository(folder) {
+            return Found::Orca(repository.to_string());
+        }
+        // What is left of its path can still be inside a repository.
+        let around = Path::new(folder)
             .ancestors()
             .skip(1)
+            .filter(|_| allowed)
             .find(|parent| parent.is_dir())
-            .and_then(|parent| self.repository(&parent.to_string_lossy()));
-        match parent {
-            Some((repository, linked)) => (own(&repository, worktree || linked), true),
-            None => (own(start, worktree), worktree),
-        }
+            .map(|parent| self.real_path(&parent.to_string_lossy()))
+            .filter(|parent| !self.must_not_touch(parent))
+            .and_then(|parent| self.repository(&parent));
+        Found::Likely(match around {
+            Some((repository, linked)) => own(&repository, linked),
+            None => own(folder, false),
+        })
     }
 
     /// The repository that holds `folder`, and whether `folder` is in a linked
-    /// worktree of it. The home folder is one only for itself: a repository of
-    /// dotfiles there does not hold every project below.
+    /// worktree of it. The home folder is none: a repository of dotfiles there
+    /// does not hold every project below.
     fn repository(&self, folder: &str) -> Option<(String, bool)> {
-        for (depth, folder) in Path::new(folder).ancestors().enumerate() {
+        for folder in Path::new(folder).ancestors() {
             let name = normalize_workspace_key(&folder.to_string_lossy())?;
-            if depth > 0 && name == self.home {
+            if name == self.home {
                 return None;
             }
             let git = folder.join(".git");
             match std::fs::metadata(&git) {
-                Ok(data) if data.is_dir() => return Some((real_path(&name), false)),
+                Ok(data) if data.is_dir() => return Some((name, false)),
                 Ok(_) => {
                     let text = std::fs::read_to_string(&git).ok()?;
                     let target = text.trim().strip_prefix("gitdir:")?.trim();
-                    let target = folder.join(target);
+                    let target = without_parents(&folder.join(target));
                     // `<repository>/.git/worktrees/<name>`, or without `.git` for
                     // a bare one. A submodule points elsewhere and is a project.
                     let linked = target
@@ -615,16 +641,26 @@ impl Folders {
                         .map(|git| match git.ends_with(".git") {
                             true => git.parent().unwrap_or(git),
                             false => git,
-                        });
+                        })
+                        .and_then(|main| normalize_workspace_key(&main.to_string_lossy()));
                     return Some(match linked {
-                        Some(main) => (real_path(&main.to_string_lossy()), true),
-                        None => (real_path(&name), false),
+                        Some(main) => (self.real_path(&main), true),
+                        None => (name, false),
                     });
                 }
                 Err(_) => {}
             }
         }
         None
+    }
+
+    /// The folder as the disk spells it, so that one reached through a link or
+    /// in other letter case is the same project.
+    fn real_path(&self, folder: &str) -> String {
+        if self.must_not_touch(folder) {
+            return folder.to_string();
+        }
+        real_path(folder)
     }
 
     /// A folder that the system clears by itself. On Windows that is one below
@@ -648,16 +684,18 @@ impl Folders {
     /// reason for such a question, so a project there is its recorded folder.
     fn must_not_touch(&self, folder: &str) -> bool {
         const ASKS: [&str; 5] = [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            "Library/Mobile Documents",
-            "Library/CloudStorage",
+            "desktop",
+            "documents",
+            "downloads",
+            "library/mobile documents",
+            "library/cloudstorage",
         ];
+        // The disk there does not tell letter case apart.
+        let folder = folder.to_lowercase();
         cfg!(target_os = "macos")
-            && (folder.starts_with("/Volumes/")
+            && (folder.starts_with("/volumes/")
                 || folder
-                    .strip_prefix(&self.home)
+                    .strip_prefix(&self.home.to_lowercase())
                     .and_then(|below| below.strip_prefix('/'))
                     .is_some_and(|below| {
                         ASKS.iter().any(|asks| {
@@ -723,6 +761,18 @@ impl Folders {
     }
 }
 
+/// Without `..`, by the names alone.
+fn without_parents(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
 fn belongs(found: &Belongs, folder: &str) -> (Place, Option<String>) {
     (
         Place::Project(found.project.clone()),
@@ -754,16 +804,13 @@ fn orca_repository(folder: &str) -> Option<&str> {
     (!repository.is_empty() && !name.is_empty()).then_some(repository)
 }
 
-/// The folder as the disk spells it, so that one reached through a link or in
-/// other letter case is the same project.
 fn real_path(folder: &str) -> String {
     std::fs::canonicalize(folder)
         .ok()
         .and_then(|path| normalize_workspace_key(&path.to_string_lossy()))
-        .map(|path| {
-            path.strip_prefix("//?/")
-                .map(str::to_string)
-                .unwrap_or(path)
+        .map(|path| match path.strip_prefix("//?/UNC/") {
+            Some(share) => format!("//{share}"),
+            None => path.strip_prefix("//?/").unwrap_or(&path).to_string(),
         })
         .unwrap_or_else(|| folder.to_string())
 }
@@ -953,8 +1000,75 @@ mod tests {
         let notes = disk.folder("notes");
         let folders = &mut disk.folders();
         assert_eq!(place(folders, &notes, "codex"), project(&notes));
+        for gone in ["gone", ".claude/worktrees/gone"].map(|below| disk.path(below)) {
+            assert_eq!(place(folders, &gone, "codex"), project(&gone));
+        }
         assert_eq!(place(folders, &home, "codex"), project(&home));
         assert_eq!(Place::Project(home.clone()).describe(&home).2, "~");
+    }
+
+    /// A repository further up must not take in what belongs to another one.
+    #[test]
+    fn what_is_known_of_a_deleted_folder_comes_before_the_repository_around_it() {
+        let disk = Disk::new();
+        let around = disk.repository("work");
+        let app = disk.repository("work/app");
+        let linked = disk.worktree("work/app", "work/wt/fix");
+        let of_subagent = disk.path("work/antigravity-cli/worktrees/main/fix");
+        let of_orca = disk.path("work/orca/workspaces/app/fix");
+        let mut folders = disk.folders();
+        place(&mut folders, &linked, "codex");
+        folders.remember();
+        fs::remove_dir_all(disk.home.join("work/wt")).unwrap();
+        for _ in 0..2 {
+            let mut folders = disk.folders();
+            folders.conversations = HashMap::from([("main".to_string(), app.clone())]);
+            for folder in [&linked, &of_subagent, &of_orca] {
+                assert_eq!(place(&mut folders, folder, "codex"), worktree(&app, folder));
+            }
+            folders.remember();
+        }
+        // Control: of this one nothing else is known.
+        let gone = disk.path("work/wt/gone");
+        assert_eq!(place(&mut disk.folders(), &gone, "codex"), project(&around));
+    }
+
+    #[test]
+    fn a_worktree_made_in_a_worktree_goes_to_the_same_repository() {
+        let disk = Disk::new();
+        let app = disk.repository("code/app");
+        let linked = disk.worktree("code/app", "elsewhere/fix-1");
+        let inner = format!("{linked}/.claude/worktrees/x");
+        let mut folders = disk.folders();
+        assert_eq!(place(&mut folders, &inner, "codex"), worktree(&app, &inner));
+        place(&mut folders, &linked, "codex");
+        fs::remove_dir_all(disk.home.join("elsewhere")).unwrap();
+        assert_eq!(place(&mut folders, &inner, "codex"), worktree(&app, &inner));
+        // Claude Code can work in the home folder. The worktree says whose it is.
+        let in_home = disk.worktree("code/app", ".claude/worktrees/fix-2");
+        assert_eq!(
+            place(&mut folders, &in_home, "codex"),
+            worktree(&app, &in_home)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_the_folder_it_leads_to_are_one_project() {
+        let disk = Disk::new();
+        disk.folder(".git");
+        let app = disk.repository("code/app");
+        let notes = disk.folder("notes");
+        std::os::unix::fs::symlink(&app, disk.home.join("link")).unwrap();
+        let linked_home = disk.home.with_file_name("home-link");
+        std::os::unix::fs::symlink(&disk.home, &linked_home).unwrap();
+        let mut folders = Folders::at(&linked_home, Vec::new(), linked_home.join("memory.json"));
+        let found = place(&mut folders, &disk.path("link"), "codex");
+        assert_eq!(found, project(&app));
+        // The repository of dotfiles is known by either name of the home folder.
+        for folder in [&notes, &format!("{}/notes", linked_home.display())] {
+            assert_eq!(place(&mut folders, folder, "codex"), project(&notes));
+        }
     }
 
     #[test]
@@ -983,18 +1097,20 @@ mod tests {
         let disk = Disk::new();
         let app = disk.repository("code/app");
         let linked = disk.worktree("code/app", "fix-1");
+        let gone = disk.path("code/app/gone");
         let path = disk.home.join(".config/tokscale").join(MEMORY_FILE);
         let mut folders = disk.folders();
-        place(&mut folders, &app, "codex");
+        place(&mut folders, &gone, "codex");
         folders.remember();
-        assert!(!path.exists(), "a project folder needs no memory");
+        assert!(!path.exists(), "a guess is made again each time");
         place(&mut folders, &linked, "codex");
         folders.remember();
         let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             written,
             serde_json::json!({"version": 1,
-                "folders": {&linked: {"project": &app, "worktree": true}}})
+                "folders": {&linked: {"project": &app, "worktree": true},
+                    &app: {"project": &app, "worktree": false}}})
         );
         // The same answer again writes nothing.
         fs::remove_file(&path).unwrap();
@@ -1015,7 +1131,7 @@ mod tests {
         first.remember();
         second.remember();
         let known = disk.folders().memory.folders;
-        assert_eq!(known.keys().collect::<Vec<_>>(), [&one, &two]);
+        assert_eq!(known.keys().collect::<Vec<_>>(), [&app, &one, &two]);
         assert!(known.values().all(|known| known.project == app));
     }
 
@@ -1030,6 +1146,9 @@ mod tests {
             .join(MEMORY_FILE);
         for (before, kept) in [
             (r#"{"version": 2, "folders": {}, "more": 1}"#, true),
+            (r#"{"version": 2, "folders": [1]}"#, true),
+            (r#"{"version": 2}"#, true),
+            (r#"{"version": 1, "folders": [1]}"#, false),
             ("{\"version\": 1, \"fol", false),
         ] {
             fs::write(&path, before).unwrap();
@@ -1090,9 +1209,13 @@ mod tests {
         };
         assert_eq!(places(&[&app]), worktree(&app, &gone));
         assert_eq!(places(&[]), project(&gone));
-        // Two of that name: neither.
+        // Two of that name: neither, also in a range that has only one of them.
         let other = disk.repository("old/app");
         assert_eq!(places(&[&app, &other]), project(&gone));
+        let mut earlier = disk.folders();
+        place(&mut earlier, &other, "codex");
+        earlier.remember();
+        assert_eq!(places(&[&app]), project(&gone));
     }
 
     #[test]
@@ -1109,7 +1232,7 @@ mod tests {
             ("loop".to_string(), of("loop")),
             ("orphan".to_string(), of("unknown")),
         ]);
-        for id in ["main", "sub"] {
+        for id in ["sub", "main"] {
             assert_eq!(place(&mut folders, &of(id), "x"), worktree(&app, &of(id)));
         }
         assert_eq!(place(&mut folders, &of("scratch"), "x").0, Place::Temporary);
@@ -1153,7 +1276,18 @@ mod tests {
         // Its name alone is enough for Claude's worktrees.
         let claude = format!("{app}/.claude/worktrees/x");
         assert_eq!(place(folders, &claude, "codex"), worktree(&app, &claude));
+        // Nor is one that a worktree elsewhere or a link leads to: the real name
+        // of `link` is known only to who looks.
+        std::os::unix::fs::symlink(&app, disk.home.join("Documents/link")).unwrap();
+        disk.repository("Documents/link");
+        let linked = disk.worktree("Documents/link", "elsewhere/fix");
+        let found = place(folders, &linked, "codex");
+        assert_eq!(found, worktree(&disk.path("Documents/link"), &linked));
+        std::os::unix::fs::symlink(&inside, disk.home.join("src")).unwrap();
+        let found = place(folders, &disk.path("src"), "codex");
+        assert_eq!(found, project(&inside));
         assert!(folders.must_not_touch("/Volumes/disk/app"));
+        assert!(folders.must_not_touch(&disk.path("documents/app")));
         assert!(!folders.must_not_touch(&disk.path("Documentation/app")));
     }
 
