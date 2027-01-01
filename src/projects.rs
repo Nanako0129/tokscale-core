@@ -557,10 +557,18 @@ impl Folders {
             if self.must_not_touch(&real) {
                 return Found::Sure(own(&real, false));
             }
-            return Found::Sure(match self.repository(&real) {
+            let found = match self.repository(&real) {
                 Some((repository, linked)) => own(&repository, linked),
                 None => own(&real, false),
-            });
+            };
+            // A deleted worktree can leave files behind, and without its `.git`
+            // the folder no longer says whose it was.
+            let says = found.worktree || Path::new(&real).join(".git").exists();
+            let known = self.memory.folders.get(folder);
+            return match known.filter(|known| known.worktree && !says) {
+                Some(known) => Found::Likely(known.clone()),
+                None => Found::Sure(found),
+            };
         }
         if self.is_temporary(folder) {
             return Found::Temporary;
@@ -1028,6 +1036,35 @@ mod tests {
             }
             folders.remember();
         }
+        // Files that are left of a worktree, or made there again, say nothing.
+        disk.folder("work/wt/fix/target");
+        for _ in 0..2 {
+            let mut folders = disk.folders();
+            let found = place(&mut folders, &linked, "codex");
+            assert_eq!(found, worktree(&app, &linked));
+            folders.remember();
+        }
+        // A worktree of another repository in its place does, also further down.
+        let other = disk.repository("work/other");
+        let inside = format!("{linked}/target");
+        let mut folders = disk.folders();
+        folders.learn(
+            &inside,
+            &Belongs {
+                project: app.clone(),
+                worktree: true,
+            },
+        );
+        disk.worktree("work/other", "work/wt/fix");
+        let found = place(&mut folders, &inside, "codex");
+        assert_eq!(found, worktree(&other, &inside));
+        // So does a new repository.
+        fs::remove_file(disk.home.join("work/wt/fix/.git")).unwrap();
+        disk.repository("work/wt/fix");
+        assert_eq!(
+            place(&mut disk.folders(), &linked, "codex"),
+            project(&linked)
+        );
         // Control: of this one nothing else is known.
         let gone = disk.path("work/wt/gone");
         assert_eq!(place(&mut disk.folders(), &gone, "codex"), project(&around));
