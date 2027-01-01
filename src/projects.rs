@@ -342,7 +342,7 @@ impl Place {
                 let name = folder_name(&path, home);
                 (
                     ProjectKind::Project,
-                    format!("{of}:{path}"),
+                    format!("{of}\n{path}"),
                     name,
                     Some(path),
                 )
@@ -350,11 +350,11 @@ impl Place {
             Self::Named(name) => (ProjectKind::Project, name.clone(), name, None),
             Self::Temporary => (
                 ProjectKind::Temporary,
-                "temporary".to_string(),
+                ":temporary".to_string(),
                 String::new(),
                 None,
             ),
-            Self::None => (ProjectKind::None, "none".to_string(), String::new(), None),
+            Self::None => (ProjectKind::None, ":none".to_string(), String::new(), None),
         }
     }
 }
@@ -371,8 +371,7 @@ fn folder_name(path: &str, home: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Belongs {
     project: String,
-    /// The worktree the folder is in. Its top folder if that was seen, else the
-    /// recorded one.
+    /// The top folder of the worktree that the folder is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<String>,
 }
@@ -384,8 +383,11 @@ enum Found {
     Sure(Belongs),
     /// From memory, from the name alone, or from the folders around it.
     Likely(Belongs),
-    /// A deleted Orca workspace: all that is known is the repository's name.
-    Orca(String),
+    /// A deleted Orca workspace, and all that is known: the repository's name.
+    Orca {
+        repository: String,
+        workspace: String,
+    },
     Temporary,
 }
 
@@ -516,14 +518,14 @@ impl Folders {
         }
         let found: Vec<_> = waiting
             .into_iter()
-            .map(|(key, (path, repository))| {
+            .map(|(key, (folder, repository, workspace))| {
                 let project = by_name
                     .get(repository.as_str())
                     .filter(|paths| paths.len() == 1)
                     .and_then(|paths| paths.first());
                 let place = match project {
-                    Some(project) => (Place::Project(project.to_string()), Some(path)),
-                    None => (Place::Project(path), None),
+                    Some(project) => (Place::Project(project.to_string()), Some(workspace)),
+                    None => (Place::Project(folder), None),
                 };
                 (key, place)
             })
@@ -532,13 +534,14 @@ impl Folders {
         places
     }
 
-    /// `Err` is a deleted Orca workspace: its folder and its repository's name.
+    /// `Err` is a folder of a deleted Orca workspace: the folder, the name of the
+    /// repository and the workspace.
     #[allow(clippy::type_complexity)]
     fn place(
         &mut self,
         recorded: &str,
         is_claude: bool,
-    ) -> Result<(Place, Option<String>), (String, String)> {
+    ) -> Result<(Place, Option<String>), (String, String, String)> {
         if recorded.is_empty() {
             return Ok((Place::None, None));
         }
@@ -559,7 +562,10 @@ impl Folders {
         };
         let found = match self.resolve(&folder, 0) {
             Found::Temporary => return Ok((Place::Temporary, None)),
-            Found::Orca(repository) => return Err((folder, repository)),
+            Found::Orca {
+                repository,
+                workspace,
+            } => return Err((folder, repository, workspace)),
             Found::Likely(found) => found,
             Found::Sure(found) => {
                 let itself = Belongs {
@@ -568,6 +574,9 @@ impl Folders {
                 };
                 self.learn(&folder, &found);
                 self.learn(&found.project, &itself);
+                if let Some(worktree) = &found.worktree {
+                    self.learn(worktree, &found);
+                }
                 found
             }
         };
@@ -603,17 +612,22 @@ impl Folders {
             if self.must_not_touch(&real) {
                 return Found::Sure(own(&real, None));
             }
-            let found = match self.repository(&real) {
-                Some((repository, linked)) => own(&repository, linked.as_deref()),
-                None => own(&real, None),
-            };
-            // A deleted worktree can leave files behind, and without its `.git`
-            // the folder no longer says whose it was.
-            let says = found.worktree.is_some() || Path::new(&real).join(".git").exists();
-            let known = self.memory.folders.get(folder);
-            return match known.filter(|known| known.worktree.is_some() && !says) {
-                Some(known) => Found::Likely(known.clone()),
-                None => Found::Sure(found),
+            let repository = self.repository(&real);
+            // A deleted worktree can leave files behind. Without its `.git` the
+            // disk speaks of what is around it, if anything.
+            let top = repository
+                .as_ref()
+                .map(|(repository, linked)| linked.as_ref().unwrap_or(repository));
+            let known = self.memory.folders.get(folder).filter(|known| {
+                let worktree = known.worktree.as_deref();
+                worktree.is_some_and(|known| !top.is_some_and(|top| is_within(top, known)))
+            });
+            return match (known, &repository) {
+                (Some(known), _) => Found::Likely(known.clone()),
+                (None, Some((repository, linked))) => {
+                    Found::Sure(own(repository, linked.as_deref()))
+                }
+                (None, None) => Found::Sure(own(&real, None)),
             };
         }
         if self.is_temporary(folder) {
@@ -622,51 +636,63 @@ impl Folders {
         if let Some(known) = self.memory.folders.get(folder) {
             return Found::Likely(known.clone());
         }
-        // Where a deleted worktree was made, which can be a worktree as well.
-        let of = |parent: &str| match self.resolve(parent, depth + 1) {
+        // What is left of its path, which can still be inside a repository.
+        let around = || {
+            Path::new(folder)
+                .ancestors()
+                .skip(1)
+                .filter(|_| allowed)
+                .find(|parent| parent.is_dir())
+                .map(|parent| self.real_path(&parent.to_string_lossy()))
+                .filter(|parent| !self.must_not_touch(parent))
+                .and_then(|parent| self.repository(&parent))
+        };
+        // The project of a worktree is that of the folder it was made in, which
+        // can be a worktree as well. `named` is the worktree by its name. One
+        // that is still there says itself where it begins.
+        let of = |parent: &str, named: &str, start: usize| match self.resolve(parent, depth + 1) {
             Found::Sure(found) | Found::Likely(found) => {
-                Found::Likely(own(&found.project, Some(folder)))
+                let there = around()
+                    .and_then(|(_, linked)| linked)
+                    .filter(|there| there.starts_with(&folder[..start]));
+                Found::Likely(own(&found.project, Some(there.as_deref().unwrap_or(named))))
             }
             other => other,
         };
         const DEEPEST: u8 = 4;
         if depth < DEEPEST {
             // Claude Code makes its worktrees inside the repository.
-            if let Some((repository, _)) = folder.split_once("/.claude/worktrees/") {
+            if let Some((repository, below)) = folder.rsplit_once("/.claude/worktrees/") {
                 if repository != self.home {
-                    return of(repository);
+                    let start = folder.len() - below.len();
+                    return of(repository, one_below(folder, start), start);
                 }
             }
-            // `<repository>-worktrees/<name>` beside the repository.
-            if let Some((repository, _)) = folder.split_once("-worktrees/") {
+            // `<repository>-worktrees/<name>` beside the repository. The name can
+            // have a `/`, like a branch, so the recorded folder stands for it.
+            if let Some((repository, below)) = folder.split_once("-worktrees/") {
                 if allowed && Path::new(repository).join(".git").exists() {
-                    return of(repository);
+                    return of(repository, folder, folder.len() - below.len());
                 }
             }
             // The worktree of a subagent belongs to where its conversation ran.
-            if let Some(parent) =
-                antigravity_parent(folder).and_then(|id| self.conversations.get(id))
-            {
-                match of(parent) {
+            let subagent = antigravity_parent(folder)
+                .and_then(|(id, start)| Some((self.conversations.get(id)?, start)));
+            if let Some((parent, start)) = subagent {
+                match of(parent, one_below(folder, start), start) {
                     Found::Likely(found) if antigravity_parent(&found.project).is_some() => {}
                     Found::Likely(found) => return Found::Sure(found),
                     other => return other,
                 }
             }
         }
-        if let Some(repository) = orca_repository(folder) {
-            return Found::Orca(repository.to_string());
+        if let Some((repository, start)) = orca_repository(folder) {
+            return Found::Orca {
+                repository: repository.to_string(),
+                workspace: one_below(folder, start).to_string(),
+            };
         }
-        // What is left of its path can still be inside a repository.
-        let around = Path::new(folder)
-            .ancestors()
-            .skip(1)
-            .filter(|_| allowed)
-            .find(|parent| parent.is_dir())
-            .map(|parent| self.real_path(&parent.to_string_lossy()))
-            .filter(|parent| !self.must_not_touch(parent))
-            .and_then(|parent| self.repository(&parent));
-        Found::Likely(match around {
+        Found::Likely(match around() {
             Some((repository, linked)) => own(&repository, linked.as_deref()),
             None => own(folder, None),
         })
@@ -846,18 +872,34 @@ fn is_absolute(folder: &str) -> bool {
 }
 
 /// `<conversation>` of `…/antigravity-cli/worktrees/<conversation>/<name>`, where
-/// the Antigravity CLI lets a subagent work. They are deleted soon after.
-fn antigravity_parent(folder: &str) -> Option<&str> {
-    let (_, below) = folder.split_once("/antigravity-cli/worktrees/")?;
-    let (conversation, name) = below.split_once('/')?;
-    (!conversation.is_empty() && !name.is_empty()).then_some(conversation)
+/// the Antigravity CLI lets a subagent work, and where the name starts. They are
+/// deleted soon after.
+fn antigravity_parent(folder: &str) -> Option<(&str, usize)> {
+    named_below(folder, "/antigravity-cli/worktrees/")
 }
 
-/// `<repository>` of `…/orca/workspaces/<repository>/<name>`.
-fn orca_repository(folder: &str) -> Option<&str> {
-    let (_, below) = folder.split_once("/orca/workspaces/")?;
-    let (repository, name) = below.split_once('/')?;
-    (!repository.is_empty() && !name.is_empty()).then_some(repository)
+/// `<repository>` of `…/orca/workspaces/<repository>/<name>`, and where the name
+/// starts.
+fn orca_repository(folder: &str) -> Option<(&str, usize)> {
+    named_below(folder, "/orca/workspaces/")
+}
+
+fn named_below<'a>(folder: &'a str, place: &str) -> Option<(&'a str, usize)> {
+    let (_, below) = folder.split_once(place)?;
+    let (of, name) = below.split_once('/')?;
+    (!of.is_empty() && !name.is_empty()).then(|| (of, folder.len() - name.len()))
+}
+
+/// The folder whose name begins at `start`.
+fn one_below(folder: &str, start: usize) -> &str {
+    let name = folder[start..].split('/').next().unwrap_or_default();
+    &folder[..start + name.len()]
+}
+
+fn is_within(folder: &str, parent: &str) -> bool {
+    folder
+        .strip_prefix(parent)
+        .is_some_and(|below| below.is_empty() || below.starts_with('/'))
 }
 
 fn real_path(folder: &str) -> String {
@@ -1030,6 +1072,81 @@ mod tests {
         assert_eq!(place(folders, &other, "codex"), project(&other));
     }
 
+    /// Sessions in several folders of a worktree are one row, also where some of
+    /// the folders, or all of it, are gone.
+    #[test]
+    fn a_folder_in_a_worktree_is_in_the_top_folder_of_it() {
+        let disk = Disk::new();
+        let app = disk.repository("code/app");
+        let in_it = |place: &str| (Place::Project(app.clone()), Some(disk.path(place)));
+        let mut folders = disk.folders();
+        folders.conversations = HashMap::from([("main".to_string(), app.clone())]);
+        for there in ["code/app/.claude/worktrees/x", "code/app-worktrees/fix/x"] {
+            disk.worktree("code/app", there);
+            for below in ["", "/gone", "/gone/deep"] {
+                let folder = disk.path(&format!("{there}{below}"));
+                assert_eq!(
+                    place(&mut folders, &folder, "codex"),
+                    in_it(there),
+                    "{below}"
+                );
+            }
+        }
+        for gone in [
+            "code/app/.claude/worktrees/gone",
+            "code/app/.claude/worktrees/x/.claude/worktrees/gone",
+            ".gemini/antigravity-cli/worktrees/main/gone",
+            "orca/workspaces/app/gone",
+        ] {
+            for below in ["", "/src"] {
+                let folder = disk.path(&format!("{gone}{below}"));
+                assert_eq!(
+                    place(&mut folders, &folder, "codex"),
+                    in_it(gone),
+                    "{folder}"
+                );
+            }
+        }
+        // The name of a worktree beside the repository can have a `/`.
+        for gone in ["code/app-worktrees/feat/a", "code/app-worktrees/feat/b"] {
+            assert_eq!(place(&mut folders, &disk.path(gone), "codex"), in_it(gone));
+        }
+    }
+
+    /// A worktree in a worktree stays one of its own when its files outlive its
+    /// `.git`, and a folder of it is enough to remember it.
+    #[test]
+    fn what_is_left_of_a_worktree_is_not_the_worktree_around_it() {
+        let disk = Disk::new();
+        let app = disk.repository("code/app");
+        let outer = disk.worktree("code/app", "wt/outer");
+        let inner = disk.worktree("code/app", "wt/outer/inner");
+        let inside = disk.folder("wt/outer/inner/src");
+        let mut folders = disk.folders();
+        assert_eq!(
+            place(&mut folders, &inside, "codex"),
+            (Place::Project(app.clone()), Some(inner.clone()))
+        );
+        folders.remember();
+        fs::remove_file(disk.home.join("wt/outer/inner/.git")).unwrap();
+        for files_left in [true, true, false] {
+            if !files_left {
+                fs::remove_dir_all(disk.home.join("wt/outer/inner")).unwrap();
+            }
+            let mut folders = disk.folders();
+            for folder in [&inner, &inside] {
+                let found = place(&mut folders, folder, "codex");
+                assert_eq!(
+                    found,
+                    (Place::Project(app.clone()), Some(inner.clone())),
+                    "{folder}"
+                );
+            }
+            assert_eq!(place(&mut folders, &outer, "codex"), worktree(&app, &outer));
+            folders.remember();
+        }
+    }
+
     #[test]
     fn a_bare_repository_has_worktrees_and_a_submodule_is_a_project() {
         let disk = Disk::new();
@@ -1101,7 +1218,7 @@ mod tests {
             &inside,
             &Belongs {
                 project: app.clone(),
-                worktree: Some(inside.clone()),
+                worktree: Some(linked.clone()),
             },
         );
         disk.worktree("work/other", "work/wt/fix");
@@ -1438,7 +1555,10 @@ mod tests {
             ]
         );
         assert!(split.iter().all(|row| row.worktrees == 0));
-        assert_eq!(split[1].key, format!("{app}:{linked}"));
+        let named = [Place::Named("none".into()), Place::None, Place::Temporary];
+        let keys: HashSet<_> = named.map(|place| place.describe("").1).into();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(split[1].key, format!("{app}\n{linked}"));
 
         let entries = group(recorded, &mut disk.folders(), false);
         assert_eq!(entries.len(), 2);
