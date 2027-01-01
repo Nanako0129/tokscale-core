@@ -7778,13 +7778,18 @@ fn pricing_multiplier(message: &UnifiedMessage) -> f64 {
 /// Whether the record adds up several requests. The long-prompt tiers go by the
 /// prompt of one request, which such a record does not tell.
 ///
-/// Zed stores a thread's total, Goose, Hermes and Mux a session's. Reasonix and
-/// Droid rows say how many requests they stand for. One case is not recognized:
-/// a Droid session without a transcript is one record with a count of 1.
+/// Zed stores a thread's total; Goose, Hermes, Mux and the Copilot desktop app a
+/// session's. Reasonix and Droid rows say how many requests they stand for. One
+/// case is not recognized: a Droid session without a transcript is one record
+/// with a count of 1.
 fn sums_requests(message: &UnifiedMessage) -> bool {
     match message.client.as_str() {
         "zed" | "goose" | "hermes" | "mux" => true,
         "reasonix" | "droid" => message.message_count > 1,
+        "copilot" => message
+            .dedup_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("copilot-desktop:")),
         _ => false,
     }
 }
@@ -16136,6 +16141,8 @@ mod tests {
             let mut row = pricing::ModelPricing {
                 input_cost_per_token: Some(1e-6),
                 output_cost_per_token: Some(2e-6),
+                cache_read_input_token_cost: Some(1e-7),
+                cache_creation_input_token_cost: Some(1.25e-6),
                 ..Default::default()
             };
             above(&mut row);
@@ -16172,11 +16179,18 @@ mod tests {
                 TokenBreakdown {
                     input: 300_000,
                     output: 1_000,
+                    cache_read: 300_000,
+                    cache_write: 300_000,
+                    reasoning: 1_000,
                     ..Default::default()
                 },
                 0.0,
             );
             message.message_count = requests;
+            if client == "copilot-desktop" {
+                message.client = "copilot".to_string();
+                message.dedup_key = Some("copilot-desktop:s1".to_string());
+            }
             let mut streamed = message.clone();
             apply_pricing_if_available(&mut message, Some(&service));
             ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
@@ -16184,13 +16198,14 @@ mod tests {
             assert_eq!(message.cost_source, streamed.cost_source);
             message.cost
         };
-        let base = 300_000.0 * 1e-6 + 1_000.0 * 2e-6;
+        let base = 300_000.0 * (1e-6 + 1e-7 + 1.25e-6) + 2_000.0 * 2e-6;
         for (model, _) in &models {
             for (client, requests) in [
                 ("zed", 1),
                 ("goose", 1),
                 ("hermes", 40),
                 ("mux", 1),
+                ("copilot-desktop", 1),
                 ("reasonix", 2),
                 ("droid", 2),
             ] {
@@ -16198,10 +16213,15 @@ mod tests {
                 assert!((cost - base).abs() < 1e-9, "{client} {model}: {cost}");
             }
             // One request of that size does reach the tier.
-            for (client, requests) in [("claude", 1), ("claude", 2), ("reasonix", 1), ("droid", 1)]
-            {
+            for (client, requests) in [
+                ("claude", 1),
+                ("claude", 2),
+                ("copilot", 1),
+                ("reasonix", 1),
+                ("droid", 1),
+            ] {
                 let cost = cost(client, model, requests);
-                assert!(cost > base * 1.5, "{client} {model}: {cost}");
+                assert!(cost > base * 1.3, "{client} {model}: {cost}");
             }
         }
     }
