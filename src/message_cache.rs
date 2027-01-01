@@ -2255,7 +2255,8 @@ pub(crate) struct SourceMessageCache {
     /// Set by [`Self::load_for_sources`]: the only shards it read. A lookup
     /// outside them would miss silently, so debug builds assert on it.
     bounded_shards: Option<HashSet<CacheShardKey>>,
-    /// Set by [`Self::open_to_write_held`]: its save writes every held entry.
+    /// Set by [`Self::open_to_write_held`] and [`Self::write_held_too`]: its
+    /// save writes every held entry.
     writes_held: bool,
     /// Dirty keys of a bounded cache that were not plain appends, so their
     /// shard is written by this save.
@@ -2330,6 +2331,11 @@ impl SourceMessageCache {
 
     pub(crate) fn open_from_root(cache_root: Option<&Path>) -> Self {
         Self::open_with_root(cache_root.map(Path::to_path_buf), true)
+    }
+
+    /// Makes the save of this cache write every held entry of its folder.
+    pub(crate) fn write_held_too(&mut self) {
+        self.writes_held = true;
     }
 
     /// A cache with nothing of its own, to write what [`PENDING`] owes `root`.
@@ -3055,8 +3061,8 @@ impl SourceMessageCache {
 
     /// A tick's cache (one from [`Self::load_for_sources`]) holds plain
     /// appends back in [`PENDING`]. Held entries are written along with a shard
-    /// that is written anyway, or all by [`Self::open_to_write_held`]'s save
-    /// and, if that or a tick's own write failed, by the next full refresh.
+    /// that is written anyway, or all by a cache with `writes_held` and, if
+    /// that or a tick's own write failed, by the next full refresh.
     fn save_if_dirty_with_limit(&mut self, max_shard_bytes: u64) {
         let tick = self.bounded_shards.is_some();
         if !self.dirty && tick {
