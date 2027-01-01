@@ -252,16 +252,15 @@ fn remote_fingerprint_golden() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    // `RESOLVER_CONTRACT_VERSION` 6 -> 7 (Orca Antigravity CLI sessions,
-    // syrtis #627) moved all three. macOS measured on Apple hardware; Linux
-    // confirmed by CI's ubuntu-latest leg; Windows measured on CI's
-    // windows-latest leg (run 49279423060, job 151618055680).
+    // `RESOLVER_CONTRACT_VERSION` 7 -> 8 (Grok Build 2.x sessions, syrtis
+    // #704) moved all three. macOS measured on Apple hardware, Linux on x86_64,
+    // Windows on CI's windows-latest leg.
     #[cfg(target_os = "macos")]
-    let expected = "58675b74fa7e222820d7c9174227c521aaef896642b38a43c085931442643e88";
+    let expected = "fa84321712271378aa5562c96bcb5b94326619db0eb1efed2e57ab909fa92725";
     #[cfg(target_os = "linux")]
-    let expected = "a31c4f411e3c9af0ee90c8d59e955d6eb8d21331af514090bc6764d5d1741b14";
+    let expected = "79af1dd1a59aecc280763c71542d5b9ca0644267e5de2240fb10333d0f327705";
     #[cfg(target_os = "windows")]
-    let expected = "84411fc85eb75c6861e165df1948195d3463f718ddc59758c08ef0327b7531c6";
+    let expected = "504425bb443ef175196843be501da988f8294ab8ee5b8e5712c3cb2d41df8a33";
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = actual.as_str();
     assert_eq!(
@@ -1372,4 +1371,63 @@ fn public_bundle_schema_remains_allowlisted() {
             assert_eq!(keys(record), expected, "{page}");
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_unreadable_source_does_not_stop_the_report_or_shorten_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    write_codex_fixture(&home);
+    let path = home.join(".codex/sessions/remote.jsonl");
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &roots.path().join("source-cache"),
+        ScannerSettings::default(),
+    );
+    let pricing = RemotePricingSnapshot::from_cache_root(roots.path().join("missing"));
+    let report = || aggregate_remote_usage_from_source_v1(&context, &query(), &pricing);
+    let before = report().unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o0);
+    let during = report();
+    set_mode(0o644);
+    assert_eq!(format!("{:?}", during.unwrap()), format!("{before:?}"));
+}
+
+/// The owner of a source context can clear its cache folder (an agent that is
+/// uninstalled inside an app). The app's save at exit must not write usage
+/// there again.
+#[test]
+#[serial]
+fn held_sources_are_not_saved_in_the_cache_folder_of_a_source_context() {
+    let roots = TempDir::new().unwrap();
+    let home = roots.path().join("home");
+    write_codex_fixture(&home);
+    let cache = roots.path().join("source-cache");
+    let (context, _) = context(
+        &home,
+        &roots.path().join("config"),
+        &roots.path().join("data"),
+        &cache,
+        ScannerSettings::default(),
+    );
+    let pricing = RemotePricingSnapshot::from_cache_root(roots.path().join("missing"));
+    tokscale_core::hold_unchanged_sources(true);
+    for _ in 0..2 {
+        aggregate_remote_usage_from_source_v1(&context, &query(), &pricing).unwrap();
+    }
+    let before = fs::read_dir(&cache).unwrap().count();
+    assert!(before > 0, "control: the scan used this folder");
+    tokscale_core::save_held_sources();
+    let after = fs::read_dir(&cache).unwrap().count();
+    tokscale_core::hold_unchanged_sources(false);
+    assert_eq!(after, before);
 }

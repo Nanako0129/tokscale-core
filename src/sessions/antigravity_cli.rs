@@ -47,6 +47,7 @@
 use super::utils::open_readonly_sqlite;
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::message_cache::{FingerprintStatus, SourceFingerprint};
+use crate::source_health::NoteSqlite;
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -55,21 +56,100 @@ use std::sync::{Mutex, OnceLock};
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file(path, "antigravity-cli")
+    parse_antigravity_db_file(path, CLI_CLIENT)
 }
 
 /// Parse an Antigravity IDE extension conversation database
 /// (`~/.gemini/antigravity/conversations/<uuid>.db`): the same `gen_metadata`
 /// format as the CLI, attributed to `antigravity-extension`.
 pub fn parse_antigravity_extension_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file(path, "antigravity-extension")
+    parse_antigravity_db_file(path, EXTENSION_CLIENT)
 }
 
 /// Maximum number of parsed conversation databases kept in memory at once.
-/// Large enough to keep several thousand finished conversations resident
-/// without reopening WAL files, while bounding RSS over long uptimes or
+/// It has to be more than there are: a scan reads all of them in turn, so one
+/// too many evicts each before its next use, and every scan parses them all
+/// again (about 20 s for 3,900). It only bounds memory over long uptimes or
 /// temporary-directory churn.
-const MAX_PARSED_DB_MEMO_ENTRIES: usize = 4096;
+const MAX_PARSED_DB_MEMO_ENTRIES: usize = 65_536;
+
+/// A memo entry as `held_file` saves it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedDb {
+    path: PathBuf,
+    extension: bool,
+    fingerprint: SourceFingerprint,
+    messages: Vec<UnifiedMessage>,
+}
+
+/// An entry for the file at `path`, with no messages.
+#[cfg(all(test, any(target_os = "macos", windows)))]
+pub(crate) fn saved_db_for_test(path: &Path) -> SavedDb {
+    let Some(FingerprintStatus::Changed(fingerprint)) =
+        SourceFingerprint::check_sqlite_path(path, None)
+    else {
+        panic!("no fingerprint of {path:?}");
+    };
+    SavedDb {
+        path: path.to_path_buf(),
+        extension: false,
+        fingerprint,
+        messages: Vec::new(),
+    }
+}
+
+/// The memo's entries, for the next process.
+pub(crate) fn parsed_dbs() -> Vec<SavedDb> {
+    let Ok(memo) = parsed_db_memo().lock() else {
+        return Vec::new();
+    };
+    let entries = memo.entries.iter();
+    entries
+        // serde cannot write a path that is not UTF-8.
+        .filter(|((path, _), _)| path.to_str().is_some())
+        .map(|((path, client), entry)| SavedDb {
+            path: path.clone(),
+            extension: *client == EXTENSION_CLIENT,
+            fingerprint: entry.fingerprint.clone(),
+            messages: entry.messages.clone(),
+        })
+        .collect()
+}
+
+/// Puts what an earlier process saved in the memo, where this one has not
+/// parsed the database itself. Each is still checked against its files; those
+/// without one are dropped here, as nothing would ask for them again.
+pub(crate) fn remember_parsed_dbs(mut saved: Vec<SavedDb>) {
+    saved.retain(|db| db.path.exists());
+    for mut db in saved {
+        // The time zone can be another one now.
+        for message in &mut db.messages {
+            message.date = super::timestamp_to_date(message.timestamp);
+        }
+        let client = if db.extension {
+            EXTENSION_CLIENT
+        } else {
+            CLI_CLIENT
+        };
+        let key = (db.path, client);
+        // For each one again: a scan that a user waits for must not wait for
+        // a background thread to go through them all.
+        let Ok(mut memo) = parsed_db_memo().lock() else {
+            return;
+        };
+        if !memo.entries.contains_key(&key) {
+            memo.insert_with_cap(
+                key,
+                db.fingerprint,
+                db.messages,
+                MAX_PARSED_DB_MEMO_ENTRIES,
+            );
+        }
+    }
+}
+
+const CLI_CLIENT: &str = "antigravity-cli";
+const EXTENSION_CLIENT: &str = "antigravity-extension";
 
 /// Parsed result of one conversation database, kept for as long as the
 /// database and its `-wal` keep the same fingerprint.
@@ -150,52 +230,6 @@ fn parsed_db_memo() -> &'static Mutex<ParsedDbMemo> {
     MEMO.get_or_init(|| Mutex::new(ParsedDbMemo::default()))
 }
 
-/// Opening a cleanly closed WAL-mode database in read-only mode causes SQLite
-/// to create an empty (0-byte) `-wal` file on disk. When `before` observed
-/// `-wal` absent, re-check once after parsing and adopt the refreshed
-/// fingerprint only if the main database is byte-for-byte identical and the
-/// newly present `-wal` is still 0 bytes (no writer frames). Any real DB or
-/// non-empty `-wal` mutation keeps `before` so the next scan reparses.
-fn reconcile_empty_wal_created_on_open(
-    path: &Path,
-    before: SourceFingerprint,
-) -> SourceFingerprint {
-    let wal_was_absent = before
-        .related_files
-        .iter()
-        .any(|related| related.suffix == "-wal" && !related.exists);
-    if !wal_was_absent {
-        return before;
-    }
-    let Some(FingerprintStatus::Changed(after)) =
-        SourceFingerprint::check_sqlite_path(path, Some(&before))
-    else {
-        return before;
-    };
-    let main_db_unchanged = after.size == before.size
-        && after.modified_ns == before.modified_ns
-        && after.sample_hashes == before.sample_hashes
-        && after.content_hash == before.content_hash;
-    let only_empty_wal_appeared = main_db_unchanged
-        && after.related_files.len() == before.related_files.len()
-        && before
-            .related_files
-            .iter()
-            .zip(after.related_files.iter())
-            .all(|(b, a)| {
-                if b.suffix == "-wal" && !b.exists {
-                    a.suffix == "-wal" && a.exists && a.size == 0
-                } else {
-                    a == b
-                }
-            });
-    if only_empty_wal_appeared {
-        after
-    } else {
-        before
-    }
-}
-
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
     let key = (path.to_path_buf(), client);
     let cached = parsed_db_memo()
@@ -216,11 +250,10 @@ fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMe
         Some(FingerprintStatus::Changed(fingerprint)) => {
             match parse_antigravity_db_file_uncached(path, client) {
                 Some(messages) => {
-                    let stored_fp = reconcile_empty_wal_created_on_open(path, fingerprint);
                     if let Ok(mut memo) = parsed_db_memo().lock() {
                         memo.insert_with_cap(
                             key,
-                            stored_fp,
+                            fingerprint,
                             messages.clone(),
                             MAX_PARSED_DB_MEMO_ENTRIES,
                         );
@@ -312,16 +345,22 @@ fn parse_antigravity_db_file_uncached(
 
     let (timestamp, workspace_key, workspace_label) = read_trajectory_meta(&conn, path)?;
 
-    let mut stmt = match conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx") {
+    let mut stmt = match conn
+        .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+        .noted()
+    {
         Ok(stmt) => stmt,
         // Not an Antigravity generation database (table missing or non-SQLite
         // file) — cacheable empty result so we don't reopen it every scan.
         Err(err) if is_permanent_schema_absence(&err) => return Some(Vec::new()),
         Err(_) => return None,
     };
-    let rows = match stmt.query_map([], |row| {
-        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Vec<u8>>(1)?))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .noted()
+    {
         Ok(rows) => rows,
         Err(err) if is_permanent_schema_absence(&err) => return Some(Vec::new()),
         Err(_) => return None,
@@ -331,7 +370,7 @@ fn parse_antigravity_db_file_uncached(
 
     let mut messages = Vec::new();
     let mut seen_response_ids: HashSet<String> = HashSet::new();
-    for row in rows {
+    for row in rows.map(NoteSqlite::noted) {
         let (gen_idx, blob) = match row {
             Ok(pair) => pair,
             Err(err) if is_row_value_error(&err) => continue,
@@ -469,11 +508,14 @@ fn read_trajectory_meta(
     conn: &Connection,
     path: &Path,
 ) -> Option<(i64, Option<String>, Option<String>)> {
-    let blob: Option<Vec<u8>> = match conn.query_row(
-        "SELECT data FROM trajectory_metadata_blob LIMIT 1",
-        [],
-        |row| row.get::<_, Vec<u8>>(0),
-    ) {
+    let blob: Option<Vec<u8>> = match conn
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob LIMIT 1",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .noted()
+    {
         Ok(blob) => Some(blob),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(err) if is_permanent_schema_absence(&err) || is_row_value_error(&err) => None,
@@ -550,18 +592,19 @@ fn read_step_timestamps(conn: &Connection) -> Option<StepTimestamps> {
     let mut timestamps = StepTimestamps::default();
     let mut stmt = match conn
         .prepare("SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL")
+        .noted()
     {
         Ok(stmt) => stmt,
         Err(err) if is_permanent_schema_absence(&err) => return Some(timestamps),
         Err(_) => return None,
     };
-    let rows = match stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) {
+    let rows = match stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).noted() {
         Ok(rows) => rows,
         Err(err) if is_permanent_schema_absence(&err) => return Some(timestamps),
         Err(_) => return None,
     };
 
-    for row in rows {
+    for row in rows.map(NoteSqlite::noted) {
         let metadata = match row {
             Ok(metadata) => metadata,
             Err(err) if is_row_value_error(&err) => continue,
@@ -1054,6 +1097,47 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_database_is_not_reopened_by_the_next_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-saved.db");
+        write_minimal_conversation_db(&path);
+        let first = parse_antigravity_cli_file(&path);
+        let saved = || -> Vec<SavedDb> {
+            // Only this test's: the memo is shared with parallel tests.
+            let mut saved = parsed_dbs();
+            saved.retain(|db| db.path == path);
+            bincode::deserialize(&bincode::serialize(&saved).unwrap()).unwrap()
+        };
+        let forget = || {
+            let mut memo = parsed_db_memo().lock().unwrap();
+            memo.remove(&(path.clone(), CLI_CLIENT));
+        };
+        let mut before = saved();
+        assert_eq!(before.len(), 1);
+        before[0].messages[0].date = "saved in another time zone".to_string();
+        forget();
+        assert!(saved().is_empty(), "control");
+        remember_parsed_dbs(before);
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1);
+
+        // Changed while no process ran.
+        let before = saved();
+        forget();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        remember_parsed_dbs(before);
+        let _ = parse_antigravity_cli_file(&path);
+        assert_eq!(uncached_parses_of(&path), 2, "parsed again");
+    }
+
+    #[test]
     fn wal_only_write_invalidates_the_memo() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("memo-wal.db");
@@ -1151,6 +1235,48 @@ mod tests {
         assert!(memo.fingerprint(&k1).is_some(), "recently used k1 kept");
         assert!(memo.fingerprint(&k2).is_none(), "LRU k2 evicted");
         assert!(memo.fingerprint(&k3).is_some(), "newly inserted k3 kept");
+    }
+
+    /// What `agy` does to every conversation at once: open it, change nothing,
+    /// close it. That deletes the `-wal`, and the next read makes a new one.
+    #[test]
+    fn a_database_another_program_only_opened_and_closed_is_not_parsed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo-reopened.db");
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE gen_metadata (idx integer, data blob, size integer);
+                 CREATE TABLE trajectory_metadata_blob (id text, data blob);",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+                params![build_gen_metadata()],
+            )
+            .unwrap();
+        drop(writer);
+
+        let first = parse_antigravity_cli_file(&path);
+        assert_eq!((first.len(), uncached_parses_of(&path)), (1, 1));
+        let made_by_reading = std::fs::metadata(&wal).unwrap();
+        assert_eq!(made_by_reading.len(), 0);
+
+        let visitor = Connection::open(&path).unwrap();
+        visitor
+            .query_row("SELECT count(*) FROM gen_metadata", [], |_| Ok(()))
+            .unwrap();
+        drop(visitor);
+        assert!(!wal.exists(), "the last writer to close deletes the -wal");
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1, "absent after empty");
+
+        std::fs::write(&wal, b"").unwrap();
+        assert_eq!(parse_antigravity_cli_file(&path), first);
+        assert_eq!(uncached_parses_of(&path), 1, "empty after absent");
     }
 
     #[test]

@@ -30,7 +30,7 @@ struct WarpWorkspaceUsage {
 }
 
 pub fn parse_warp_file(path: &Path) -> Vec<UnifiedMessage> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::source_health::read_to_string(path) {
         Ok(content) => content,
         Err(_) => return Vec::new(),
     };

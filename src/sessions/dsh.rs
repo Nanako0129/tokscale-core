@@ -149,7 +149,7 @@ fn is_candidate_line(line: &str) -> bool {
 /// decode partway keeps the steps read before the failure, since every
 /// completed step is final once written.
 pub fn parse_dsh_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::source_health::open(path) else {
         return Vec::new();
     };
     let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {

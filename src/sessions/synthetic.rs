@@ -5,6 +5,7 @@
 
 use super::utils::open_readonly_sqlite;
 use super::UnifiedMessage;
+use crate::source_health::NoteSqlite;
 use crate::TokenBreakdown;
 use std::path::Path;
 
@@ -121,7 +122,7 @@ pub fn parse_octofriend_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('messages', 'sessions', 'token_usage')",
             [],
             |row| row.get::<_, i64>(0),
-        )
+        ).noted()
         .map(|count| count > 0)
         .unwrap_or(false);
 
@@ -137,7 +138,7 @@ pub fn parse_octofriend_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     // Try 'messages' table first (most likely schema)
     if let Ok(mut stmt) = conn.prepare(
         "SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost, timestamp, session_id, provider FROM messages WHERE input_tokens IS NOT NULL OR output_tokens IS NOT NULL",
-    ) {
+    ).noted() {
         if let Ok(rows) = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
             let model_id: String = row.get::<_, String>(1).unwrap_or_default();
@@ -152,8 +153,8 @@ pub fn parse_octofriend_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             let provider: String = row.get::<_, String>(10).unwrap_or_else(|_| "synthetic".to_string());
 
             Ok((id, model_id, input, output, cache_read, cache_write, reasoning, cost, timestamp, session_id, provider))
-        }) {
-            for row_result in rows.flatten() {
+        }).noted() {
+            for row_result in rows.flat_map(NoteSqlite::noted) {
                 let (id, model_id, input, output, cache_read, cache_write, reasoning, cost, timestamp, session_id, provider) = row_result;
 
                 let total = input + output + cache_read + cache_write + reasoning;
@@ -193,7 +194,7 @@ pub fn parse_octofriend_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     if messages.is_empty() {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, model, input_tokens, output_tokens, timestamp, session_id FROM token_usage WHERE input_tokens > 0 OR output_tokens > 0",
-        ) {
+        ).noted() {
             if let Ok(rows) = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let model_id: String = row.get::<_, String>(1).unwrap_or_default();
@@ -203,8 +204,8 @@ pub fn parse_octofriend_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 let session_id: String = row.get::<_, String>(5).unwrap_or_else(|_| "unknown".to_string());
 
                 Ok((id, model_id, input, output, timestamp, session_id))
-            }) {
-                for row_result in rows.flatten() {
+            }).noted() {
+                for row_result in rows.flat_map(NoteSqlite::noted) {
                     let (id, model_id, input, output, timestamp, session_id) = row_result;
 
                     let ts_ms = if timestamp > 1e12 {

@@ -118,7 +118,7 @@ fn parse_session(client: &str, session: &serde_json::Value) -> Option<UnifiedMes
 
 /// Parse a cache file containing an array of sessions as returned by the API.
 pub fn parse_trae_file(client: &str, path: &std::path::Path) -> Vec<UnifiedMessage> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match crate::source_health::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };

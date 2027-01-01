@@ -263,7 +263,7 @@ fn parse_direct_gemini_token_message(
 }
 
 fn parse_gemini_headless_jsonl(path: &Path, fallback_timestamp: i64) -> GeminiParseResult {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::source_health::open(path) {
         Ok(f) => f,
         Err(_) => {
             return GeminiParseResult {

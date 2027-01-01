@@ -6,8 +6,8 @@
 //! - `$HERMES_HOME/state.db`
 
 use super::UnifiedMessage;
+use crate::source_health::NoteSqlite;
 use crate::{provider_identity, TokenBreakdown};
-use rusqlite::Connection;
 use std::path::Path;
 use tracing::warn;
 
@@ -34,11 +34,11 @@ fn valid_cost(cost: Option<f64>) -> Option<f64> {
 }
 
 pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
-    let conn = match Connection::open_with_flags(
+    let conn = match crate::source_health::open_sqlite(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        Ok(c) => c,
+        Ok(conn) => conn,
         Err(err) => {
             warn!(
                 db_path = %db_path.display(),
@@ -48,6 +48,9 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Vec::new();
         }
     };
+    if !crate::source_health::sqlite_is_readable(&conn) {
+        return Vec::new();
+    }
 
     let query = r#"
         SELECT
@@ -80,7 +83,7 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
           )
     "#;
 
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(s) => s,
         Err(err) => {
             warn!(
@@ -92,22 +95,25 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, f64>(3)?,
-            row.get::<_, Option<i32>>(4)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-            row.get::<_, Option<f64>>(10)?,
-            row.get::<_, Option<f64>>(11)?,
-        ))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, Option<i32>>(4)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                row.get::<_, Option<f64>>(10)?,
+                row.get::<_, Option<f64>>(11)?,
+            ))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(err) => {
             warn!(
@@ -119,7 +125,7 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    rows.filter_map(|row| match row {
+    rows.map(NoteSqlite::noted).filter_map(|row| match row {
         Ok(row) => Some(row),
         Err(err) => {
             warn!(
@@ -198,6 +204,7 @@ pub fn parse_hermes_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 mod tests {
     use super::*;
     use rusqlite::params;
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
     fn create_test_db() -> (TempDir, std::path::PathBuf) {

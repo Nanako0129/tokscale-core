@@ -6,18 +6,23 @@ pub mod clients;
 pub mod fs_atomic;
 #[cfg(test)]
 mod grok_bot_attribution_tests;
+mod held_file;
 mod hot_store;
 mod message_cache;
 pub mod model_alias;
 mod parser;
 pub mod paths;
 pub mod pricing;
+mod projects;
 mod provider_identity;
+#[cfg(all(test, unix))]
+mod read_failure_tests;
 pub mod remote_report;
 pub mod scanner;
 pub mod sessionize;
 pub mod sessions;
 mod source_context;
+mod source_health;
 
 pub use aggregator::*;
 pub use clients::{ClientCounts, ClientDef, ClientId, PathRoot};
@@ -29,6 +34,10 @@ pub use model_alias::{
 };
 pub use parser::*;
 pub use pricing::{RemotePricingDiagnostic, RemotePricingSnapshot};
+pub use projects::{
+    get_projects_report, get_projects_report_with_source_context, ProjectKind, ProjectModelUsage,
+    ProjectReport, ProjectReportEntry, ProjectTokens,
+};
 pub use remote_report::{
     aggregate_remote_usage_v1, RemoteAgentsRecordV1, RemoteGraphRecordV1, RemoteHourlyRecordV1,
     RemoteModelsRecordV1, RemoteUsageBundleV1, RemoteUsageError, RemoteUsageQueryV1,
@@ -44,6 +53,7 @@ pub use source_context::{
     RemoteSourceContextError, RemoteSourceContextV1, RemoteSourceFingerprintV1,
     RemoteSourceScopeTokenV1, ResolvedLocalSourceContext, SourceContextUnavailable,
 };
+pub use source_health::{IncompleteRead, ReadErrorClass, ScanHealth};
 
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -539,6 +549,8 @@ pub fn aggregate_remote_usage_from_source_v1(
             source_error = fold.push(message).err().map(Into::into);
         }
     };
+    // The bundle cannot say that a source was unreadable. It is sent all the
+    // same: one file without permission must not stop a device's reports.
     scan_messages_streaming_with_context(
         context.local(),
         &clients,
@@ -1011,6 +1023,78 @@ fn build_codex_cache_entry(
     ))
 }
 
+/// Adds what discovery could not read to the scan's health. Cached entries
+/// there are kept (see `source_is_deleted`) and return with a later scan.
+fn record_discovery_failures(
+    scan_result: &mut scanner::ScanResult,
+    source_cache: &message_cache::SourceMessageCache,
+) {
+    for failure in std::mem::take(&mut scan_result.read_failures) {
+        source_cache
+            .reads
+            .record(failure.client.as_str(), &failure.path, failure.error);
+    }
+}
+
+/// Whether a parse that met a read error is still the one to use. Droid's
+/// totals come from its settings file, so messages mean that file was read and
+/// only the transcript, which dates them, was not.
+fn keeps_fresh_parse(identity: message_cache::CacheIdentity, messages: &[UnifiedMessage]) -> bool {
+    identity.namespace() == ClientId::Droid.as_str() && !messages.is_empty()
+}
+
+/// The failure to report for a source that has no fingerprint though its file
+/// is still there and the cache can answer for it. A transcript's sidecar can
+/// fail where the transcript itself reads.
+fn unfingerprinted_error(
+    source_cache: &message_cache::SourceMessageCache,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+) -> Option<ReadErrorClass> {
+    let gone = std::fs::metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (!gone && source_cache.fallback(identity, path).is_some()).then_some(ReadErrorClass::Io)
+}
+
+/// The result of parsing a source that missed the cache. A failed read is
+/// recorded and the cached entry stands in; without one, what was read is used.
+/// The flag says whether the result may be written to the cache.
+fn settle_parse(
+    source_cache: &message_cache::SourceMessageCache,
+    date_cache: &mut LocalDateCache<chrono::Local>,
+    identity: message_cache::CacheIdentity,
+    path: &Path,
+    parsed: (Vec<UnifiedMessage>, Option<source_health::ReadErrorClass>),
+) -> (Vec<UnifiedMessage>, bool) {
+    let (messages, Some(error)) = parsed else {
+        return (parsed.0, true);
+    };
+    source_cache.reads.record(identity.namespace(), path, error);
+    let cached = source_cache
+        .fallback(identity, path)
+        .filter(|_| !keeps_fresh_parse(identity, &messages));
+    let Some(cached) = cached else {
+        return (messages, false);
+    };
+    let mut messages = cached.messages.clone();
+    for message in &mut messages {
+        date_cache.refresh_date(message);
+    }
+    (messages, false)
+}
+
+/// The time Codex messages without their own are dated by: the file's, or what
+/// the cache saw last when the file cannot be looked at.
+fn codex_fallback_timestamp(path: &Path, source_cache: &message_cache::SourceMessageCache) -> i64 {
+    sessions::utils::file_modified_timestamp_ms_opt(path)
+        .or_else(|| {
+            let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+            let cached = source_cache.fallback(identity, path)?;
+            i64::try_from(cached.fingerprint.modified_ns / 1_000_000).ok()
+        })
+        .unwrap_or_else(|| sessions::utils::file_modified_timestamp_ms(path))
+}
+
 fn parse_full_codex_raw_source(path: &Path) -> CodexRawCacheOutcome {
     let parsed = sessions::codex::parse_codex_file_incremental(
         path,
@@ -1046,6 +1130,23 @@ fn parse_full_codex_raw_source(path: &Path) -> CodexRawCacheOutcome {
 }
 
 fn load_or_parse_codex_raw_source(
+    path: &Path,
+    source_cache: &message_cache::SourceMessageCache,
+) -> CodexRawCacheOutcome {
+    let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+    let (mut outcome, error) = source_health::watch(|| read_codex_raw_source(path, source_cache));
+    if let Some(error) = error.filter(|_| outcome.cache_entry.is_none()) {
+        source_cache.reads.record(identity.namespace(), path, error);
+        outcome.invalidate_cache = false;
+        if let Some(cached) = source_cache.fallback(identity, path) {
+            outcome.messages = cached.messages.clone();
+            outcome.fallback_timestamp_indices = cached.fallback_timestamp_indices.clone();
+        }
+    }
+    outcome
+}
+
+fn read_codex_raw_source(
     path: &Path,
     source_cache: &message_cache::SourceMessageCache,
 ) -> CodexRawCacheOutcome {
@@ -1182,6 +1283,25 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     scanner_settings: &scanner::ScannerSettings,
     modified_after: Option<u64>,
 ) -> Vec<UnifiedMessage> {
+    parse_all_messages_with_health(
+        home_dir,
+        clients,
+        pricing,
+        use_env_roots,
+        scanner_settings,
+        modified_after,
+    )
+    .0
+}
+
+fn parse_all_messages_with_health(
+    home_dir: &str,
+    clients: &[String],
+    pricing: Option<&pricing::PricingService>,
+    use_env_roots: bool,
+    scanner_settings: &scanner::ScannerSettings,
+    modified_after: Option<u64>,
+) -> (Vec<UnifiedMessage>, ScanHealth) {
     #[derive(Debug)]
     struct CachedParseOutcome {
         messages: Vec<UnifiedMessage>,
@@ -1293,16 +1413,56 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         ) -> Option<message_cache::FingerprintStatus>,
     {
         let cached = source_cache.get(identity, path);
+        // Records a failed read, and serves the cached entry in its place.
+        let stand_in = |error: source_health::ReadErrorClass| -> Option<CachedParseOutcome> {
+            source_cache.reads.record(identity.namespace(), path, error);
+            source_cache
+                .fallback(identity, path)
+                .map(|cached| CachedParseOutcome {
+                    messages: cached_messages(cached, pricing),
+                    cache_entry: None,
+                    invalidate_cache: false,
+                    retained_keys: cached.retained_keys.clone(),
+                })
+        };
         let Some(fingerprint_status) =
             fingerprint_from_path(path, cached.map(|entry| &entry.fingerprint))
         else {
-            let mut messages = parse(path).messages;
+            let (parsed, error) = source_health::watch(|| parse(path));
+            let mut messages = parsed.messages;
+            let mut retained_keys = HashSet::new();
+            if let Some(error) = error {
+                if keeps_fresh_parse(identity, &messages) {
+                    source_cache.reads.record(identity.namespace(), path, error);
+                } else if let Some(outcome) = stand_in(error) {
+                    return outcome;
+                }
+            } else if let Some(error) = (identity.namespace() == ClientId::Claude.as_str())
+                .then(|| unfingerprinted_error(source_cache, identity, path))
+                .flatten()
+            {
+                // Claude alone fingerprints sidecars its parse does not open.
+                // The transcript was read, so it counts, beside what only the
+                // cache still has.
+                source_cache.reads.record(identity.namespace(), path, error);
+                if let HistoryRetention::RetainObserved {
+                    key_is_globally_stable,
+                } = history
+                {
+                    retained_keys = retain_observed_messages(
+                        &mut messages,
+                        source_cache.retainable_history(identity, path),
+                        key_is_globally_stable,
+                        refresh_retained,
+                    );
+                }
+            }
             apply_pricing_to_messages(&mut messages, pricing);
             return CachedParseOutcome {
                 messages,
                 cache_entry: None,
                 invalidate_cache: false,
-                retained_keys: HashSet::new(),
+                retained_keys,
             };
         };
 
@@ -1341,15 +1501,28 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         // `resume` only sees a fingerprint that changed under a cached entry,
         // and whatever it returns goes through the same retention merge and
         // entry rebuild as a full parse.
-        let resumed = match (resume, cached) {
+        let (resumed, resume_error) = source_health::watch(|| match (resume, cached) {
             (Some(resume), Some(entry)) => resume(path, entry, &fingerprint),
             _ => None,
+        });
+        let (parsed, error) = match resumed {
+            Some(parsed) => (parsed, resume_error),
+            None => source_health::watch(|| parse(path)),
         };
+        if let Some(error) = error {
+            if keeps_fresh_parse(identity, &parsed.messages) {
+                source_cache.reads.record(identity.namespace(), path, error);
+            } else if let Some(outcome) = stand_in(error) {
+                return outcome;
+            }
+        }
         let SourceParse {
             mut messages,
             cacheable,
             claude_checkpoint,
-        } = resumed.unwrap_or_else(|| parse(path));
+        } = parsed;
+        // Without an entry to stand in, a partial read is used but never kept.
+        let cacheable = cacheable && error.is_none();
         // A changed fingerprint can mean that a client rewrote a transcript
         // and dropped messages it had already published, not only that new
         // content appeared. Retain only cacheable, keyed messages for the
@@ -1391,7 +1564,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         CachedParseOutcome {
             messages,
             cache_entry,
-            invalidate_cache: !cacheable,
+            invalidate_cache: !cacheable && error.is_none(),
             retained_keys,
         }
     }
@@ -1512,7 +1685,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
             pricing,
             is_headless_path(path, headless_roots),
             &raw.fallback_timestamp_indices,
-            sessions::utils::file_modified_timestamp_ms(path),
+            codex_fallback_timestamp(path, source_cache),
         );
         CachedParseOutcome {
             messages,
@@ -1546,7 +1719,9 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     } else {
         message_cache::SourceMessageCache::load()
     };
+    source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
     source_cache.prune_missing_files();
+    record_discovery_failures(&mut scan_result, &source_cache);
     let mut all_messages: Vec<UnifiedMessage> = Vec::new();
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
@@ -2426,7 +2601,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
         .get(ClientId::Gjc)
         .par_iter()
         .flat_map(|path| {
-            sessions::gjc::parse_gjc_file(path)
+            source_cache
+                .reads
+                .watch(ClientId::Gjc.as_str(), path, || {
+                    sessions::gjc::parse_gjc_file(path)
+                })
+                .0
                 .into_iter()
                 .map(|mut msg| {
                     apply_pricing_if_available(&mut msg, pricing);
@@ -2498,7 +2678,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     // Kilo CLI: SQLite database
     if let Some(db_path) = &scan_result.kilo_db {
-        let kilo_messages: Vec<UnifiedMessage> = sessions::kilo::parse_kilo_sqlite(db_path)
+        let kilo_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Kilo.as_str(), db_path, || {
+                sessions::kilo::parse_kilo_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2510,7 +2695,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     let mut hermes_seen: HashSet<String> = HashSet::new();
     for db_path in scan_result.hermes_db_paths() {
-        let hermes_messages = parse_hermes_sqlite_with_pricing(&db_path, pricing);
+        let hermes_messages = source_cache
+            .reads
+            .watch(ClientId::Hermes.as_str(), &db_path, || {
+                parse_hermes_sqlite_with_pricing(&db_path, pricing)
+            })
+            .0;
         all_messages.extend(
             hermes_messages
                 .into_iter()
@@ -2519,7 +2709,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     }
 
     if let Some(db_path) = &scan_result.goose_db {
-        let goose_messages: Vec<UnifiedMessage> = sessions::goose::parse_goose_sqlite(db_path)
+        let goose_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Goose.as_str(), db_path, || {
+                sessions::goose::parse_goose_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2591,7 +2786,12 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     all_messages.extend(kiro_messages);
 
     if let Some(db_path) = &scan_result.kiro_db {
-        let kiro_db_messages: Vec<UnifiedMessage> = sessions::kiro::parse_kiro_sqlite(db_path)
+        let kiro_db_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Kiro.as_str(), db_path, || {
+                sessions::kiro::parse_kiro_sqlite(db_path)
+            })
+            .0
             .into_iter()
             .map(|mut msg| {
                 apply_pricing_if_available(&mut msg, pricing);
@@ -2602,27 +2802,41 @@ fn parse_all_messages_with_pricing_with_env_strategy(
     }
 
     for source in &scan_result.crush_dbs {
-        let crush_messages: Vec<UnifiedMessage> =
-            sessions::crush::parse_crush_sqlite(&source.db_path)
-                .into_iter()
-                .map(|mut msg| {
-                    msg.set_workspace(source.workspace_key.clone(), source.workspace_label.clone());
-                    apply_pricing_if_available(&mut msg, pricing);
-                    msg
-                })
-                .collect();
+        let crush_messages: Vec<UnifiedMessage> = source_cache
+            .reads
+            .watch(ClientId::Crush.as_str(), &source.db_path, || {
+                sessions::crush::parse_crush_sqlite(&source.db_path)
+            })
+            .0
+            .into_iter()
+            .map(|mut msg| {
+                msg.set_workspace(source.workspace_key.clone(), source.workspace_label.clone());
+                apply_pricing_if_available(&mut msg, pricing);
+                msg
+            })
+            .collect();
         all_messages.extend(crush_messages);
     }
 
-    for_each_antigravity_family_message(&scan_result, pricing, |_, message| {
-        all_messages.push(message)
-    });
+    for_each_antigravity_family_message(
+        &scan_result,
+        &source_cache.reads,
+        pricing,
+        |_, message| all_messages.push(message),
+    );
 
     // Trae API dump uses exact dollar_float totals, so pricing lookup is not needed.
     let trae_messages: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Trae)
         .par_iter()
-        .flat_map(|path| sessions::trae::parse_trae_file("trae", path))
+        .flat_map(|path| {
+            source_cache
+                .reads
+                .watch(ClientId::Trae.as_str(), path, || {
+                    sessions::trae::parse_trae_file("trae", path)
+                })
+                .0
+        })
         .collect();
     let deduped_trae_messages = dedupe_latest_trae_messages(trae_messages);
     all_messages.extend(deduped_trae_messages);
@@ -2664,7 +2878,7 @@ fn parse_all_messages_with_pricing_with_env_strategy(
 
     source_cache.save_if_dirty();
 
-    all_messages
+    (all_messages, source_cache.reads.health())
 }
 
 fn dedupe_latest_trae_messages(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
@@ -3119,6 +3333,7 @@ impl AntigravityFamilyGate {
 /// scanned from, to `visit`, before any client or date filter.
 fn for_each_antigravity_family_message(
     scan_result: &scanner::ScanResult,
+    reads: &source_health::ReadLog,
     pricing: Option<&pricing::PricingService>,
     mut visit: impl FnMut(ClientId, UnifiedMessage),
 ) {
@@ -3155,7 +3370,7 @@ fn for_each_antigravity_family_message(
             .map(|path| {
                 // Pricing does not depend on the gate, so it stays parallel;
                 // only the gate runs in order.
-                let mut messages = parse(path);
+                let (mut messages, _) = reads.watch(client.as_str(), path, || parse(path));
                 for message in &mut messages {
                     apply_pricing_if_available(message, pricing);
                 }
@@ -4317,20 +4532,37 @@ fn claude_stage_a(
     }
     // Only a fingerprint that changed under a cached entry can be a grown
     // transcript; an unchanged one with no messages has nothing to continue.
-    let resumed = match (changed, &fingerprint, cached) {
+    let (resumed, resume_error) = source_health::watch(|| match (changed, &fingerprint, cached) {
         (true, Some(fingerprint), Some(entry)) => {
             resume_claude_source(path, entry, fingerprint, claude_home, source_cache)
         }
         _ => None,
-    };
-    let parsed = resumed.unwrap_or_else(|| {
-        sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
     });
+    let (parsed, error) = match resumed {
+        Some(parsed) => (parsed, resume_error),
+        None => source_health::watch(|| {
+            sessions::claudecode::parse_claude_file_with_checkpoint(path, Some(claude_home))
+        }),
+    };
+    if let Some(error) = error {
+        source_cache.reads.record(identity.namespace(), path, error);
+        // Stage B replays the entry exactly as for an unchanged transcript.
+        if source_cache.fallback(identity, path).is_some() {
+            return ClaudeStageA::Hit;
+        }
+    }
+    // No fingerprint and no failed parse: a sidecar could not be read. The
+    // transcript was, so stage B counts it and keeps the retained turns.
+    if error.is_none() && fingerprint.is_none() {
+        if let Some(error) = unfingerprinted_error(source_cache, identity, path) {
+            source_cache.reads.record(identity.namespace(), path, error);
+        }
+    }
     ClaudeStageA::Miss {
         messages: parsed.messages,
         fingerprint,
         checkpoint: parsed.checkpoint.map(Box::new),
-        cacheable: !parsed.read_failed,
+        cacheable: !parsed.read_failed && error.is_none(),
     }
 }
 
@@ -4338,10 +4570,20 @@ fn claude_stage_a(
 /// between full scans (reports, graphs, window usage), so that a scan reads
 /// and parses only the sources that changed. For a process that scans again
 /// and again; costs about 100 bytes per message. Off by default; turning it
-/// off drops what is held. Only macOS can tell that a file is unchanged
-/// without reading it, so elsewhere this holds nothing.
+/// off drops what is held. It takes a file system that says whether a file
+/// changed without reading it: local APFS on macOS, local NTFS on Windows.
+/// Elsewhere this holds nothing. Full scans then hold appends back like a
+/// live-tail tick: call [`flush_pending_cache_writes`] before the process exits.
 pub fn hold_unchanged_sources(on: bool) {
     hot_store::set_enabled(on);
+}
+
+/// Saves what [`hold_unchanged_sources`] keeps, so that the first scan of the
+/// next process is short too. Call it before the process exits, after
+/// [`flush_pending_cache_writes`]. Without it the next first scan is slow, not
+/// wrong.
+pub fn save_held_sources() {
+    hot_store::save();
 }
 
 /// The held copy of each Claude source, where it is still current.
@@ -4367,36 +4609,36 @@ impl HeldClaude {
     }
 }
 
-/// A cache with only the shards of the sources that are not held, or `None`
-/// when nothing is held yet, a source was deleted, or those shards are a large
-/// part of the namespace. The namespace load used then also prunes entries of
-/// deleted sources, and frees each one once its lane is done.
+/// A cache with only the shards of the sources that are not held, of those gone,
+/// and the ones written since the last scan. `None` when there was no scan yet
+/// or that is a large part of the namespace; the namespace load used then frees
+/// each entry once its lane is done. Either way the entries of deleted sources
+/// are pruned from what is loaded.
 fn cache_beside_held(
-    context: Option<&ResolvedLocalSourceContext>,
+    cache_root: Option<&Path>,
     identity: message_cache::CacheIdentity,
     paths: &[PathBuf],
-    hot_store::Lookup { held, gone }: &hot_store::Lookup,
+    lookup: &hot_store::Lookup,
+    scan_roots: &[PathBuf],
 ) -> Option<message_cache::SourceMessageCache> {
-    let missing: Vec<(message_cache::CacheIdentity, &Path)> = paths
+    let sources: Vec<(message_cache::CacheIdentity, &Path)> = paths
         .iter()
-        .zip(held)
+        .zip(&lookup.held)
         .filter(|(_, held)| held.is_none())
-        .map(|(path, _)| (identity, path.as_path()))
+        .map(|(path, _)| path)
+        .chain(&lookup.gone)
+        .map(|path| (identity, path.as_path()))
         .collect();
+    let mut shards = message_cache::shards_of(&sources);
+    shards.extend(lookup.changed.clone()?);
     const MOST_SHARDS: usize = 64; // of 256
-    if missing.len() == paths.len()
-        || !gone.is_empty()
-        || message_cache::distinct_shards(&missing) > MOST_SHARDS
-    {
+    if shards.len() > MOST_SHARDS {
         return None;
     }
-    Some(match context {
-        Some(context) => message_cache::SourceMessageCache::load_for_sources_from_root(
-            context.source_cache_dir(),
-            &missing,
-        ),
-        None => message_cache::SourceMessageCache::load_for_sources(&missing),
-    })
+    let mut cache = message_cache::SourceMessageCache::load_shards_from_root(cache_root, shards);
+    cache.set_scan_roots(scan_roots.to_vec());
+    cache.prune_missing_files_of(identity);
+    Some(cache)
 }
 
 /// Stage B for a held source: what the lane's cache-hit arm does to the
@@ -4481,6 +4723,27 @@ enum CodexStageA {
 /// arm still clones the cached prefix (`cached.messages.clone()`) — accepted,
 /// bounded by `PARSE_BATCH_SIZE` and the RSS ceiling, same as upstream.
 fn codex_stage_a(path: &Path, source_cache: &message_cache::SourceMessageCache) -> CodexStageA {
+    let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+    let (outcome, error) = source_health::watch(|| read_codex_stage_a(path, source_cache));
+    match outcome {
+        CodexStageA::Parsed(mut raw) if error.is_some() && raw.cache_entry.is_none() => {
+            if let Some(error) = error {
+                source_cache.reads.record(identity.namespace(), path, error);
+            }
+            if source_cache.fallback(identity, path).is_some() {
+                return CodexStageA::Hit;
+            }
+            raw.invalidate_cache = false;
+            CodexStageA::Parsed(raw)
+        }
+        outcome => outcome,
+    }
+}
+
+fn read_codex_stage_a(
+    path: &Path,
+    source_cache: &message_cache::SourceMessageCache,
+) -> CodexStageA {
     let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
     let Some(cached) = source_cache.get(identity, path) else {
         return CodexStageA::Parsed(Box::new(parse_full_codex_raw_source(path)));
@@ -4817,6 +5080,7 @@ impl<'a> ScanPricingCache<'a> {
                     &entry,
                     &message.tokens,
                     Some(message.timestamp),
+                    sums_requests(message),
                 );
                 apply_cost_estimate(message, estimate);
                 return;
@@ -4830,6 +5094,7 @@ impl<'a> ScanPricingCache<'a> {
             entry,
             &message.tokens,
             Some(message.timestamp),
+            sums_requests(message),
         );
         apply_cost_estimate(message, estimate);
     }
@@ -4929,7 +5194,7 @@ fn scan_messages_streaming_with_context<F, S>(
     modified_after: Option<u64>,
     filter: &F,
     sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
+) -> Result<ScanHealth, SourceContextUnavailable>
 where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
@@ -4953,7 +5218,7 @@ fn scan_messages_streaming_with_context_and_policy<F, S>(
     policy: StreamingScanPolicy<'_>,
     filter: &F,
     sink: &mut S,
-) -> Result<(), SourceContextUnavailable>
+) -> Result<ScanHealth, SourceContextUnavailable>
 where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
@@ -4981,7 +5246,8 @@ fn scan_messages_streaming<F, S>(
     scanner_settings: &scanner::ScannerSettings,
     filter: &F,
     sink: &mut S,
-) where
+) -> ScanHealth
+where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
 {
@@ -4994,7 +5260,7 @@ fn scan_messages_streaming<F, S>(
         StreamingScanPolicy::full(),
         filter,
         sink,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5007,7 +5273,8 @@ fn scan_messages_streaming_with_policy<F, S>(
     policy: StreamingScanPolicy<'_>,
     filter: &F,
     sink: &mut S,
-) where
+) -> ScanHealth
+where
     F: Fn(&UnifiedMessage) -> bool,
     S: FnMut(&UnifiedMessage),
 {
@@ -5124,16 +5391,13 @@ fn run_simple_lane(
         }
     }
     // Par-parse all cache-miss files, then sequential writeback + emit.
-    let parsed_misses: Vec<(
-        &PathBuf,
-        Option<message_cache::SourceFingerprint>,
-        Vec<UnifiedMessage>,
-    )> = miss_paths
+    let parsed_misses: Vec<_> = miss_paths
         .par_iter()
-        .map(|(path, fp)| (*path, fp.clone(), parse_fn(path)))
+        .map(|(path, fp)| (*path, fp.clone(), source_health::watch(|| parse_fn(path))))
         .collect();
-    for (path, fp, msgs) in parsed_misses {
-        if !msgs.is_empty() {
+    for (path, fp, parsed) in parsed_misses {
+        let (msgs, store) = settle_parse(source_cache, date_cache, identity, path, parsed);
+        if store && !msgs.is_empty() {
             if let Some(fp) = fp {
                 let entry = message_cache::CachedSourceEntry::new(
                     identity,
@@ -5203,7 +5467,7 @@ fn scan_messages_streaming_inner(
     policy: StreamingScanPolicy<'_>,
     filter: &dyn Fn(&UnifiedMessage) -> bool,
     sink: &mut dyn FnMut(&UnifiedMessage),
-) -> Result<(), SourceContextUnavailable> {
+) -> Result<ScanHealth, SourceContextUnavailable> {
     #[cfg(test)]
     record_local_scan_walk();
     let scan_result = if let Some(context) = context {
@@ -5242,7 +5506,7 @@ fn scan_messages_streaming_from_scan_result(
     policy: StreamingScanPolicy<'_>,
     filter: &dyn Fn(&UnifiedMessage) -> bool,
     sink: &mut dyn FnMut(&UnifiedMessage),
-) -> Result<(), SourceContextUnavailable> {
+) -> Result<ScanHealth, SourceContextUnavailable> {
     if let Some(threshold_ms) = modified_after {
         prune_scan_result_by_mtime(&mut scan_result, threshold_ms);
     }
@@ -5277,6 +5541,12 @@ fn scan_messages_streaming_from_scan_result(
     } else {
         message_cache::SourceMessageCache::open()
     };
+    if context.is_some_and(ResolvedLocalSourceContext::cache_folder_can_go) {
+        source_cache.write_held_too();
+    }
+
+    source_cache.set_scan_roots(std::mem::take(&mut scan_result.scan_roots));
+    record_discovery_failures(&mut scan_result, &source_cache);
 
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|c| c == "synthetic");
@@ -5308,12 +5578,24 @@ fn scan_messages_streaming_from_scan_result(
     let mut opencode_identity_groups: Vec<_> = scan_result
         .get(ClientId::OpenCode)
         .par_iter()
-        .filter_map(|path| sessions::opencode::parse_opencode_file(path))
+        .filter_map(|path| {
+            source_cache
+                .reads
+                .watch(ClientId::OpenCode.as_str(), path, || {
+                    sessions::opencode::parse_opencode_file(path)
+                })
+                .0
+        })
         .map(|message| opencode_identity_group(&message))
         .collect();
     let mut opencode_sqlite_messages: Vec<UnifiedMessage> = Vec::new();
     for db_path in &scan_result.opencode_dbs {
-        let rows = parse_opencode_sqlite_for_streaming(db_path);
+        let rows = source_cache
+            .reads
+            .watch(ClientId::OpenCode.as_str(), db_path, || {
+                parse_opencode_sqlite_for_streaming(db_path)
+            })
+            .0;
         opencode_identity_groups.extend(rows.iter().map(opencode_identity_group));
         opencode_sqlite_messages.extend(rows);
     }
@@ -5339,7 +5621,13 @@ fn scan_messages_streaming_from_scan_result(
     let selection_ignores_filter =
         context.is_some_and(ResolvedLocalSourceContext::selection_ignores_report_filter);
     for path in scan_result.get(ClientId::OpenCode) {
-        if let Some(mut message) = sessions::opencode::parse_opencode_file(path) {
+        let parsed = source_cache
+            .reads
+            .watch(ClientId::OpenCode.as_str(), path, || {
+                sessions::opencode::parse_opencode_file(path)
+            })
+            .0;
+        if let Some(mut message) = parsed {
             pricing_cache.apply_pricing_if_available(&mut message);
             let will_emit = passes_client(&message)
                 && policy.keeps_timestamp(message.timestamp)
@@ -5383,30 +5671,43 @@ fn scan_messages_streaming_from_scan_result(
     // A `modified_after` scan already reads only the shards it needs.
     let hold = hot_store::is_enabled() && modified_after.is_none();
     let cache_root = message_cache::resolved_cache_root(context);
+    if let Some(root) = cache_root.as_ref().filter(|_| hold) {
+        hot_store::read_saved(root);
+    }
     let claude_held_lane = hot_store::Lane {
         client: "claude",
         home: home_dir.to_path_buf(),
         cache_root: cache_root.clone(),
     };
-    let claude_shards =
-        hold.then(|| message_cache::ShardStamps::read(cache_root.as_deref(), claude_identity));
+    let shard_stamps = |identity| {
+        let root = cache_root.as_deref().filter(|_| hold);
+        message_cache::ShardStamps::read(root, identity)
+    };
+    let scan_roots = source_cache.scan_roots().to_vec();
+    let is_deleted = |path: &Path| message_cache::source_is_deleted(path, &scan_roots);
+    let claude_shards = shard_stamps(claude_identity);
     let holdable = HeldClaude::new(home_dir);
     // A scan for other clients has no paths here, which says nothing about them.
     let claude_held = if hold && !claude_paths.is_empty() {
         hot_store::lookup(
             &claude_held_lane,
             claude_paths,
-            claude_shards.as_ref(),
+            &claude_shards,
+            true,
             &|path| holdable.may_hold(path),
+            &is_deleted,
         )
     } else {
         hot_store::Lookup {
             held: vec![None; claude_paths.len()],
-            gone: Vec::new(),
+            ..Default::default()
         }
     };
     let mut claude_cache = hold
-        .then(|| cache_beside_held(context, claude_identity, claude_paths, &claude_held))
+        .then(|| {
+            let root = cache_root.as_deref();
+            cache_beside_held(root, claude_identity, claude_paths, &claude_held, &scan_roots)
+        })
         .flatten();
     let has_own_cache = claude_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
@@ -5429,12 +5730,16 @@ fn scan_messages_streaming_from_scan_result(
                 let outcome = claude_stage_a(path, lane_cache, &claude_home);
                 let built = match &outcome {
                     _ if !hold || !holdable.may_hold(path) => None,
+                    // The cached entry stood in for a file that was not read.
+                    _ if lane_cache.reads.has(claude_identity.namespace(), path) => None,
+                    // What the cache has for it was not loaded.
+                    _ if lane_cache.lacks(claude_identity, path) => None,
                     ClaudeStageA::Hit => lane_cache.get(claude_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,
                             &entry.fingerprint,
                             started,
-                            claude_shards.as_ref(),
+                            Some(&claude_shards),
                             Some(entry),
                         )
                     }),
@@ -5453,7 +5758,7 @@ fn scan_messages_streaming_from_scan_result(
                             path,
                             fingerprint,
                             started,
-                            claude_shards.as_ref(),
+                            Some(&claude_shards),
                             None,
                         )
                     }
@@ -5572,8 +5877,11 @@ fn scan_messages_streaming_from_scan_result(
                     let _ = can_take_clean_for_path(&mut claude_duplicates, path);
                     let mut retained_keys: HashSet<String> = HashSet::new();
                     // A truncated parse is neither retained against nor cached
-                    // (the materialized lane does the same).
-                    if let Some(fingerprint) = fingerprint.filter(|_| cacheable) {
+                    // (the materialized lane does the same). One with an
+                    // unreadable sidecar has no fingerprint: retained only.
+                    let sidecar_failed = fingerprint.is_none()
+                        && lane_cache.reads.has(claude_identity.namespace(), path);
+                    if cacheable && (fingerprint.is_some() || sidecar_failed) {
                         retained_keys = retain_observed_messages(
                             &mut msgs,
                             lane_cache.retainable_history(claude_identity, path),
@@ -5587,7 +5895,7 @@ fn scan_messages_streaming_from_scan_result(
                                 )
                             },
                         );
-                        if !msgs.is_empty() {
+                        if let Some(fingerprint) = fingerprint.filter(|_| !msgs.is_empty()) {
                             lane_cache.insert(
                                 message_cache::CachedSourceEntry::new(
                                     claude_identity,
@@ -5641,7 +5949,12 @@ fn scan_messages_streaming_from_scan_result(
     // `save_if_dirty`, which re-reads each affected shard from disk so clean
     // siblings' retained history and raw checkpoints are preserved.
     lane_cache.release_clean_namespace(claude_identity);
-    drop(claude_cache);
+    let claude_unsaved = claude_cache
+        .as_ref()
+        .map(|cache| cache.unsaved_shards(claude_identity));
+    if let Some(cache) = claude_cache {
+        source_cache.reads.absorb(cache.reads);
+    }
     for (key, mut m) in deferred_retained {
         if !passes_client(&m) {
             continue;
@@ -5667,21 +5980,32 @@ fn scan_messages_streaming_from_scan_result(
     let mut codex_seen: HashSet<u128> = HashSet::new();
     let codex_paths = scan_result.get(ClientId::Codex);
     let mut codex_duplicates = duplicate_path_counts(codex_paths.iter().map(PathBuf::as_path));
+    let codex_shards = shard_stamps(codex_identity);
     let codex_held_lane = hot_store::Lane {
         client: "codex",
         home: home_dir.to_path_buf(),
-        cache_root,
+        cache_root: cache_root.clone(),
     };
     let codex_held = if hold && !codex_paths.is_empty() {
-        hot_store::lookup(&codex_held_lane, codex_paths, None, &|_| true)
+        hot_store::lookup(
+            &codex_held_lane,
+            codex_paths,
+            &codex_shards,
+            false,
+            &|_| true,
+            &is_deleted,
+        )
     } else {
         hot_store::Lookup {
             held: vec![None; codex_paths.len()],
-            gone: Vec::new(),
+            ..Default::default()
         }
     };
     let mut codex_cache = hold
-        .then(|| cache_beside_held(context, codex_identity, codex_paths, &codex_held))
+        .then(|| {
+            let root = cache_root.as_deref();
+            cache_beside_held(root, codex_identity, codex_paths, &codex_held, &scan_roots)
+        })
         .flatten();
     let has_own_cache = codex_cache.is_some();
     let lane_cache: &mut message_cache::SourceMessageCache =
@@ -5704,6 +6028,8 @@ fn scan_messages_streaming_from_scan_result(
                 let outcome = codex_stage_a(path, lane_cache);
                 let built = match &outcome {
                     _ if !hold => None,
+                    _ if lane_cache.reads.has(codex_identity.namespace(), path) => None,
+                    _ if lane_cache.lacks(codex_identity, path) => None,
                     CodexStageA::Hit => lane_cache.get(codex_identity, path).and_then(|entry| {
                         hot_store::HotSource::build(
                             path,
@@ -5750,7 +6076,7 @@ fn scan_messages_streaming_from_scan_result(
             let raw = match outcome {
                 CodexStageA::Hit => {
                     let is_headless = is_headless_path(path, &headless_roots);
-                    let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
+                    let fallback_timestamp = codex_fallback_timestamp(path, lane_cache);
                     if let Some(cached) = take_clean_if_last_use(
                         lane_cache,
                         codex_identity,
@@ -5876,7 +6202,12 @@ fn scan_messages_streaming_from_scan_result(
     }
     // Released only after every chunk's stage B: stage B re-reads stage A's hits.
     lane_cache.release_clean_namespace(codex_identity);
-    drop(codex_cache);
+    let codex_unsaved = codex_cache
+        .as_ref()
+        .map(|cache| cache.unsaved_shards(codex_identity));
+    if let Some(cache) = codex_cache {
+        source_cache.reads.absorb(cache.reads);
+    }
 
     // ---- Simple file-backed lanes (per-lane dedup set, cache-aware) ----
     // Cache hit  → iterate cached.messages by reference (one clone per message),
@@ -5992,17 +6323,22 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
 
-            let parsed_misses: Vec<(
-                usize,
-                &PathBuf,
-                Option<message_cache::SourceFingerprint>,
-                Vec<UnifiedMessage>,
-            )> = miss_paths
+            let parsed_misses: Vec<_> = miss_paths
                 .par_iter()
-                .map(|(index, path, fp)| (*index, *path, fp.clone(), parse(path)))
+                .map(|(index, path, fp)| {
+                    let parsed = source_health::watch(|| parse(path));
+                    (*index, *path, fp.clone(), parsed)
+                })
                 .collect();
-            for (index, path, fingerprint, messages) in parsed_misses {
-                if !messages.is_empty() {
+            for (index, path, fingerprint, parsed) in parsed_misses {
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    copilot_identity,
+                    path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fingerprint {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             copilot_identity,
@@ -6054,8 +6390,17 @@ fn scan_messages_streaming_from_scan_result(
                     }
                     Err(fingerprint) => {
                         let _ = can_take_clean_for_path(&mut copilot_duplicates, db_path);
-                        let messages = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
-                        if !messages.is_empty() {
+                        let parsed = source_health::watch(|| {
+                            sessions::copilot_desktop::parse_copilot_desktop_db(db_path)
+                        });
+                        let (messages, store) = settle_parse(
+                            &source_cache,
+                            &mut date_cache,
+                            copilot_identity,
+                            db_path,
+                            parsed,
+                        );
+                        if store && !messages.is_empty() {
                             if let Some(fingerprint) = fingerprint {
                                 source_cache.insert(message_cache::CachedSourceEntry::new(
                                     copilot_identity,
@@ -6209,24 +6554,17 @@ fn scan_messages_streaming_from_scan_result(
             }
         }
 
-        let parsed_misses: Vec<(
-            usize,
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            Vec<UnifiedMessage>,
-        )> = miss_paths
+        let parsed_misses: Vec<_> = miss_paths
             .par_iter()
             .map(|(index, path, fp)| {
-                (
-                    *index,
-                    *path,
-                    fp.clone(),
-                    sessions::grok::parse_grok_file(path),
-                )
+                let parsed = source_health::watch(|| sessions::grok::parse_grok_file(path));
+                (*index, *path, fp.clone(), parsed)
             })
             .collect();
-        for (index, path, fingerprint, messages) in parsed_misses {
-            if !messages.is_empty() {
+        for (index, path, fingerprint, parsed) in parsed_misses {
+            let (messages, store) =
+                settle_parse(&source_cache, &mut date_cache, grok_identity, path, parsed);
+            if store && !messages.is_empty() {
                 if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
                         grok_identity,
@@ -6350,24 +6688,17 @@ fn scan_messages_streaming_from_scan_result(
             }
         }
 
-        let parsed_misses: Vec<(
-            usize,
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            Vec<UnifiedMessage>,
-        )> = miss_paths
+        let parsed_misses: Vec<_> = miss_paths
             .par_iter()
             .map(|(index, path, fp)| {
-                (
-                    *index,
-                    *path,
-                    fp.clone(),
-                    sessions::kiro::parse_kiro_file(path),
-                )
+                let parsed = source_health::watch(|| sessions::kiro::parse_kiro_file(path));
+                (*index, *path, fp.clone(), parsed)
             })
             .collect();
-        for (index, path, fingerprint, messages) in parsed_misses {
-            if !messages.is_empty() {
+        for (index, path, fingerprint, parsed) in parsed_misses {
+            let (messages, store) =
+                settle_parse(&source_cache, &mut date_cache, kiro_identity, path, parsed);
+            if store && !messages.is_empty() {
                 if let Some(fingerprint) = fingerprint {
                     source_cache.insert(message_cache::CachedSourceEntry::new(
                         kiro_identity,
@@ -6378,7 +6709,7 @@ fn scan_messages_streaming_from_scan_result(
                         None,
                     ));
                 }
-            } else {
+            } else if store {
                 // A changed source that now parses empty must not keep replaying
                 // a stale non-empty entry through a later same-fingerprint hit.
                 source_cache.remove(kiro_identity, path);
@@ -6503,22 +6834,26 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
         }
-        let gemini_parsed: Vec<(
-            &PathBuf,
-            Option<message_cache::SourceFingerprint>,
-            sessions::gemini::GeminiParseResult,
-        )> = gemini_miss_paths
+        let gemini_parsed: Vec<_> = gemini_miss_paths
             .par_iter()
             .map(|(path, fp)| {
-                (
-                    *path,
-                    fp.clone(),
-                    sessions::gemini::parse_gemini_file_with_cache_status(path),
-                )
+                let parsed = source_health::watch(|| {
+                    sessions::gemini::parse_gemini_file_with_cache_status(path)
+                });
+                (*path, fp.clone(), parsed)
             })
             .collect();
-        for (path, fp, parsed) in gemini_parsed {
-            if parsed.cacheable && !parsed.messages.is_empty() {
+        for (path, fp, (mut parsed, error)) in gemini_parsed {
+            if error.is_some() {
+                let (messages, _) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    gemini_identity,
+                    path,
+                    (std::mem::take(&mut parsed.messages), error),
+                );
+                parsed.messages = messages;
+            } else if parsed.cacheable && !parsed.messages.is_empty() {
                 if let Some(fp) = fp {
                     let entry = message_cache::CachedSourceEntry::new(
                         gemini_identity,
@@ -6560,7 +6895,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Kilo SQLite ----
     if let Some(db_path) = &scan_result.kilo_db {
-        for mut m in sessions::kilo::parse_kilo_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Kilo.as_str(), db_path, || {
+                sessions::kilo::parse_kilo_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6578,7 +6919,13 @@ fn scan_messages_streaming_from_scan_result(
     {
         let mut hermes_seen: HashSet<String> = HashSet::new();
         for db_path in scan_result.hermes_db_paths() {
-            for mut m in sessions::hermes::parse_hermes_sqlite(&db_path) {
+            for mut m in source_cache
+                .reads
+                .watch(ClientId::Hermes.as_str(), &db_path, || {
+                    sessions::hermes::parse_hermes_sqlite(&db_path)
+                })
+                .0
+            {
                 if !passes_client(&m) {
                     continue;
                 }
@@ -6604,7 +6951,7 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Antigravity family: IDE cache -> CLI -> extension, rule (b) ----
     // IDE first: an earlier source's copy is the one that survives.
-    for_each_antigravity_family_message(&scan_result, pricing, |_, m| {
+    for_each_antigravity_family_message(&scan_result, &source_cache.reads, pricing, |_, m| {
         if passes_client(&m)
             && policy.keeps_timestamp(m.timestamp)
             && (!policy.date_bounds.is_active() || policy.date_bounds.matches(&m.date))
@@ -6620,7 +6967,13 @@ fn scan_messages_streaming_from_scan_result(
     {
         let mut gjc_seen: HashSet<String> = HashSet::new();
         for path in scan_result.get(ClientId::Gjc) {
-            for mut m in sessions::gjc::parse_gjc_file(path) {
+            for mut m in source_cache
+                .reads
+                .watch(ClientId::Gjc.as_str(), path, || {
+                    sessions::gjc::parse_gjc_file(path)
+                })
+                .0
+            {
                 if !passes_client(&m) {
                     continue;
                 }
@@ -6644,7 +6997,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Goose SQLite ----
     if let Some(db_path) = &scan_result.goose_db {
-        for mut m in sessions::goose::parse_goose_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Goose.as_str(), db_path, || {
+                sessions::goose::parse_goose_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6723,8 +7082,15 @@ fn scan_messages_streaming_from_scan_result(
             }
             Err(fp) => {
                 let _ = can_take_clean_for_path(&mut zed_duplicates, db_path);
-                let messages = sessions::zed::parse_zed_sqlite(db_path);
-                if !messages.is_empty() {
+                let parsed = source_health::watch(|| sessions::zed::parse_zed_sqlite(db_path));
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    zed_identity,
+                    db_path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fp {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             zed_identity,
@@ -6757,7 +7123,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Kiro SQLite ----
     if let Some(db_path) = &scan_result.kiro_db {
-        for mut m in sessions::kiro::parse_kiro_sqlite(db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Kiro.as_str(), db_path, || {
+                sessions::kiro::parse_kiro_sqlite(db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6773,7 +7145,13 @@ fn scan_messages_streaming_from_scan_result(
 
     // ---- Crush SQLite ----
     for source in &scan_result.crush_dbs {
-        for mut m in sessions::crush::parse_crush_sqlite(&source.db_path) {
+        for mut m in source_cache
+            .reads
+            .watch(ClientId::Crush.as_str(), &source.db_path, || {
+                sessions::crush::parse_crush_sqlite(&source.db_path)
+            })
+            .0
+        {
             if !passes_client(&m) || !policy.keeps_timestamp(m.timestamp) {
                 continue;
             }
@@ -6793,7 +7171,14 @@ fn scan_messages_streaming_from_scan_result(
         let trae_raw: Vec<UnifiedMessage> = scan_result
             .get(ClientId::Trae)
             .par_iter()
-            .flat_map(|path| sessions::trae::parse_trae_file("trae", path))
+            .flat_map(|path| {
+                source_cache
+                    .reads
+                    .watch(ClientId::Trae.as_str(), path, || {
+                        sessions::trae::parse_trae_file("trae", path)
+                    })
+                    .0
+            })
             .collect();
         for m in trae_raw {
             let entry = trae_latest.entry(m.session_id.clone());
@@ -6888,8 +7273,16 @@ fn scan_messages_streaming_from_scan_result(
                 }
             }
             Err(fp) => {
-                let messages = sessions::synthetic::parse_octofriend_sqlite(db_path);
-                if !messages.is_empty() {
+                let parsed =
+                    source_health::watch(|| sessions::synthetic::parse_octofriend_sqlite(db_path));
+                let (messages, store) = settle_parse(
+                    &source_cache,
+                    &mut date_cache,
+                    synthetic_identity,
+                    db_path,
+                    parsed,
+                );
+                if store && !messages.is_empty() {
                     if let Some(fingerprint) = fp {
                         source_cache.insert(message_cache::CachedSourceEntry::new(
                             synthetic_identity,
@@ -6940,16 +7333,29 @@ fn scan_messages_streaming_from_scan_result(
 
     source_cache.save_if_dirty();
     if hold {
-        for (lane, paths, held) in [
-            (&claude_held_lane, claude_paths, &claude_held),
-            (&codex_held_lane, codex_paths, &codex_held),
+        for (lane, paths, shards, held, unsaved) in [
+            (
+                &claude_held_lane,
+                claude_paths,
+                &claude_shards,
+                &claude_held,
+                claude_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(claude_identity)),
+            ),
+            (
+                &codex_held_lane,
+                codex_paths,
+                &codex_shards,
+                &codex_held,
+                codex_unsaved.unwrap_or_else(|| source_cache.unsaved_shards(codex_identity)),
+            ),
         ] {
-            if held.gone.is_empty() || source_cache.is_saved() {
-                hot_store::scanned(lane, paths, &held.gone);
+            // Without paths the lane was not scanned.
+            if !paths.is_empty() {
+                hot_store::scanned(lane, paths, shards, &held.gone, unsaved);
             }
         }
     }
-    Ok(())
+    Ok(source_cache.reads.health())
 }
 
 #[derive(Debug, Default)]
@@ -7023,7 +7429,9 @@ async fn generate_graph_with_loaded_pricing(
     pricing: Option<&pricing::PricingService>,
     pricing_mode: GraphPricingMode,
 ) -> Result<GraphResultWithContract, String> {
-    generate_graph_with_loaded_pricing_inner(None, options, pricing, pricing_mode).await
+    generate_graph_with_loaded_pricing_inner(None, options, pricing, pricing_mode)
+        .await
+        .map(|(report, _)| report)
 }
 
 async fn generate_graph_with_loaded_pricing_inner(
@@ -7031,7 +7439,7 @@ async fn generate_graph_with_loaded_pricing_inner(
     options: ReportOptions,
     pricing: Option<&pricing::PricingService>,
     pricing_mode: GraphPricingMode,
-) -> Result<GraphResultWithContract, String> {
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     let start = Instant::now();
 
     let home_dir = context
@@ -7081,7 +7489,7 @@ async fn generate_graph_with_loaded_pricing_inner(
         since_s.as_deref(),
         until_s.as_deref(),
     );
-    if let Some(context) = context {
+    let health = if let Some(context) = context {
         scan_messages_streaming_with_context_and_policy(
             context,
             &clients,
@@ -7091,7 +7499,7 @@ async fn generate_graph_with_loaded_pricing_inner(
             &msg_filter,
             &mut fold,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
     } else {
         scan_messages_streaming_with_policy(
             &home_dir,
@@ -7102,8 +7510,8 @@ async fn generate_graph_with_loaded_pricing_inner(
             policy,
             &msg_filter,
             &mut fold,
-        );
-    }
+        )
+    };
 
     let contract = GraphMetaContract {
         pricing_mode,
@@ -7126,10 +7534,11 @@ async fn generate_graph_with_loaded_pricing_inner(
         }
     }
 
-    Ok(GraphResultWithContract {
+    let report = GraphResultWithContract {
         graph: result,
         contract,
-    })
+    };
+    Ok((report, health))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -7212,6 +7621,27 @@ pub async fn generate_local_graph_report(options: ReportOptions) -> Result<Graph
         .into_graph())
 }
 
+/// [`generate_local_graph_report`], with what the scan could not read. A graph
+/// whose [`ScanHealth::is_complete`] is false skipped, truncated or served from
+/// cache at least one source, so it must not be kept under the current
+/// [`local_source_change_token`].
+pub async fn generate_local_graph_report_with_health(
+    options: ReportOptions,
+) -> Result<(GraphResult, ScanHealth), String> {
+    let pricing = resolve_graph_pricing(GraphPricingMode::BestEffort, || async {
+        Ok(load_pricing_for_local_parse().await)
+    })
+    .await?;
+    let (report, health) = generate_graph_with_loaded_pricing_inner(
+        None,
+        options,
+        pricing.as_deref(),
+        GraphPricingMode::BestEffort,
+    )
+    .await?;
+    Ok((report.into_graph(), health))
+}
+
 /// Best-effort local graph with its immutable per-call pricing contract.
 pub async fn generate_local_graph_report_with_contract(
     options: ReportOptions,
@@ -7228,6 +7658,17 @@ pub async fn generate_local_graph_report_with_source_context(
     context: &ResolvedLocalSourceContext,
     options: ReportOptions,
 ) -> Result<GraphResultWithContract, String> {
+    generate_local_graph_report_with_source_context_and_health(context, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// [`generate_local_graph_report_with_source_context`], with what the scan
+/// could not read; see [`generate_local_graph_report_with_health`].
+pub async fn generate_local_graph_report_with_source_context_and_health(
+    context: &ResolvedLocalSourceContext,
+    options: ReportOptions,
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     let pricing = resolve_graph_pricing(GraphPricingMode::BestEffort, || async {
         Ok(load_pricing_for_local_parse_with_context(Some(context)).await)
     })
@@ -7254,6 +7695,17 @@ pub async fn generate_local_graph_report_local_only_with_source_context(
     context: &ResolvedLocalSourceContext,
     options: ReportOptions,
 ) -> Result<GraphResultWithContract, String> {
+    generate_local_graph_report_local_only_with_source_context_and_health(context, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// [`generate_local_graph_report_local_only_with_source_context`], with what
+/// the scan could not read; see [`generate_local_graph_report_with_health`].
+pub async fn generate_local_graph_report_local_only_with_source_context_and_health(
+    context: &ResolvedLocalSourceContext,
+    options: ReportOptions,
+) -> Result<(GraphResultWithContract, ScanHealth), String> {
     generate_graph_with_loaded_pricing_inner(
         Some(context),
         options,
@@ -7328,6 +7780,25 @@ fn pricing_multiplier(message: &UnifiedMessage) -> f64 {
     }
 }
 
+/// Whether the record adds up several requests. The long-prompt tiers go by the
+/// prompt of one request, which such a record does not tell.
+///
+/// Zed stores a thread's total; Goose, Hermes, Mux and the Copilot desktop app a
+/// session's. Reasonix and Droid rows say how many requests they stand for. One
+/// case is not recognized: a Droid session without a transcript is one record
+/// with a count of 1.
+fn sums_requests(message: &UnifiedMessage) -> bool {
+    match message.client.as_str() {
+        "zed" | "goose" | "hermes" | "mux" => true,
+        "reasonix" | "droid" => message.message_count > 1,
+        "copilot" => message
+            .dedup_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("copilot-desktop:")),
+        _ => false,
+    }
+}
+
 fn apply_cost_estimate(message: &mut UnifiedMessage, estimate: pricing::lookup::CostEstimate) {
     let calculated_cost = estimate.cost * pricing_multiplier(message);
 
@@ -7361,6 +7832,7 @@ fn apply_pricing_if_available(
         Some(&message.provider_id),
         &message.tokens,
         Some(message.timestamp),
+        sums_requests(message),
     ) else {
         return;
     };
@@ -7562,15 +8034,11 @@ fn latest_source_mtime_ms_from_scan(scan_result: &scanner::ScanResult) -> u64 {
         let journal = message_cache::jcode_journal_path(snapshot);
         latest = latest.max(file_mtime_ms(&journal).unwrap_or(0));
     }
-    // Legacy Grok sessions reconcile sibling metadata that can change without
-    // touching updates.jsonl. The self-contained unified log is already covered
-    // by the primary-file scan above.
+    // Grok sessions read sibling metadata that can change without touching the
+    // scanned file. The self-contained unified log has none.
     for source in scan_result.get(ClientId::Grok) {
-        if source.file_name().and_then(|name| name.to_str()) != Some("updates.jsonl") {
-            continue;
-        }
         if let Some(parent) = source.parent() {
-            for sibling in message_cache::GROK_METADATA_SIBLINGS {
+            for sibling in message_cache::grok_metadata_siblings(source) {
                 latest = latest.max(file_mtime_ms(&parent.join(sibling)).unwrap_or(0));
             }
         }
@@ -7696,14 +8164,12 @@ fn local_source_change_token_inner(scan_result: &scanner::ScanResult) -> Result<
         paths.push(message_cache::jcode_journal_path(snapshot));
     }
     for source in scan_result.get(ClientId::Grok) {
-        if source.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl") {
-            if let Some(parent) = source.parent() {
-                paths.extend(
-                    message_cache::GROK_METADATA_SIBLINGS
-                        .into_iter()
-                        .map(|name| parent.join(name)),
-                );
-            }
+        if let Some(parent) = source.parent() {
+            paths.extend(
+                message_cache::grok_metadata_siblings(source)
+                    .iter()
+                    .map(|name| parent.join(name)),
+            );
         }
     }
     for client in [ClientId::RooCode, ClientId::KiloCode, ClientId::Cline] {
@@ -7739,7 +8205,10 @@ fn local_source_change_token_inner(scan_result: &scanner::ScanResult) -> Result<
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for path in paths {
         path.hash(&mut hasher);
-        let state = std::fs::metadata(&path).ok().map(|metadata| {
+        let state = std::fs::metadata(&path).ok();
+        // Reading a database makes this file; it must not look like a change.
+        let state = state.filter(|metadata| !message_cache::is_empty_wal(&path, metadata.len()));
+        let state = state.map(|metadata| {
             let modified = metadata
                 .modified()
                 .ok()
@@ -7760,9 +8229,13 @@ fn probe_readable_dependency(path: &Path, optional: bool) -> std::io::Result<()>
     }
 }
 
-/// File mtime as unix ms; `None` on any stat failure.
+/// File mtime as unix ms; `None` on any stat failure and for an empty `-wal`.
 fn file_mtime_ms(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if message_cache::is_empty_wal(path, metadata.len()) {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(duration.as_millis() as u64)
 }
@@ -7775,9 +8248,10 @@ fn source_with_related_mtime_ms(
     source: &Path,
     related_paths: impl IntoIterator<Item = PathBuf>,
 ) -> Option<u64> {
-    let mut latest = file_mtime_ms(source)?;
+    let mut latest = 0;
     for related in related_paths {
         let metadata = match std::fs::metadata(&related) {
+            Ok(metadata) if message_cache::is_empty_wal(&related, metadata.len()) => continue,
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
@@ -7786,7 +8260,9 @@ fn source_with_related_mtime_ms(
         let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
         latest = latest.max(duration.as_millis() as u64);
     }
-    Some(latest)
+    // Last: a checkpoint between the two reads empties the `-wal`, which then
+    // no longer counts, and moves the time of the source.
+    Some(latest.max(file_mtime_ms(source)?))
 }
 
 fn roo_source_mtime_ms(ui_messages_path: &Path) -> Option<u64> {
@@ -7841,6 +8317,7 @@ fn antigravity_cli_db_mtime_ms(db: &Path) -> Option<u64> {
         Some(since_epoch.as_millis() as u64)
     };
     let wal = match std::fs::metadata(message_cache::append_path_suffix(db, "-wal")) {
+        Ok(meta) if meta.len() == 0 => None,
         Ok(meta) => Some(ms(meta)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
@@ -7852,20 +8329,15 @@ fn antigravity_cli_db_mtime_ms(db: &Path) -> Option<u64> {
     Some(wal.map_or(db_ms, |wal_ms| wal_ms.max(db_ms)))
 }
 
-/// Newest mtime for a Grok source and every file that affects its parse. The
-/// unified log is self-contained; legacy updates include metadata siblings kept
-/// in lockstep with `SourceFingerprint::from_grok_path`. `None` keeps the source
+/// Newest mtime for a Grok source and every file that affects its parse, the
+/// siblings its cache fingerprint covers. `None` keeps the source
 /// during pruning because over-parsing is safer than silently dropping usage.
 fn grok_source_mtime_ms(source_path: &Path) -> Option<u64> {
     let mut latest = file_mtime_ms(source_path)?;
-    if source_path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-        return Some(latest);
-    }
-
     let Some(parent) = source_path.parent() else {
         return Some(latest);
     };
-    for name in message_cache::GROK_METADATA_SIBLINGS {
+    for name in message_cache::grok_metadata_siblings(source_path) {
         let sibling = parent.join(name);
         if sibling.exists() {
             latest = latest.max(file_mtime_ms(&sibling)?);
@@ -8934,12 +9406,17 @@ fn parse_local_clients_inner(
 
     // The helper visits IDE, CLI, extension in order and passes the source it
     // scanned; each message adds to that source's count.
-    for_each_antigravity_family_message(&scan_result, None, |client, message| {
-        let parsed = unified_to_parsed(&message);
-        let added = summed_parsed_message_count(std::slice::from_ref(&parsed));
-        counts.set(client, counts.get(client).saturating_add(added));
-        messages.push(parsed);
-    });
+    for_each_antigravity_family_message(
+        &scan_result,
+        &Default::default(),
+        None,
+        |client, message| {
+            let parsed = unified_to_parsed(&message);
+            let added = summed_parsed_message_count(std::slice::from_ref(&parsed));
+            counts.set(client, counts.get(client).saturating_add(added));
+            messages.push(parsed);
+        },
+    );
 
     let trae_msgs: Vec<ParsedMessage> = {
         let unique_trae_messages = dedupe_latest_trae_messages(
@@ -12132,6 +12609,50 @@ mod tests {
         }
     }
 
+    /// rc-636 probe: a cached transcript that cannot be opened for one scan must
+    /// still count what the cache holds. Case 1: it grew, then the parser's open
+    /// fails. Case 2 (unix): unchanged, but unreadable, so its fingerprint fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn rc636_unreadable_cached_transcript_keeps_its_rows() {
+        use sessions::claudecode::{set_read_fault_for_test, ReadFault};
+        use std::os::unix::fs::PermissionsExt;
+        let mut got = Vec::new();
+        for lane in [S1bLane::Materialized, S1bLane::Streaming] {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let _env = EnvGuard::set(&[
+                ("HOME", cache_home.path().as_os_str()),
+                ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ]);
+            let claude_dir = source_home.path().join(".claude/projects/myproject");
+            std::fs::create_dir_all(&claude_dir).unwrap();
+            let path = claude_dir.join("session.jsonl");
+            std::fs::write(&path, format!("{}{}", s1b_turn(1, 5), s1b_turn(2, 1))).unwrap();
+            assert_eq!(s1b_scan(lane, source_home.path()).len(), 2, "control");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = s1b_scan(lane, source_home.path()).len();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                s1b_scan(lane, source_home.path()).len(),
+                2,
+                "control: recovers"
+            );
+            s1b_append(&path, &s1b_turn(3, 7));
+            set_read_fault_for_test(&path, Some(ReadFault::Open));
+            let grown = s1b_scan(lane, source_home.path()).len();
+            set_read_fault_for_test(&path, None);
+            assert_eq!(
+                s1b_scan(lane, source_home.path()).len(),
+                3,
+                "control: recovers"
+            );
+            got.push((unreadable, grown));
+        }
+        assert_eq!(got, [(2, 2), (2, 2)], "(unreadable, grown) rows per lane");
+    }
+
     /// The same for an open error and for a read error during a resumed parse:
     /// the entry and its checkpoint are kept, and the next scan resumes from
     /// them.
@@ -14133,7 +14654,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn copilot_desktop_unreadable_wal_never_reuses_db_only_cache() {
+    fn copilot_desktop_unreadable_wal_reports_db_only_cache_as_incomplete() {
         use std::os::unix::fs::PermissionsExt;
 
         let source_home = tempfile::TempDir::new().unwrap();
@@ -14221,12 +14742,14 @@ mod tests {
         assert!(message_cache::SourceFingerprint::from_copilot_desktop_path(&db_path).is_none());
         assert!(local_source_change_token(&copilot_local_options(source_home.path())).is_err());
         assert!(copilot_desktop_source_mtime_ms(&db_path).is_none());
+        // syrtis #636: the last successful parse stands in, and the scan says
+        // it is incomplete. The entry is not rewritten from the failed read.
         let materialized = parse_all_messages_with_pricing(home, &clients, None);
-        assert!(!materialized
+        assert!(materialized
             .iter()
             .any(|message| message.model_id == "cached-sentinel"));
         let mut streamed = Vec::new();
-        scan_messages_streaming(
+        let health = scan_messages_streaming(
             home,
             &clients,
             None,
@@ -14235,9 +14758,10 @@ mod tests {
             &|_| true,
             &mut |message| streamed.push(message.clone()),
         );
-        assert!(!streamed
+        assert!(streamed
             .iter()
             .any(|message| message.model_id == "cached-sentinel"));
+        assert!(!health.is_complete());
 
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600)).unwrap();
         drop(writer);
@@ -15610,6 +16134,101 @@ mod tests {
             ]
         );
         assert_eq!(canonical_model_id("gemini-4-argon-c"), "gemini-4-argon-c");
+    }
+
+    /// A record that adds up several requests is priced at the base rates: its
+    /// size says nothing about the prompt of one request. One row of each kind
+    /// of tier: whole request above 100K, whole request above 272K, and only the
+    /// tokens above 200K.
+    #[test]
+    fn a_record_of_several_requests_reaches_no_prompt_tier() {
+        let row = |above: fn(&mut pricing::ModelPricing)| {
+            let mut row = pricing::ModelPricing {
+                input_cost_per_token: Some(1e-6),
+                output_cost_per_token: Some(2e-6),
+                cache_read_input_token_cost: Some(1e-7),
+                cache_creation_input_token_cost: Some(1.25e-6),
+                ..Default::default()
+            };
+            above(&mut row);
+            row
+        };
+        let models = [
+            (
+                "claude-haiku-5-5",
+                row(|row| row.input_cost_per_token_above_100k_tokens = Some(5e-6)),
+            ),
+            (
+                "gpt-5.5",
+                row(|row| row.input_cost_per_token_above_272k_tokens = Some(5e-6)),
+            ),
+            (
+                "some-model",
+                row(|row| row.input_cost_per_token_above_200k_tokens = Some(5e-6)),
+            ),
+        ];
+        let service = pricing::PricingService::new(
+            models
+                .iter()
+                .map(|(model, row)| (model.to_string(), row.clone()))
+                .collect(),
+            HashMap::new(),
+        );
+        let cost = |client: &str, model: &str, requests: i32| {
+            let mut message = UnifiedMessage::new(
+                client,
+                model,
+                "fixture",
+                "s1",
+                1_733_011_200_000,
+                TokenBreakdown {
+                    input: 300_000,
+                    output: 1_000,
+                    cache_read: 300_000,
+                    cache_write: 300_000,
+                    reasoning: 1_000,
+                    ..Default::default()
+                },
+                0.0,
+            );
+            message.message_count = requests;
+            if client == "copilot-desktop" {
+                message.client = "copilot".to_string();
+                message.dedup_key = Some("copilot-desktop:s1".to_string());
+            }
+            let mut streamed = message.clone();
+            apply_pricing_if_available(&mut message, Some(&service));
+            ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
+            assert_eq!(message.cost, streamed.cost, "{client} {model}");
+            assert_eq!(message.cost_source, streamed.cost_source);
+            message.cost
+        };
+        let base = 300_000.0 * (1e-6 + 1e-7 + 1.25e-6) + 2_000.0 * 2e-6;
+        for (model, _) in &models {
+            for (client, requests) in [
+                ("zed", 1),
+                ("goose", 1),
+                ("hermes", 40),
+                ("mux", 1),
+                ("copilot-desktop", 1),
+                ("reasonix", 2),
+                ("droid", 2),
+            ] {
+                let cost = cost(client, model, requests);
+                assert!((cost - base).abs() < 1e-9, "{client} {model}: {cost}");
+            }
+            // One request of that size does reach the tier.
+            for (client, requests) in [
+                ("claude", 1),
+                ("claude", 2),
+                ("copilot", 1),
+                ("reasonix", 1),
+                ("droid", 1),
+            ] {
+                let cost = cost(client, model, requests);
+                assert!(cost > base * 1.3, "{client} {model}: {cost}");
+            }
+        }
     }
 
     #[test]
@@ -17704,10 +18323,10 @@ mod tests {
     }
 
     /// Turns holding on, with every file counted as settled, until dropped.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     struct HoldSources;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     impl HoldSources {
         fn on() -> Self {
             crate::hot_store::TEST_SETTLED_FOR.store(10, std::sync::atomic::Ordering::Relaxed);
@@ -17716,17 +18335,20 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     impl Drop for HoldSources {
         fn drop(&mut self) {
             crate::hold_unchanged_sources(false);
             crate::hot_store::TEST_SETTLED_FOR.store(0, std::sync::atomic::Ordering::Relaxed);
+            *message_cache::TEST_UNTRUSTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
 
     /// What a full scan of `home` hands its sink, in order, without the dedup
     /// keys (a held row has none), and how many cache shards it read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn scan_and_count_shards(home: &Path, clients: &[&str]) -> (Vec<UnifiedMessage>, usize) {
         let pricing = pricing::PricingService::new(
             HashMap::from([(
@@ -17760,14 +18382,14 @@ mod tests {
         (messages, message_cache::take_shard_reads().len())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(unix, windows))]
     fn claude_turn(id: &str, input: i64) -> String {
         format!(
             r#"{{"type":"assistant","isSidechain":true,"sessionId":"parent","agentId":"1","timestamp":"2026-10-01T08:00:00.000Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#
         ) + "\n"
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_held_sources_give_the_same_messages_without_reading_the_cache() {
@@ -17841,7 +18463,7 @@ mod tests {
 
     /// Turns that left the transcript are only in the cache folder, so held
     /// rows belong to one folder and to what it held when they were read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_held_sources_follow_the_retained_turns_of_their_cache_folder() {
@@ -17870,15 +18492,18 @@ mod tests {
         assert_eq!(scan(&without), (vec![2], 0), "control: held");
         assert_eq!(scan(&with_turn).0, [2, 1], "another cache folder");
 
-        // Another process saves the retained turn into the first folder.
+        // Another process saves the retained turn into the first folder. Each
+        // folder has one source, so one shard; its number follows from the
+        // spelling of the path, which the walk chooses.
         let shard = |config: &Path| {
-            let index = message_cache::shard_index_for_test(
-                message_cache::CacheIdentity::for_client(ClientId::Claude),
-                &path,
-            );
-            config.join(format!(
-                "cache/source-message-cache-v2/claude/shard-{index:02x}.bin"
-            ))
+            let folder = config.join("cache/source-message-cache-v2/claude");
+            let mut files = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "bin"));
+            let shard = files.next().unwrap();
+            assert_eq!(files.next(), None);
+            shard
         };
         let incoming = dirs.path().join("incoming");
         std::fs::copy(shard(&with_turn), &incoming).unwrap();
@@ -17886,7 +18511,7 @@ mod tests {
         assert_eq!(scan(&without).0, [2, 1], "a shard written by another process");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_a_changed_source_is_not_served_from_memory() {
@@ -18006,9 +18631,224 @@ mod tests {
         assert!(scan().0.is_empty());
     }
 
+    /// The first scan of a process that starts with what an earlier one saved.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_saved_sources_make_the_first_scan_of_the_next_process_short() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        for index in 0..20 {
+            let name = format!("n{index}");
+            std::fs::write(
+                project.join(format!("{name}.jsonl")),
+                claude_turn(&name, 100),
+            )
+            .unwrap();
+        }
+        // One retained turn, which only the cache has.
+        let first = project.join("a.jsonl");
+        std::fs::write(&first, claude_turn("gone", 1) + &claude_turn("kept", 2)).unwrap();
+        let clients = ["claude", "codex"];
+        scan_and_count_shards(&home, &clients);
+        std::fs::write(&first, claude_turn("kept", 2)).unwrap();
+        write_codex_parent_replay_fixture(&home);
+        scan_and_count_shards(&home, &clients);
+        let (expected, _) = scan_and_count_shards(&home, &clients);
+        assert_eq!(expected.last().map(|m| m.client.as_str()), Some("codex"));
+        assert!(expected.iter().any(|m| m.tokens.input == 1), "control");
+
+        let _hold = HoldSources::on();
+        scan_and_count_shards(&home, &clients);
+        scan_and_count_shards(&home, &clients);
+        let restart = || {
+            crate::hold_unchanged_sources(false);
+            crate::hold_unchanged_sources(true);
+        };
+        restart();
+        let (_, shards) = scan_and_count_shards(&home, &clients);
+        assert!(shards > 1, "control: nothing was saved yet");
+        scan_and_count_shards(&home, &clients);
+        crate::save_held_sources();
+        restart();
+        crate::save_held_sources(); // before any scan: must not replace the file
+        assert_eq!(scan_and_count_shards(&home, &clients), (expected, 0));
+
+        // What happened while no process ran: one source grew, one was
+        // deleted, and a new one took the path of another deleted one.
+        crate::save_held_sources();
+        std::fs::write(&first, claude_turn("kept", 2) + &claude_turn("new", 3)).unwrap();
+        std::fs::remove_file(project.join("n0.jsonl")).unwrap();
+        std::fs::write(project.join("n1.jsonl"), claude_turn("other", 7)).unwrap();
+        restart();
+        let (after, shards) = scan_and_count_shards(&home, &clients);
+        let mut claude: Vec<i64> = after
+            .iter()
+            .filter(|m| m.client == "claude" && m.tokens.input != 100)
+            .map(|m| m.tokens.input)
+            .collect();
+        claude.sort_unstable();
+        assert_eq!(claude, [1, 2, 3, 7]);
+        assert!((1..=3).contains(&shards), "only theirs: {shards}");
+        crate::hold_unchanged_sources(false);
+        assert_eq!(scan_and_count_shards(&home, &clients).0, after);
+        crate::hold_unchanged_sources(true);
+
+        // What a process that ended in the middle of a save left behind goes
+        // with a later save. One that another process may still write stays.
+        let [left, in_use] = [1, 2].map(|process| {
+            let path = dirs.path().join("cache");
+            let path = path.join(format!(".held-sources.bin.{process}.tmp"));
+            std::fs::write(&path, b"half a file").unwrap();
+            path
+        });
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&left).unwrap();
+        file.set_modified(two_hours_ago).unwrap();
+        scan_and_count_shards(&home, &clients);
+        crate::save_held_sources();
+        assert!(!left.exists());
+        assert!(in_use.exists());
+
+        // A damaged file, or one of another format, is not used.
+        let file = dirs.path().join("cache/held-sources.bin");
+        let good = std::fs::read(&file).unwrap();
+        let mut bad = vec![
+            good[..good.len() / 2].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            b"x".to_vec(),
+        ];
+        for position in (8..good.len()).step_by(good.len() / 20 + 1) {
+            let mut damaged = good.clone();
+            damaged[position] ^= 0x55;
+            bad.push(damaged);
+        }
+        for bad in bad {
+            std::fs::write(&file, bad).unwrap();
+            restart();
+            assert_eq!(scan_and_count_shards(&home, &clients).0, after);
+        }
+    }
+
+    /// A config folder that was a link to another one, no longer scanned.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_second_name_of_a_cached_source_is_pruned_once_unused() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", dirs.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+        ]);
+        let home = dirs.path().canonicalize().unwrap().join("home");
+        let project = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("a.jsonl");
+        std::fs::write(&path, claude_turn("one", 1)).unwrap();
+        std::fs::create_dir_all(home.join(".claude-team")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".claude/projects"),
+            home.join(".claude-team/projects"),
+        )
+        .unwrap();
+        let other = home.join("elsewhere/projects/q/b.jsonl");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, claude_turn("two", 2)).unwrap();
+        let scan = |extra: &[&str]| {
+            let settings = scanner::ScannerSettings {
+                extra_scan_paths: std::collections::BTreeMap::from([(
+                    "claude".to_string(),
+                    extra.iter().map(|folder| home.join(folder)).collect(),
+                )]),
+                ..Default::default()
+            };
+            let mut inputs = Vec::new();
+            scan_messages_streaming(
+                home.to_str().unwrap(),
+                &["claude".to_string()],
+                None,
+                false,
+                &settings,
+                &|_| true,
+                &mut |m| inputs.push(m.tokens.input),
+            );
+            inputs.sort_unstable();
+            inputs
+        };
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
+        let second = home.join(".claude-team/projects/p/a.jsonl");
+        let cached = |path: &Path| {
+            message_cache::SourceMessageCache::load()
+                .get(identity, path)
+                .is_some()
+        };
+        scan(&["elsewhere/projects"]);
+        // What an older version left: the same source under the link.
+        let mut cache = message_cache::SourceMessageCache::load();
+        let entry = cache.get(identity, &path).unwrap();
+        let copy = message_cache::CachedSourceEntry::new(
+            identity,
+            &second,
+            entry.fingerprint.clone(),
+            entry.messages.clone(),
+            Vec::new(),
+            None,
+        );
+        cache.insert(copy);
+        cache.save_if_dirty();
+        assert!(cached(&second), "control");
+
+        // It alone still has a turn that was rewritten away before the real
+        // path was read.
+        let with_more = |extra: Option<(&str, i64)>| {
+            let mut cache = message_cache::SourceMessageCache::load();
+            let entry = cache.get(identity, &path).unwrap();
+            let mut messages = entry.messages.clone();
+            messages.truncate(1);
+            if let Some((key, output)) = extra {
+                let mut old = messages[0].clone();
+                old.dedup_key = Some(key.to_string());
+                old.tokens.output = output;
+                if messages[0].dedup_key == old.dedup_key {
+                    messages.clear();
+                }
+                messages.push(old);
+            }
+            let fingerprint = entry.fingerprint.clone();
+            cache.remove(identity, &second);
+            cache.save_if_dirty();
+            cache.insert(message_cache::CachedSourceEntry::new(
+                identity,
+                &second,
+                fingerprint,
+                messages,
+                Vec::new(),
+                None,
+            ));
+            cache.save_if_dirty();
+        };
+        for (key, output) in [("msg_old:req_old", 5), ("msg_one:req_one", 500)] {
+            with_more(Some((key, output)));
+            assert_eq!(scan(&[]), [1]);
+            assert!(cached(&second), "it has the only full copy of {key}");
+        }
+        with_more(None);
+
+        assert_eq!(scan(&[]), [1]);
+        assert!(!cached(&second));
+        assert!(cached(&path));
+        assert!(cached(&other), "not a second name of anything");
+    }
+
     /// A deleted transcript's cache entry goes with it, although its shard is
     /// not read otherwise while the rest is held.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     #[serial_test::serial]
     fn test_a_new_file_does_not_inherit_the_turns_of_a_deleted_one() {
@@ -18052,6 +18892,199 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             own();
         }
+    }
+
+    /// A project of 20 unchanged transcripts beside `a.jsonl`, and the input
+    /// tokens a scan reports apart from theirs, with how many shards it read.
+    #[cfg(any(target_os = "macos", windows))]
+    struct OneAmongTwenty {
+        _dirs: tempfile::TempDir,
+        _env: EnvGuard,
+        home: PathBuf,
+        path: PathBuf,
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    impl OneAmongTwenty {
+        fn new() -> Self {
+            let dirs = tempfile::TempDir::new().unwrap();
+            let env = EnvGuard::set(&[
+                ("HOME", dirs.path().as_os_str()),
+                ("TOKSCALE_CONFIG_DIR", dirs.path().as_os_str()),
+            ]);
+            let home = dirs.path().join("home");
+            let project = home.join(".claude/projects/p");
+            std::fs::create_dir_all(&project).unwrap();
+            for index in 0..20 {
+                let name = format!("n{index}");
+                std::fs::write(
+                    project.join(format!("{name}.jsonl")),
+                    claude_turn(&name, 100),
+                )
+                .unwrap();
+            }
+            let path = project.join("a.jsonl");
+            std::fs::write(&path, claude_turn("one", 1)).unwrap();
+            Self {
+                _dirs: dirs,
+                _env: env,
+                home,
+                path,
+            }
+        }
+
+        fn scan(&self) -> (Vec<i64>, usize) {
+            let (messages, shards) = scan_and_count_shards(&self.home, &["claude"]);
+            let inputs = messages.iter().map(|m| m.tokens.input);
+            let mut own: Vec<i64> = inputs.filter(|input| *input != 100).collect();
+            own.sort_unstable();
+            (own, shards)
+        }
+
+        /// Scans until everything is held.
+        fn settle(&self) -> Vec<i64> {
+            self.scan();
+            self.scan();
+            let (own, shards) = self.scan();
+            assert_eq!(shards, 0, "control: everything is held");
+            own
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_see_the_appends_of_a_writer_that_stays_open() {
+        use std::io::Write;
+        let sources = OneAmongTwenty::new();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sources.path)
+            .unwrap();
+        let _hold = HoldSources::on();
+        assert_eq!(sources.settle(), [1]);
+        for (turns, id) in [(vec![1, 2], 2), (vec![1, 2, 3], 3), (vec![1, 2, 3, 4], 4)] {
+            writer
+                .write_all(claude_turn(&format!("w{id}"), id).as_bytes())
+                .unwrap();
+            assert_eq!(sources.scan().0, turns);
+            assert_eq!(sources.settle(), turns);
+        }
+    }
+
+    /// Uninstalling a remote agent deletes its cache folder while the app it is
+    /// part of goes on.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_a_remote_scan_leaves_nothing_to_write_into_its_cache_folder() {
+        use std::io::Write;
+        let sources = OneAmongTwenty::new();
+        let beside = |name: &str| sources.home.with_file_name(name);
+        let [config, data, cache] = ["config", "data", "source-cache"].map(beside);
+        let settings = scanner::ScannerSettings::default();
+        let fingerprint = crate::RemoteSourceContextV1::preview_fingerprint(
+            &sources.home,
+            &config,
+            &data,
+            &cache,
+            &settings,
+        )
+        .unwrap();
+        let context = crate::RemoteSourceContextV1::new(
+            &sources.home,
+            &config,
+            &data,
+            &cache,
+            settings,
+            crate::RemoteSourceScopeTokenV1::new(fingerprint, 1),
+        )
+        .unwrap();
+        let query = crate::RemoteUsageQueryV1 {
+            clients: vec!["claude".to_owned()],
+            start_date: "2026-10-01".to_owned(),
+            end_date_exclusive: "2026-10-02".to_owned(),
+            timezone: "UTC".to_owned(),
+            tzdb_revision: "2026c".to_owned(),
+        };
+        let pricing = crate::RemotePricingSnapshot::from_cache_root(beside("pricing"));
+        let scan = || {
+            crate::aggregate_remote_usage_from_source_v1(&context, &query, &pricing).unwrap();
+        };
+
+        let _hold = HoldSources::on();
+        scan();
+        scan();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sources.path)
+            .unwrap()
+            .write_all(claude_turn("two", 2).as_bytes())
+            .unwrap();
+        scan();
+        std::fs::remove_dir_all(&cache).expect("control: the scans wrote it");
+        assert!(crate::flush_pending_cache_writes());
+        assert!(!cache.exists(), "a deleted cache came back");
+    }
+
+    /// New content with the size and modification time of the old.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_held_sources_are_not_served_for_a_file_that_only_looks_the_same() {
+        let sources = OneAmongTwenty::new();
+        let path = &sources.path;
+        let looks = || {
+            let metadata = std::fs::metadata(path).unwrap();
+            (metadata.len(), metadata.modified().unwrap())
+        };
+        let set_modified = |path: &Path, time| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let _hold = HoldSources::on();
+        assert_eq!(sources.settle(), [1]);
+
+        let before = looks();
+        std::fs::write(path, claude_turn("one", 2)).unwrap();
+        set_modified(path, before.1);
+        assert_eq!(looks(), before, "control: rewritten in place");
+        assert_eq!(sources.scan().0, [2]);
+        assert_eq!(sources.settle(), [2]);
+
+        // The same key, so that the retained turn of the old content does not
+        // come back beside the new one.
+        let replacement = path.with_extension("new");
+        std::fs::write(&replacement, claude_turn("one", 3)).unwrap();
+        set_modified(&replacement, before.1);
+        std::fs::rename(&replacement, path).unwrap();
+        assert_eq!(looks(), before, "control: renamed over");
+        assert_eq!(sources.scan().0, [3]);
+        assert_eq!(sources.settle(), [3]);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, claude_turn("one", 4)).unwrap();
+        set_modified(path, before.1);
+        assert_eq!(looks(), before, "control: deleted and created again");
+        assert_eq!(sources.scan().0, [4]);
+        assert_eq!(sources.settle(), [4]);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[serial_test::serial]
+    fn test_nothing_is_held_from_a_volume_that_does_not_qualify() {
+        let sources = OneAmongTwenty::new();
+        sources.scan(); // writes the cache shards
+        let _hold = HoldSources::on();
+        *message_cache::TEST_UNTRUSTED.lock().unwrap() = Some(".claude");
+        for _ in 0..3 {
+            let (own, shards) = sources.scan();
+            assert_eq!(own, [1]);
+            assert!(shards > 1, "every source is looked up in the cache: {shards}");
+        }
+        *message_cache::TEST_UNTRUSTED.lock().unwrap() = None;
+        assert_eq!(sources.settle(), [1], "control: the same files qualify");
     }
 
     // Issue #6: the agents report must dedup the simple_lane! clients
@@ -20380,7 +21413,8 @@ mod tests {
     /// the shipping report cold and warm, and the count lane. The cold report
     /// stores each archive as a complete cache entry that the next scan hits
     /// exactly (its decoded length never equals the archive's size, which is
-    /// what a plain rollout's entry is checked against).
+    /// what a plain rollout's entry is checked against). An archive beside its
+    /// plain file is not read at all.
     #[test]
     #[serial_test::serial]
     fn codex_compressed_rollouts_count_like_plain_ones_on_every_lane() {
@@ -20460,6 +21494,10 @@ mod tests {
                 let cache = message_cache::SourceMessageCache::load();
                 let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
                 for archive in &archives {
+                    if keep_plain == Some(true) {
+                        assert!(cache.get(identity, archive).is_none());
+                        continue;
+                    }
                     let entry = cache.get(identity, archive).expect("archive cached");
                     let fingerprint = message_cache::SourceFingerprint::from_path(archive).unwrap();
                     assert!(
@@ -21526,8 +22564,9 @@ mod tests {
         assert_eq!(msg.cost_source, CostSource::Estimated);
     }
 
-    /// Both pricing seams, the shared one and the streaming scan's cache, must
-    /// price a message at the rates in force when it was sent.
+    /// Every pricing path must price a message at the rates in force when it
+    /// was sent: the shared one, the streaming scan's cache, and that cache once
+    /// it is full and prices without storing.
     #[test]
     fn test_apply_pricing_uses_the_rates_in_force_at_the_message_timestamp() {
         let row = |off_peak: bool| -> pricing::ModelPricing {
@@ -21575,9 +22614,15 @@ mod tests {
             );
             let mut shared = message.clone();
             apply_pricing_if_available(&mut shared, Some(&service));
-            let mut streamed = message;
+            let mut streamed = message.clone();
             ScanPricingCache::new(Some(&service)).apply_pricing_if_available(&mut streamed);
             assert_eq!(shared.cost, streamed.cost);
+            let mut uncached = message;
+            let mut full = ScanPricingCache::new(Some(&service));
+            full.total_entries = ScanPricingCache::MAX_ENTRIES;
+            full.apply_pricing_if_available(&mut uncached);
+            assert!(full.entries.is_empty());
+            assert_eq!(shared.cost, uncached.cost);
             assert_eq!(shared.cost_source, CostSource::Estimated);
             shared.cost
         };
@@ -23115,7 +24160,7 @@ mod tests {
         set_mtime_relative_to_agy_threshold(&cli_db, db_offset_ms);
         if let Some(offset) = wal_offset_ms {
             let wal = temp_dir.path().join("conv.db-wal");
-            std::fs::File::create(&wal).unwrap();
+            std::fs::write(&wal, b"frames").unwrap();
             set_mtime_relative_to_agy_threshold(&wal, offset);
         }
         let claude_log = temp_dir.path().join("session.jsonl");
@@ -23153,6 +24198,34 @@ mod tests {
     #[test]
     fn test_modified_after_keeps_antigravity_cli_dbs_on_windows() {
         assert!(antigravity_cli_db_survives_prune(-2_000, Some(-1_000)));
+    }
+
+    /// Reading a database makes an empty `-wal` with the present time. That is
+    /// not new usage, for the pruning or for the change token.
+    #[test]
+    fn a_fresh_empty_wal_makes_no_antigravity_cli_db_recent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("conv.db");
+        std::fs::write(&db, b"x").unwrap();
+        set_mtime_relative_to_agy_threshold(&db, -5_000);
+        let mut scan = scanner::ScanResult::default();
+        scan.get_mut(ClientId::AntigravityCli).push(db.clone());
+        let state = || {
+            (
+                super::antigravity_cli_db_mtime_ms(&db),
+                super::latest_source_mtime_ms_from_scan(&scan),
+                super::local_source_change_token_inner(&scan).unwrap(),
+            )
+        };
+        let without = state();
+        assert_eq!(without.0, Some(AGY_PRUNE_THRESHOLD_MS - 5_000));
+
+        let wal = dir.path().join("conv.db-wal");
+        std::fs::write(&wal, b"").unwrap();
+        assert_eq!(state(), without, "an empty -wal");
+        std::fs::write(&wal, b"frames").unwrap();
+        let with = state();
+        assert!(with.0 > without.0 && with.1 > without.1 && with.2 != without.2);
     }
 
     #[test]
@@ -25419,6 +26492,100 @@ mod tests {
         latest_source_mtime_ms_probes_grok_sibling("events.jsonl");
     }
 
+    // Nanako0129/syrtis#704: Grok Build 2.x writes only agent-host snapshots.
+    #[test]
+    #[serial_test::serial]
+    fn grok_agent_host_usage_reaches_every_lane_and_follows_its_siblings() {
+        let source_home = tempfile::TempDir::new().unwrap();
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", cache_home.path().as_os_str()),
+            ("TOKSCALE_CONFIG_DIR", cache_home.path().as_os_str()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", std::ffi::OsStr::new("1")),
+        ]);
+        let home = source_home.path().to_str().unwrap().to_string();
+        let clients = vec!["grok".to_string()];
+        let settings = scanner::ScannerSettings::default();
+
+        // Session `resumed` ran one turn under 1.x and a second one under 2.x,
+        // whose snapshot lists both.
+        let legacy = source_home
+            .path()
+            .join(".grok/sessions/%2Ftmp%2Fproject/resumed");
+        let agent_host = source_home.path().join(".grok/agent-host/sessions/resumed");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&agent_host).unwrap();
+        std::fs::write(
+            legacy.join("updates.jsonl"),
+            r#"{"method":"session/update","params":{"sessionId":"resumed","update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":60,"reasoningTokens":4,"totalTokens":110}},"_meta":{"agentTimestampMs":1700000001000}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_host.join("usage.json"),
+            r#"{"updatedAt":"2023-11-14T22:30:00Z",
+              "session":{"inputTokens":400,"outputTokens":30,"cachedReadTokens":160,"reasoningTokens":9},
+              "turns":[
+                {"turnId":"a","endedAt":"2023-11-14T22:13:25Z","inputTokens":100,"outputTokens":10,"cachedReadTokens":60,"reasoningTokens":4,"primaryModelId":"grok-4.7"},
+                {"turnId":"b","endedAt":"2023-11-14T22:30:00Z","inputTokens":300,"outputTokens":20,"cachedReadTokens":100,"reasoningTokens":5,"primaryModelId":"grok-4.7"}
+              ]}"#,
+        )
+        .unwrap();
+
+        let options = || LocalParseOptions {
+            home_dir: Some(home.clone()),
+            use_env_roots: false,
+            clients: Some(clients.clone()),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: settings.clone(),
+            modified_after: None,
+        };
+        let lanes = || {
+            let materialized = parse_all_messages_with_pricing_with_env_strategy(
+                &home, &clients, None, false, &settings, None,
+            );
+            let mut streamed = Vec::new();
+            scan_messages_streaming(
+                &home,
+                &clients,
+                None,
+                false,
+                &settings,
+                &|_| true,
+                &mut |message| streamed.push(message.clone()),
+            );
+            let counted: i64 = parse_local_clients(options())
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum();
+            assert_eq!(materialized, streamed);
+            assert_eq!(counted, 430);
+            assert_eq!(
+                streamed.iter().map(|m| m.tokens.total()).sum::<i64>(),
+                430
+            );
+            streamed
+        };
+        let first = lanes();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].model_id, "grok-4.7");
+        assert_eq!(first[1].workspace_key, None);
+        assert_eq!(lanes(), first, "cache hits must report the same rows");
+
+        // `meta.json` arrives later, and `usage.json` does not change.
+        let token = local_source_change_token(&options()).unwrap();
+        std::fs::write(
+            agent_host.join("meta.json"),
+            r#"{"workspacePaths":["/tmp/project"]}"#,
+        )
+        .unwrap();
+        assert_ne!(local_source_change_token(&options()).unwrap(), token);
+        assert_eq!(lanes()[1].workspace_key.as_deref(), Some("/tmp/project"));
+    }
+
     #[test]
     #[serial_test::serial]
     fn grok_streaming_cache_hits_refresh_derived_date_before_filtering() {
@@ -25601,7 +26768,7 @@ mod tests {
             .all(|message| { message.cost == 0.0 && message.cost_source == CostSource::Unknown }));
         let provider_raw = sessions::grok::parse_grok_file(&provider_updates);
         assert_eq!(provider_raw.len(), 1);
-        assert_eq!(provider_raw[0].cost, 1.25);
+        assert_eq!(provider_raw[0].cost, 0.125);
         assert_eq!(provider_raw[0].cost_source, CostSource::ProviderReported);
 
         let mut litellm = HashMap::new();
@@ -25715,7 +26882,7 @@ mod tests {
             .iter()
             .map(|message| message.cost)
             .sum::<f64>();
-        assert!((total_cost - (1.25 + expected_estimated_cost)).abs() < 1e-12);
+        assert!((total_cost - (0.125 + expected_estimated_cost)).abs() < 1e-12);
 
         let entries = aggregate_model_usage_entries(cold_materialized.clone(), &GroupBy::Model);
         let mut models = entries
@@ -26061,7 +27228,7 @@ mod tests {
         let db = profile_dir.join("state.db");
         let wal = profile_dir.join("state.db-wal");
         std::fs::File::create(&db).unwrap();
-        std::fs::File::create(&wal).unwrap();
+        std::fs::write(&wal, b"frames").unwrap();
 
         let db_time =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -28990,7 +30157,7 @@ mod tests {
         let db = db_dir.join("db.sqlite");
         let wal = db_dir.join("db.sqlite-wal");
         std::fs::File::create(&db).unwrap();
-        std::fs::File::create(&wal).unwrap();
+        std::fs::write(&wal, b"frames").unwrap();
 
         let db_time =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -30563,9 +31730,8 @@ mod tests {
             LocalTailScanOutcome::Unchanged { source_token } if source_token == tok_after_compact
         ));
 
-        // A tick holds appends back; a save over the isolated root writes them.
-        message_cache::SourceMessageCache::open_from_root(Some(isolated_cache.path()))
-            .save_if_dirty();
+        // A tick holds appends back until they are flushed.
+        assert!(crate::flush_pending_cache_writes());
 
         // Cache shards must be written ONLY under isolated_cache, never global_home.
         assert!(

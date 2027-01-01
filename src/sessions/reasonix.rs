@@ -85,7 +85,7 @@ fn non_negative(value: i64) -> i64 {
 }
 
 pub fn parse_reasonix_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::source_health::open(path) else {
         return Vec::new();
     };
 

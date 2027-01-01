@@ -71,7 +71,7 @@ struct HindsightRecord {
 /// Malformed rows and rows with unparseable timestamps or empty identities are
 /// skipped defensively.
 pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::source_health::open(path) else {
         return Vec::new();
     };
 

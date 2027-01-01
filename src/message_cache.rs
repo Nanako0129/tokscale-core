@@ -1,5 +1,6 @@
 use crate::clients::ClientId;
 use crate::sessions::codex::CodexParseState;
+use crate::source_health::{classify_io, ReadErrorClass, ReadLog};
 use crate::UnifiedMessage;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -231,6 +232,23 @@ pub(crate) struct RelatedFileFingerprint {
 pub(crate) const GROK_METADATA_SIBLINGS: [&str; 3] =
     ["signals.json", "summary.json", "events.jsonl"];
 
+/// The files beside a Grok source that its parser also reads. The unified log
+/// has none.
+pub(crate) fn grok_metadata_siblings(path: &Path) -> &'static [&'static str] {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("unified.jsonl") => &[],
+        Some("usage.json") => &["meta.json", "grok-session-model"],
+        _ => &GROK_METADATA_SIBLINGS,
+    }
+}
+
+fn grok_sibling_paths(path: &Path) -> impl Iterator<Item = (String, PathBuf)> + '_ {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    grok_metadata_siblings(path)
+        .iter()
+        .map(move |name| (name.to_string(), parent.join(name)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FingerprintStatus {
     /// Size and nanosecond mtime still match for the source and every parser
@@ -316,18 +334,15 @@ impl SourceFingerprint {
         Self::from_path_with_related_mode(path, related, ContentHashMode::SamplesOnly)
     }
 
-    /// Fingerprint for a Grok `updates.jsonl` session and every sibling read by
-    /// its parser for rollup and session metadata.
+    /// Fingerprint for a Grok source and every sibling read by its parser for
+    /// rollup and session metadata.
     #[cfg(test)]
     pub(crate) fn from_grok_path(path: &Path) -> Option<Self> {
-        if path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-            return Self::from_path_samples_only(path);
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let related_paths = ["signals.json", "summary.json", "events.jsonl"]
-            .into_iter()
-            .map(|name| (name.to_string(), parent.join(name)));
-        Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)
+        Self::from_path_with_related_mode(
+            path,
+            grok_sibling_paths(path),
+            ContentHashMode::SamplesOnly,
+        )
     }
 
     /// Fingerprint for a Kiro source file. IDE sessions consume a sibling
@@ -535,14 +550,7 @@ impl SourceFingerprint {
         cached: Option<&Self>,
         mode: ContentHashMode,
     ) -> Option<FingerprintStatus> {
-        if path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl") {
-            return Self::check_path_with_related_mode(path, std::iter::empty(), cached, mode);
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let related_paths = ["signals.json", "summary.json", "events.jsonl"]
-            .into_iter()
-            .map(|name| (name.to_string(), parent.join(name)));
-        Self::check_path_with_related_mode(path, related_paths, cached, mode)
+        Self::check_path_with_related_mode(path, grok_sibling_paths(path), cached, mode)
     }
 
     pub(crate) fn check_kiro_path_samples_only(
@@ -686,17 +694,61 @@ impl SourceFingerprint {
     }
 }
 
-/// Identity and change times of one file. A write moves the change time, which
-/// no API can set back, and a rename over the path changes the inode. A store
-/// through a memory map moves it only once the page is written back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS stamps
+#[cfg(windows)]
+#[path = "file_stamp_windows.rs"]
+mod windows_stamp;
+
+/// NTFS has 128-bit file identifiers to give; `held_file` has another format
+/// number for them.
+#[cfg(windows)]
+type FileId = [u64; 2];
+#[cfg(not(windows))]
+type FileId = u64;
+
+/// Identity and change times of one file. A write moves the change time, and a
+/// rename over the path changes the identifier.
+///
+/// On macOS no API can set the change time back, and a store through a memory
+/// map moves it once the page is written back. On NTFS neither holds: a program
+/// can set it back, and a store through a map does not move it at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // no stamps
 pub(crate) struct FileStamp {
+    /// The device number; on Windows the volume serial number.
     dev: u64,
-    ino: u64,
+    ino: FileId,
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn device(&self) -> u64 {
+        self.dev
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Not on Windows: a volume keeps its serial number across restarts and
+    /// drive letters, so another one is another volume.
+    pub(crate) fn move_device(&mut self, from: u64, to: u64) {
+        if !cfg!(windows) && self.dev == from {
+            self.dev = to;
+        }
+    }
+}
+
+/// The versions that decide whether cached Claude and Codex messages are what
+/// this build would parse.
+pub(crate) fn cache_generation() -> Vec<u32> {
+    vec![
+        CACHE_FORMAT_VERSION,
+        CLAUDE_CACHE_FORMAT_VERSION,
+        parser_version(ClientId::Claude),
+        parser_version(ClientId::Codex),
+    ]
 }
 
 struct VerifiedSource {
@@ -709,7 +761,7 @@ struct VerifiedSource {
 const STAMP_SETTLE_SECS: i64 = 2;
 
 /// The files a Grok fingerprint reads, `None` per absent sibling. `None`
-/// overall (always, outside macOS) means nothing can be remembered.
+/// overall (always, outside macOS and Windows) means nothing can be remembered.
 fn grok_file_stamps(path: &Path) -> Option<Vec<Option<FileStamp>>> {
     grok_fingerprint_files(path)
         .iter()
@@ -718,12 +770,9 @@ fn grok_file_stamps(path: &Path) -> Option<Vec<Option<FileStamp>>> {
 }
 
 fn grok_fingerprint_files(path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![path.to_path_buf()];
-    if path.file_name().and_then(|name| name.to_str()) != Some("unified.jsonl") {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        files.extend(GROK_METADATA_SIBLINGS.map(|name| parent.join(name)));
-    }
-    files
+    std::iter::once(path.to_path_buf())
+        .chain(grok_sibling_paths(path).map(|(_, sibling)| sibling))
+        .collect()
 }
 
 /// `Some(None)` for a file that does not exist.
@@ -743,7 +792,10 @@ pub(crate) fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) use windows_stamp::file_stamp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn file_stamp(_path: &Path) -> Option<Option<FileStamp>> {
     None
 }
@@ -760,10 +812,14 @@ pub(crate) fn resolved_cache_root(
 
 /// The stamps of one namespace's shard files. Each save replaces a shard's
 /// file, so an unchanged stamp means that no process has written to it.
+#[derive(Clone)]
 pub(crate) struct ShardStamps {
     identity: CacheIdentity,
-    by_index: Vec<Option<Option<FileStamp>>>,
+    by_index: SavedShardStamps,
 }
+
+/// The stamps alone, as `held_file` saves them. `None` is one not to trust.
+pub(crate) type SavedShardStamps = Vec<Option<Option<FileStamp>>>;
 
 impl ShardStamps {
     /// Take them before reading the shards: a write in between then counts as
@@ -772,7 +828,7 @@ impl ShardStamps {
         // Elsewhere a stamp may be an old answer of the file system's own cache.
         let folder = cache_root
             .map(|root| root.join(CACHE_SHARD_DIRNAME).join(identity.namespace))
-            .filter(|folder| on_local_apfs(folder));
+            .filter(|folder| on_trusted_volume(folder, None));
         let by_index = (0..CACHE_SHARD_COUNT)
             .map(|index| file_stamp(&folder.as_ref()?.join(shard_filename(index))))
             .collect();
@@ -781,27 +837,54 @@ impl ShardStamps {
 
     /// The shard `path` is cached in, and its stamp if there is one to trust.
     pub(crate) fn of(&self, path: &Path) -> Option<(usize, Option<FileStamp>)> {
-        let index = CacheKey::new(self.identity, path).shard().index;
+        let index = self.index_of(path);
         Some((index, self.by_index[index]?))
     }
 
     pub(crate) fn is_current(&self, (index, stamp): (usize, Option<FileStamp>)) -> bool {
-        self.by_index[index] == Some(stamp)
+        self.by_index.get(index) == Some(&Some(stamp))
+    }
+
+    /// The shards that some process may have written to since `earlier`.
+    pub(crate) fn changed_since(&self, earlier: &SavedShardStamps) -> HashSet<CacheShardKey> {
+        (0..CACHE_SHARD_COUNT)
+            .filter(|&index| {
+                let now = self.by_index[index];
+                now.is_none() || earlier.get(index) != Some(&now)
+            })
+            .map(|index| CacheShardKey {
+                namespace: self.identity.namespace.to_string(),
+                index,
+            })
+            .collect()
+    }
+
+    /// The stamps, except those of `unsaved` shards: these count as changed
+    /// from then on.
+    pub(crate) fn to_saved(&self, unsaved: &HashSet<usize>) -> SavedShardStamps {
+        let mut stamps = self.by_index.clone();
+        for &index in unsaved {
+            stamps[index] = None;
+        }
+        stamps
+    }
+
+    pub(crate) fn index_of(&self, path: &Path) -> usize {
+        CacheKey::new(self.identity, path).shard().index
     }
 }
 
-/// How many shard files `sources` are spread over.
-pub(crate) fn distinct_shards(sources: &[(CacheIdentity, &Path)]) -> usize {
+/// The shards `sources` are cached in.
+pub(crate) fn shards_of(sources: &[(CacheIdentity, &Path)]) -> HashSet<CacheShardKey> {
     sources
         .iter()
         .map(|(identity, path)| CacheKey::new(*identity, path).shard())
-        .collect::<HashSet<_>>()
-        .len()
+        .collect()
 }
 
 /// Whether unchanged stamps will keep meaning unchanged content: every change
-/// time is settled, and every file is on a local APFS volume, which keeps a
-/// real change time (FAT and network file systems need not).
+/// time is settled, and every file is on a volume whose file system keeps a
+/// real change time (see [`on_trusted_volume`]).
 fn stamps_are_reliable(
     path: &Path,
     stamps: &[Option<FileStamp>],
@@ -820,8 +903,35 @@ pub(crate) fn stamps_settled(
     };
     let settled_before = now.as_secs() as i64 - STAMP_SETTLE_SECS;
     files.iter().zip(stamps).all(|(file, stamp)| {
-        stamp.is_none_or(|stamp| stamp.changed.0 < settled_before && on_local_apfs(file))
+        stamp.is_none_or(|stamp| {
+            stamp.changed.0 < settled_before && on_trusted_volume(file, Some(&stamp))
+        })
     })
+}
+
+/// Paths with a component of this name count as on a volume that does not
+/// qualify. A name, not a folder: a scan may spell a temporary folder through
+/// its links.
+#[cfg(test)]
+pub(crate) static TEST_UNTRUSTED: Mutex<Option<&str>> = Mutex::new(None);
+
+/// A local APFS volume on macOS, a local NTFS one on Windows. FAT and network
+/// file systems need not keep a change time. `stamp` is that of `path`, if it
+/// has been taken.
+fn on_trusted_volume(path: &Path, stamp: Option<&FileStamp>) -> bool {
+    #[cfg(test)]
+    if let Some(name) = *TEST_UNTRUSTED.lock().unwrap_or_else(|p| p.into_inner()) {
+        if path.iter().any(|component| component == name) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    return windows_stamp::on_local_ntfs(path, stamp.map(FileStamp::device));
+    #[cfg(not(windows))]
+    {
+        let _ = stamp;
+        on_local_apfs(path)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -842,7 +952,7 @@ fn on_local_apfs(path: &Path) -> bool {
     stats.f_flags & libc::MNT_LOCAL as u32 != 0 && name.to_bytes() == b"apfs"
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn on_local_apfs(_path: &Path) -> bool {
     false
 }
@@ -856,8 +966,11 @@ fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> 
     let wal_path = append_path_suffix(path, "-wal");
     match fs::metadata(&wal_path) {
         Ok(metadata) if metadata.is_file() => {
+            // SQLite has to open an empty one as well.
             File::open(&wal_path).ok()?;
-            related_paths.push(("-wal".to_string(), wal_path));
+            if metadata.len() > 0 {
+                related_paths.push(("-wal".to_string(), wal_path));
+            }
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -879,7 +992,19 @@ fn copilot_desktop_related_paths(path: &Path) -> Option<Vec<(String, PathBuf)>> 
 impl RelatedFileFingerprint {
     fn from_path(suffix: String, path: &Path, mode: ContentHashMode) -> Option<Self> {
         let cached_path = CachedPath::from_path(path);
+        let absent = |suffix, path| Self {
+            suffix,
+            path,
+            exists: false,
+            size: 0,
+            modified_ns: 0,
+            sample_hashes: Vec::new(),
+            content_hash: [0; 32],
+        };
         match path.metadata() {
+            Ok(metadata) if is_empty_wal(&suffix, metadata.len()) => {
+                Some(absent(suffix, cached_path))
+            }
             Ok(_) => {
                 let (size, modified_ns, sample_hashes, content_hash) =
                     file_fingerprint_parts(path, mode)?;
@@ -893,15 +1018,9 @@ impl RelatedFileFingerprint {
                     content_hash,
                 })
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self {
-                suffix,
-                path: cached_path,
-                exists: false,
-                size: 0,
-                modified_ns: 0,
-                sample_hashes: Vec::new(),
-                content_hash: [0; 32],
-            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(absent(suffix, cached_path))
+            }
             Err(_) => None,
         }
     }
@@ -1000,6 +1119,16 @@ fn metadata_signature(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((metadata.len(), modified_ns))
 }
 
+/// Whether a file, named by its path or its suffix, holds nothing and so counts
+/// as absent: an empty `-wal`.
+/// SQLite deletes the `-wal` when the last connection that may write closes,
+/// and makes a new, empty one, with a new time, when a database is opened to
+/// read. With its time compared, every database another program had only opened
+/// and closed was parsed again: 3,960 of them for 7 with new content.
+pub(crate) fn is_empty_wal(name: impl AsRef<std::ffi::OsStr>, size: u64) -> bool {
+    size == 0 && name.as_ref().as_encoded_bytes().ends_with(b"-wal")
+}
+
 fn related_fingerprint_metadata_matches(
     related_paths: &[(String, PathBuf)],
     cached: &SourceFingerprint,
@@ -1019,7 +1148,14 @@ fn related_fingerprint_metadata_matches(
         if related.path != CachedPath::from_path(related_path) {
             return Some(false);
         }
+        // An entry written before empty files counted as absent can have one.
+        let recorded = related.exists && !is_empty_wal(suffix, related.size);
         match metadata_signature(related_path) {
+            Ok((size, _)) if is_empty_wal(suffix, size) => {
+                if recorded {
+                    return Some(false);
+                }
+            }
             Ok((size, modified_ns)) => {
                 if !related.exists || related.size != size || related.modified_ns != modified_ns {
                     return Some(false);
@@ -1029,7 +1165,7 @@ fn related_fingerprint_metadata_matches(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if related.exists {
+                if recorded {
                     return Some(false);
                 }
             }
@@ -1128,6 +1264,10 @@ pub(crate) struct CacheIdentity {
 }
 
 impl CacheIdentity {
+    pub(crate) fn namespace(self) -> &'static str {
+        self.namespace
+    }
+
     pub(crate) fn for_client(client: ClientId) -> Self {
         Self {
             namespace: client.as_str(),
@@ -1191,7 +1331,11 @@ fn parser_version(client: ClientId) -> u32 {
         // stopping at the first one (upstream `cfe1304a`, #1031). A Grok
         // session file that is never appended to again keeps its fingerprint,
         // so only this bump discards the truncated parse.
-        ClientId::Grok => 4,
+        // 5: `costUsdTicks` is 1e-10 USD, not 1e-9, so stored reported costs
+        // were ten times too high, and `reasoningTokens`, a subset of
+        // `outputTokens`, was counted twice. Grok retains no history, so the
+        // bump is a cold re-parse.
+        ClientId::Grok => 5,
         // 3: `.jsonl.zst` archives (and the `.jsonl.deleted.<ts>.zst` /
         // `.jsonl.reset.<ts>.zst` forms the scanner already matched) were read
         // as plain text and cached as empty; they now decode (upstream #1285).
@@ -1380,7 +1524,7 @@ impl CacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheShardKey {
+pub(crate) struct CacheShardKey {
     namespace: String,
     index: usize,
 }
@@ -1578,6 +1722,29 @@ pub(crate) struct CachedSourceEntry {
 }
 
 impl CachedSourceEntry {
+    /// Whether dropping `other` loses nothing: each of its turns is here too,
+    /// with at least its tokens (one copy can be from before a turn was final).
+    fn has_all_turns_of(&self, other: &Self) -> bool {
+        let turns: HashMap<&str, &crate::TokenBreakdown> = self
+            .messages
+            .iter()
+            .filter_map(|m| Some((m.dedup_key.as_deref()?, &m.tokens)))
+            .collect();
+        self.messages.len() >= other.messages.len()
+            && other.messages.iter().all(|m| {
+                let Some(key) = m.dedup_key.as_deref() else {
+                    return true;
+                };
+                turns.get(key).is_some_and(|mine| {
+                    mine.input >= m.tokens.input
+                        && mine.output >= m.tokens.output
+                        && mine.cache_read >= m.tokens.cache_read
+                        && mine.cache_write >= m.tokens.cache_write
+                        && mine.reasoning >= m.tokens.reasoning
+                })
+            })
+    }
+
     pub(crate) fn new(
         identity: CacheIdentity,
         path: &Path,
@@ -1922,12 +2089,16 @@ enum DeletionReason {
 }
 
 /// The longest a tick's append-only results stay unwritten while this process
-/// runs, whether or not a full refresh happens.
-const MAX_DEFER: Duration = Duration::from_secs(5 * 60);
+/// runs, whether or not a full refresh happens. Writing one means rewriting
+/// its whole shard, so a session in progress costs its full size each time.
+/// What a crash loses is parsed again from the source, unless the source was
+/// rewritten without it before the next scan.
+const MAX_DEFER: Duration = Duration::from_secs(30 * 60);
 
 /// Entries a tick parsed but did not write, per cache folder. Every loader in
 /// this process lays them over what it reads, and any save that rewrites their
-/// shard merges them in.
+/// shard merges them in. No other save writes them, unless a write failed: full
+/// refreshes come every few minutes, and would undo the wait.
 #[derive(Default)]
 struct PendingWrites {
     roots: HashMap<PathBuf, PendingRoot>,
@@ -1938,6 +2109,10 @@ struct PendingRoot {
     entries: HashMap<CacheKey, CachedSourceEntry>,
     /// When the flusher thread writes them if nothing else has.
     deadline: Instant,
+    /// Set when they are to be written, and gone with them once they are. The
+    /// next full refresh repeats a write that failed: it may hold a turn that
+    /// its source no longer has.
+    write_due: bool,
 }
 
 static PENDING: LazyLock<Mutex<PendingWrites>> = LazyLock::new(Mutex::default);
@@ -1978,6 +2153,7 @@ impl PendingWrites {
             .or_insert_with(|| PendingRoot {
                 entries: HashMap::new(),
                 deadline: Instant::now() + defer_window(),
+                write_due: false,
             });
         if let Some(older) = pending.entries.remove(&key) {
             entry = merge_generations(entry, Some(older));
@@ -2043,7 +2219,7 @@ fn flush_overdue_writes() {
             .collect();
         drop(pending);
         for root in due {
-            SourceMessageCache::open_from_root(Some(&root)).save_if_dirty();
+            SourceMessageCache::open_to_write_held(&root).save_if_dirty();
         }
         pending = pending_writes();
     }
@@ -2055,7 +2231,7 @@ fn flush_overdue_writes() {
 pub fn flush_pending_cache_writes() -> bool {
     let roots: Vec<PathBuf> = pending_writes().roots.keys().cloned().collect();
     for root in &roots {
-        SourceMessageCache::open_from_root(Some(root)).save_if_dirty();
+        SourceMessageCache::open_to_write_held(root).save_if_dirty();
     }
     let pending = pending_writes();
     roots.iter().all(|root| !pending.roots.contains_key(root))
@@ -2079,12 +2255,70 @@ pub(crate) struct SourceMessageCache {
     /// Set by [`Self::load_for_sources`]: the only shards it read. A lookup
     /// outside them would miss silently, so debug builds assert on it.
     bounded_shards: Option<HashSet<CacheShardKey>>,
+    /// Set by [`Self::open_to_write_held`] and [`Self::write_held_too`]: its
+    /// save writes every held entry.
+    writes_held: bool,
     /// Dirty keys of a bounded cache that were not plain appends, so their
     /// shard is written by this save.
     urgent_keys: HashSet<CacheKey>,
+    /// The roots this scan walks. A missing source counts as deleted only
+    /// under one of them that is itself still readable.
+    scan_roots: Vec<PathBuf>,
+    /// What the scan using this cache could not read.
+    pub(crate) reads: ReadLog,
+    /// Shards that failed to load. This cache never saves them: what it holds
+    /// for them lacks what only the file has.
+    unreadable_shards: HashSet<CacheShardKey>,
+    /// Namespaces whose lock or directory could not be read.
+    unloaded_namespaces: HashSet<&'static str>,
+}
+
+/// Whether a cached source was deleted, as opposed to being out of reach: an
+/// unmounted disk or a revoked permission must not drop the history only the
+/// cache still holds. A path under no known root is kept.
+pub(crate) fn source_is_deleted(path: &Path, roots: &[PathBuf]) -> bool {
+    let not_found = |result: std::io::Result<fs::Metadata>| {
+        result.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !not_found(fs::metadata(path)) {
+        return false;
+    }
+    let Some(root) = roots
+        .iter()
+        .filter(|root| path != root.as_path() && path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+    else {
+        return false;
+    };
+    // A link on the way that leads nowhere is a volume that is away, not a
+    // deletion.
+    let dangling = path
+        .ancestors()
+        .take_while(|ancestor| *ancestor != root.as_path())
+        .any(|ancestor| {
+            fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink())
+                && fs::metadata(ancestor).is_err()
+        });
+    !dangling && fs::read_dir(root).is_ok()
 }
 
 impl SourceMessageCache {
+    /// The roots of the scan this cache serves. Call before the first lookup:
+    /// pruning happens as each namespace is loaded.
+    pub(crate) fn set_scan_roots(&mut self, roots: Vec<PathBuf>) {
+        self.scan_roots = roots;
+    }
+
+    /// The entry that stands in for a source whose read failed.
+    pub(crate) fn fallback(
+        &self,
+        identity: CacheIdentity,
+        path: &Path,
+    ) -> Option<&CachedSourceEntry> {
+        self.get(identity, path)
+            .filter(|entry| !entry.messages.is_empty())
+    }
+
     /// A lazy cache for the streaming report path: reads no shard here.
     ///
     /// Each lane calls [`Self::ensure_namespace_loaded`] before its first
@@ -2097,6 +2331,19 @@ impl SourceMessageCache {
 
     pub(crate) fn open_from_root(cache_root: Option<&Path>) -> Self {
         Self::open_with_root(cache_root.map(Path::to_path_buf), true)
+    }
+
+    /// Makes the save of this cache write every held entry of its folder.
+    pub(crate) fn write_held_too(&mut self) {
+        self.writes_held = true;
+    }
+
+    /// A cache with nothing of its own, to write what [`PENDING`] owes `root`.
+    fn open_to_write_held(root: &Path) -> Self {
+        Self {
+            writes_held: true,
+            ..Self::open_from_root(Some(root))
+        }
     }
 
     fn open_with_root(cache_root: Option<PathBuf>, cache_root_is_resolved: bool) -> Self {
@@ -2125,6 +2372,52 @@ impl SourceMessageCache {
         self.read_namespace_locked(&root, identity);
         self.overlay(pending);
         self.prune_missing_files_in(Some(identity.namespace));
+        self.prune_second_names(identity);
+    }
+
+    /// Prunes entries of sources that this scan does not cover and that are
+    /// also cached under their real path. A config folder that links to another
+    /// one leaves a full second set when it is removed from the settings, and
+    /// nothing else ever drops it, because its paths still exist. Turns that
+    /// only such an entry has are kept.
+    fn prune_second_names(&mut self, identity: CacheIdentity) {
+        if self.scan_roots.is_empty() {
+            return;
+        }
+        let mut real_folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut second_names = Vec::new();
+        for (key, entry) in &self.entries {
+            if key.namespace != identity.namespace {
+                continue;
+            }
+            let path = key.path.to_path_buf();
+            if self.scan_roots.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let real = real_folders
+                .entry(folder.to_path_buf())
+                .or_insert_with(|| fs::canonicalize(folder).ok());
+            if let Some(real) = real.as_ref().filter(|real| real.as_path() != folder) {
+                let real = CacheKey::new(identity, &real.join(name));
+                if self
+                    .entries
+                    .get(&real)
+                    .is_some_and(|real| real.has_all_turns_of(entry))
+                {
+                    second_names.push((key.clone(), entry.fingerprint.clone()));
+                }
+            }
+        }
+        for (key, fingerprint) in second_names {
+            self.entries.remove(&key);
+            self.dirty_keys.remove(&key);
+            self.deleted_keys
+                .insert(key, DeletionReason::Invalidated(fingerprint));
+            self.dirty = true;
+        }
     }
 
     fn read_namespace_locked(&mut self, root: &Path, identity: CacheIdentity) {
@@ -2136,6 +2429,7 @@ impl SourceMessageCache {
                 &shard_root,
                 &error,
             );
+            self.record_unloaded(identity, &shard_root, &error);
             return;
         }
         let lock_file = match OpenOptions::new()
@@ -2152,11 +2446,13 @@ impl SourceMessageCache {
                     &lock_path,
                     &error,
                 );
+                self.record_unloaded(identity, &lock_path, &error);
                 return;
             }
         };
         if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
+            self.record_unloaded(identity, &lock_path, &error);
             return;
         }
         self.read_namespace_with_mode(
@@ -2279,7 +2575,12 @@ impl SourceMessageCache {
     /// so entries of deleted sources in unread shards stay on disk until a
     /// full load.
     pub(crate) fn load_for_sources(sources: &[(CacheIdentity, &Path)]) -> Self {
-        Self::load_with_root_and_limit_for(cache_dir(), MAX_CACHE_SHARD_BYTES, false, Some(sources))
+        Self::load_with_root_and_limit_for(
+            cache_dir(),
+            MAX_CACHE_SHARD_BYTES,
+            false,
+            Some(shards_of(sources)),
+        )
     }
 
     pub(crate) fn load_for_sources_from_root(
@@ -2290,7 +2591,20 @@ impl SourceMessageCache {
             cache_root.map(Path::to_path_buf),
             MAX_CACHE_SHARD_BYTES,
             true,
-            Some(sources),
+            Some(shards_of(sources)),
+        )
+    }
+
+    /// Like [`Self::load_for_sources_from_root`], with the shards themselves.
+    pub(crate) fn load_shards_from_root(
+        cache_root: Option<&Path>,
+        shards: HashSet<CacheShardKey>,
+    ) -> Self {
+        Self::load_with_root_and_limit_for(
+            cache_root.map(Path::to_path_buf),
+            MAX_CACHE_SHARD_BYTES,
+            true,
+            Some(shards),
         )
     }
 
@@ -2314,19 +2628,12 @@ impl SourceMessageCache {
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,
         cache_root_is_resolved: bool,
-        only: Option<&[(CacheIdentity, &Path)]>,
+        only: Option<HashSet<CacheShardKey>>,
     ) -> Self {
-        let wanted: Option<HashSet<CacheShardKey>> = only.map(|sources| {
-            sources
-                .iter()
-                .map(|(identity, path)| CacheKey::new(*identity, path).shard())
-                .collect()
-        });
         // Copied before reading, so a save in between is in the shard instead.
         let pending = cache_root.as_deref().map_or_else(Vec::new, |root| {
             Self::pending_entries(root, |key| {
-                wanted
-                    .as_ref()
+                only.as_ref()
                     .is_none_or(|shards| shards.contains(&key.shard()))
             })
         });
@@ -2340,9 +2647,9 @@ impl SourceMessageCache {
         cache_root: Option<PathBuf>,
         max_shard_bytes: u64,
         cache_root_is_resolved: bool,
-        only: Option<&[(CacheIdentity, &Path)]>,
+        only: Option<HashSet<CacheShardKey>>,
     ) -> Self {
-        let failed_load = || Self {
+        let unloaded = || Self {
             cache_root: if cache_root_is_resolved {
                 cache_root.clone()
             } else {
@@ -2351,8 +2658,33 @@ impl SourceMessageCache {
             cache_root_is_resolved,
             ..Self::default()
         };
+        let failed_load = |path: &Path, error: &std::io::Error| {
+            let mut cache = unloaded();
+            match &only {
+                Some(shards) => {
+                    let namespaces: HashSet<&str> =
+                        shards.iter().map(|shard| shard.namespace.as_str()).collect();
+                    for identity in namespaces
+                        .into_iter()
+                        .filter_map(CacheIdentity::current_for_namespace)
+                    {
+                        cache.record_unloaded(identity, path, error);
+                    }
+                }
+                // A full load belongs to no one client.
+                None => {
+                    if let Some(class) = classify_io(error) {
+                        cache.reads.record("cache", path, class);
+                        cache
+                            .unloaded_namespaces
+                            .extend(CacheIdentity::all().map(|identity| identity.namespace));
+                    }
+                }
+            }
+            cache
+        };
         let Some(root) = cache_root.as_deref() else {
-            return failed_load();
+            return unloaded();
         };
         let shard_root = root.join(CACHE_SHARD_DIRNAME);
         let lock_path = root.join(CACHE_LOCK_FILENAME);
@@ -2362,7 +2694,7 @@ impl SourceMessageCache {
                 &shard_root,
                 &error,
             );
-            return failed_load();
+            return failed_load(&shard_root, &error);
         }
         let lock_file = match OpenOptions::new()
             .read(true)
@@ -2378,12 +2710,12 @@ impl SourceMessageCache {
                     &lock_path,
                     &error,
                 );
-                return failed_load();
+                return failed_load(&lock_path, &error);
             }
         };
         if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
             warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
-            return failed_load();
+            return failed_load(&lock_path, &error);
         }
 
         let mut cache = Self {
@@ -2397,26 +2729,41 @@ impl SourceMessageCache {
                     cache.read_namespace(&shard_root, identity, max_shard_bytes);
                 }
             }
-            Some(sources) => {
-                let mut read: HashSet<CacheShardKey> = HashSet::new();
-                for (identity, path) in sources {
-                    let shard_key = CacheKey::new(*identity, path).shard();
-                    // Each shard once, however many sources map to it.
-                    if read.insert(shard_key.clone()) {
+            Some(shards) => {
+                for shard_key in &shards {
+                    if let Some(identity) =
+                        CacheIdentity::current_for_namespace(&shard_key.namespace)
+                    {
                         cache.read_shard(
-                            &shard_path(&shard_root, &shard_key),
-                            shard_key,
-                            *identity,
+                            &shard_path(&shard_root, shard_key),
+                            shard_key.clone(),
+                            identity,
                             max_shard_bytes,
                         );
                     }
                 }
-                cache.bounded_shards = Some(read);
+                cache.bounded_shards = Some(shards);
             }
         }
 
         cache.dirty = !cache.rewrite_shards.is_empty();
         cache
+    }
+
+    /// Notes that `identity`'s entries could not be loaded.
+    fn record_unloaded(&mut self, identity: CacheIdentity, path: &Path, error: &std::io::Error) {
+        if let Some(class) = classify_io(error) {
+            self.reads.record(identity.namespace, path, class);
+            self.unloaded_namespaces.insert(identity.namespace);
+        }
+    }
+
+    /// Whether entries of `path` may be on disk but failed to load.
+    pub(crate) fn lacks(&self, identity: CacheIdentity, path: &Path) -> bool {
+        self.unloaded_namespaces.contains(identity.namespace)
+            || self
+                .unreadable_shards
+                .contains(&CacheKey::new(identity, path).shard())
     }
 
     fn pending_entries(
@@ -2475,11 +2822,19 @@ impl SourceMessageCache {
                     &parser_dir,
                     &error,
                 );
+                self.record_unloaded(identity, &parser_dir, &error);
                 return;
             }
         };
 
-        for dir_entry in read_dir.filter_map(Result::ok) {
+        for dir_entry in read_dir {
+            let dir_entry = match dir_entry {
+                Ok(dir_entry) => dir_entry,
+                Err(error) => {
+                    self.record_unloaded(identity, &parser_dir, &error);
+                    continue;
+                }
+            };
             let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
                 continue;
             };
@@ -2554,6 +2909,17 @@ impl SourceMessageCache {
             ShardReadStatus::Invalid(error) => {
                 warn_cache_failure_once("source message cache shard is invalid", path, &error);
                 self.rewrite_shards.insert(shard_key);
+            }
+            // Its sources are parsed again, without the history the shard
+            // holds, so this scan is incomplete. The file stays as it is.
+            ShardReadStatus::Unreadable(error) => {
+                warn_cache_failure_once("source message cache shard is unreadable", path, &error);
+                self.reads.record(
+                    identity.namespace,
+                    path,
+                    classify_io(&error).unwrap_or(ReadErrorClass::Io),
+                );
+                self.unreadable_shards.insert(shard_key);
             }
         }
     }
@@ -2643,8 +3009,32 @@ impl SourceMessageCache {
         self.prune_missing_files_in(None);
     }
 
-    pub(crate) fn is_saved(&self) -> bool {
-        !self.dirty
+    /// The shards of `identity`'s that it could not read, or has changes for
+    /// that are not written. `None` for all.
+    pub(crate) fn unsaved_shards(&self, identity: CacheIdentity) -> Option<HashSet<usize>> {
+        if self.unloaded_namespaces.contains(identity.namespace) {
+            return None;
+        }
+        let of_keys = self.dirty_keys.iter().chain(self.deleted_keys.keys());
+        let shards = of_keys
+            .filter(|key| key.namespace == identity.namespace)
+            .map(CacheKey::shard)
+            .chain(self.rewrite_shards.iter().cloned())
+            .chain(self.unreadable_shards.iter().cloned());
+        Some(
+            shards
+                .filter(|shard| shard.namespace == identity.namespace)
+                .map(|shard| shard.index)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn scan_roots(&self) -> &[PathBuf] {
+        &self.scan_roots
+    }
+
+    pub(crate) fn prune_missing_files_of(&mut self, identity: CacheIdentity) {
+        self.prune_missing_files_in(Some(identity.namespace));
     }
 
     /// Prunes entries whose source is gone, in one namespace or (`None`) all.
@@ -2653,7 +3043,7 @@ impl SourceMessageCache {
             .entries
             .keys()
             .filter(|key| namespace.is_none_or(|namespace| key.namespace == namespace))
-            .filter(|key| !key.path.to_path_buf().exists())
+            .filter(|key| source_is_deleted(&key.path.to_path_buf(), &self.scan_roots))
             .cloned()
             .collect();
 
@@ -2670,7 +3060,9 @@ impl SourceMessageCache {
     }
 
     /// A tick's cache (one from [`Self::load_for_sources`]) holds plain
-    /// appends back in [`PENDING`]; every other save also writes what is held.
+    /// appends back in [`PENDING`]. Held entries are written along with a shard
+    /// that is written anyway, or all by a cache with `writes_held` and, if
+    /// that or a tick's own write failed, by the next full refresh.
     fn save_if_dirty_with_limit(&mut self, max_shard_bytes: u64) {
         let tick = self.bounded_shards.is_some();
         if !self.dirty && tick {
@@ -2688,13 +3080,19 @@ impl SourceMessageCache {
         // Held until the shards are written, so no other thread of this
         // process adds to what this save is about to write and forget.
         let mut pending = pending_writes();
-        if !self.dirty && !pending.roots.contains_key(&root) {
+        let write_due = pending.roots.get_mut(&root).is_some_and(|held| {
+            held.write_due |= self.writes_held;
+            held.write_due && !tick
+        });
+        if !self.dirty && !write_due {
             return;
         }
 
         // A removal also cancels the write that was owed.
         pending.forget(&root, |key, entry| match self.deleted_keys.get(key) {
-            Some(DeletionReason::Missing) => !key.path.to_path_buf().exists(),
+            Some(DeletionReason::Missing) => {
+                source_is_deleted(&key.path.to_path_buf(), &self.scan_roots)
+            }
             Some(DeletionReason::Invalidated(expected)) => entry.fingerprint == *expected,
             None => false,
         });
@@ -2780,13 +3178,15 @@ impl SourceMessageCache {
                     .push(key.clone());
             }
         }
-        // A tick writes held entries only along with a shard it writes anyway.
-        if !tick {
+        if write_due {
             affected_shards.extend(pending_by_shard.keys().cloned());
         }
 
         let mut successful_shards = HashSet::new();
         for shard_key in affected_shards {
+            if self.unreadable_shards.contains(&shard_key) {
+                continue;
+            }
             let Some(identity) = CacheIdentity::current_for_namespace(&shard_key.namespace) else {
                 continue;
             };
@@ -2820,12 +3220,25 @@ impl SourceMessageCache {
                         );
                         HashMap::new()
                     }
+                    // Writing now would drop what only this file holds. The
+                    // shard is not marked saved, so a tick's results are held
+                    // for the next try and a full refresh parses again.
+                    ShardReadStatus::Unreadable(error) => {
+                        warn_cache_failure_once(
+                            "source message cache shard is unreadable",
+                            &final_path,
+                            &error,
+                        );
+                        continue;
+                    }
                 };
 
             if let Some(deleted) = deleted_by_shard.get(&shard_key) {
                 for (key, reason) in deleted {
                     let should_remove = match reason {
-                        DeletionReason::Missing => !key.path.to_path_buf().exists(),
+                        DeletionReason::Missing => {
+                            source_is_deleted(&key.path.to_path_buf(), &self.scan_roots)
+                        }
                         DeletionReason::Invalidated(expected) => merged_entries
                             .get(key)
                             .is_some_and(|entry| entry.fingerprint == *expected),
@@ -2934,6 +3347,7 @@ impl SourceMessageCache {
         pending: &mut PendingWrites,
         unsaved: impl Fn(&CacheKey) -> bool,
     ) {
+        // Only a tick's results are held: see `keep_unsaved`.
         if self.bounded_shards.is_none() {
             return;
         }
@@ -2945,6 +3359,9 @@ impl SourceMessageCache {
             if let Some(entry) = self.entries.get(key) {
                 pending.hold(root, key.clone(), entry.clone());
             }
+        }
+        if let Some(held) = pending.roots.get_mut(root) {
+            held.write_due = true;
         }
     }
 }
@@ -3138,7 +3555,7 @@ pub(crate) fn retained_state_change_token(
                             }
                             empty
                         }
-                        ShardReadStatus::Missing => {
+                        ShardReadStatus::Missing | ShardReadStatus::Unreadable(_) => {
                             if let Ok(mut memo) = retained_shard_memo().lock() {
                                 memo.remove(&path);
                             }
@@ -3196,6 +3613,9 @@ enum ShardReadStatus {
     Missing,
     Stale,
     Invalid(String),
+    /// The file could not be read. It may be intact, so it is never rewritten
+    /// from what was (not) read.
+    Unreadable(std::io::Error),
     Loaded(Vec<CachedSourceEntry>),
 }
 
@@ -3312,6 +3732,18 @@ impl<'de> Deserialize<'de> for SkipByteSeq {
     }
 }
 
+/// A refused file, or a directory in the shard's place, stays that way: it is
+/// treated as invalid, so the next save replaces it. Any other failure may
+/// pass, and the file is left as it is.
+fn shard_read_error(error: std::io::Error) -> ShardReadStatus {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory => {
+            ShardReadStatus::Invalid(error.to_string())
+        }
+        _ => ShardReadStatus::Unreadable(error),
+    }
+}
+
 fn read_shard_with_limit(
     path: &Path,
     identity: CacheIdentity,
@@ -3336,11 +3768,11 @@ fn read_shard_with_limit_mode(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ShardReadStatus::Missing
         }
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => return shard_read_error(error),
     };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => return shard_read_error(error),
     };
     if metadata.len() > max_shard_bytes {
         return ShardReadStatus::Invalid(format!(
@@ -3355,7 +3787,15 @@ fn read_shard_with_limit_mode(
         .deserialize_from(BufReader::new(file))
     {
         Ok(envelope) => envelope,
-        Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+        Err(error) => {
+            return match *error {
+                // A file that ends early is truncated, which is corruption.
+                bincode::ErrorKind::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    shard_read_error(io)
+                }
+                other => ShardReadStatus::Invalid(other.to_string()),
+            };
+        }
     };
     if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
         if envelope.parser_namespace != ClientId::Claude.as_str()
@@ -4873,7 +5313,7 @@ mod tests {
 
     /// A check of a Grok session with `now` moved past the settle window, and
     /// the number of files it sampled.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn grok_check_counting_reads(
         updates: &Path,
         cached: &SourceFingerprint,
@@ -4885,7 +5325,7 @@ mod tests {
         (status, SAMPLE_READS.get())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn test_grok_verified_session_is_not_read_again() {
         let dir = TempDir::new().unwrap();
@@ -4915,7 +5355,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn test_grok_memory_does_not_hide_a_change() {
         let dir = TempDir::new().unwrap();
@@ -4925,6 +5365,10 @@ mod tests {
             let cached = SourceFingerprint::from_grok_path(&updates).unwrap();
             grok_check_counting_reads(&updates, &cached, 10);
             assert_eq!(grok_check_counting_reads(&updates, &cached, 10).1, 0);
+            // `settled_for` skips the two seconds a real scan waits. Windows
+            // moves its file times in steps of up to 16 ms, so a rewrite right
+            // here could keep the change time.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             cached
         };
         let changed = |cached: &SourceFingerprint| {
@@ -6730,6 +7174,7 @@ mod tests {
             ShardReadStatus::Invalid(error) => {
                 panic!("the format-3 payload failed to decode: {error}")
             }
+            ShardReadStatus::Unreadable(error) => panic!("the shard was not read: {error}"),
         }
 
         restore_cache_env(prev_env);
@@ -7225,6 +7670,102 @@ mod tests {
         run_grok_parser_same_fingerprint_rebuild(2);
     }
 
+    /// Parser 4 stored Grok's reported cost ten times too high and counted
+    /// reasoning twice. A finished session keeps its fingerprint, so only the
+    /// version bump replaces that entry.
+    #[test]
+    #[serial_test::serial]
+    fn test_grok_parser_v4_same_fingerprint_rebuilds_cost_and_reasoning() {
+        let temp_home = TempDir::new().unwrap();
+        let prev_env = sandbox_cache_env(temp_home.path());
+        let source_home = TempDir::new().unwrap();
+        let session_dir = source_home
+            .path()
+            .join(".grok/sessions/%2Fworkspace/session-v4");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let source = session_dir.join("updates.jsonl");
+        std::fs::write(
+            &source,
+            "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"session-v4\",\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"usage\":{\"inputTokens\":372794,\"outputTokens\":8021,\"totalTokens\":380815,\"cachedReadTokens\":314112,\"reasoningTokens\":4144,\"costUsdTicks\":2597236000,\"modelUsage\":{\"grok-4.5-build\":{\"inputTokens\":372794,\"outputTokens\":8021,\"totalTokens\":380815,\"cachedReadTokens\":314112,\"reasoningTokens\":4144,\"costUsdTicks\":2597236000}}}},\"_meta\":{\"agentTimestampMs\":1700000002000}}}\n",
+        )
+        .unwrap();
+
+        // Key the cache by the scanner's own spelling of the path (mixed
+        // separators on Windows), not the one the fixture was written with.
+        // Otherwise the parser 4 entry below is never looked up there.
+        let home = source_home.path().to_str().unwrap();
+        let source = crate::scanner::scan_all_clients_with_scanner_settings(
+            home,
+            &["grok".to_string()],
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        )
+        .get(ClientId::Grok)[0]
+            .clone();
+
+        let current = CacheIdentity::for_client(ClientId::Grok);
+        let v4 = CacheIdentity {
+            namespace: current.namespace,
+            parser_version: 4,
+        };
+        let mut v4_message = UnifiedMessage::new_with_dedup(
+            "grok",
+            "grok-4.5-build",
+            "xai",
+            "session-v4",
+            1_700_000_002_000,
+            TokenBreakdown {
+                input: 58_682,
+                output: 8_021,
+                cache_read: 314_112,
+                reasoning: 4_144,
+                ..Default::default()
+            },
+            2.597236,
+            Some("grok:session-v4:turn:p1".to_string()),
+        );
+        v4_message.mark_provider_reported_cost();
+        let fingerprint = SourceFingerprint::from_grok_path(&source).unwrap();
+        let v4_entry =
+            CachedSourceEntry::new(v4, &source, fingerprint, vec![v4_message], Vec::new(), None);
+        let shard = shard_path(
+            &cache_shard_dir().unwrap(),
+            &CacheKey::new(v4, &source).shard(),
+        );
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, v4, &[v4_entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        let mut streamed = Vec::new();
+        crate::scan_messages_streaming(
+            home,
+            &["grok".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+            &|_m: &UnifiedMessage| true,
+            &mut |m: &UnifiedMessage| streamed.push(m.clone()),
+        );
+
+        assert_eq!(streamed.len(), 1);
+        assert!(
+            (streamed[0].cost - 0.2597236).abs() < 1e-12,
+            "got {}",
+            streamed[0].cost
+        );
+        assert_eq!(streamed[0].tokens.output, 3_877);
+        assert_eq!(streamed[0].tokens.reasoning, 4_144);
+        assert_eq!(streamed[0].tokens.total(), 380_815);
+        match read_shard(&shard, current) {
+            ShardReadStatus::Loaded(entries) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].parser_version, 5);
+            }
+            _ => panic!("the scan must rewrite the shard at the current version"),
+        }
+
+        restore_cache_env(prev_env);
+    }
+
     /// Codex parser identity 5 -> 6: turn detection now also recognizes the
     /// `item_completed` `UserMessage` payload Codex 0.145+ emits instead of a
     /// `user_message` event.
@@ -7472,6 +8013,7 @@ mod tests {
         cache.insert(test_entry(identity, &path, "session-1"));
 
         std::fs::remove_file(&path).unwrap();
+        cache.set_scan_roots(vec![path.parent().unwrap().to_path_buf()]);
         cache.prune_missing_files();
 
         assert!(cache.entries.is_empty());
@@ -8450,7 +8992,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::Codex), 6);
         assert_eq!(parser_version(ClientId::Jcode), 4);
         assert_eq!(parser_version(ClientId::Copilot), 6);
-        assert_eq!(parser_version(ClientId::Grok), 4);
+        assert_eq!(parser_version(ClientId::Grok), 5);
         // 2 is the OpenCode 2.x `session_v2` join-table fallback: a database
         // fingerprint unchanged since the `session`-only parse must re-parse
         // instead of replaying the dropped-empty result.
@@ -8858,6 +9400,7 @@ mod tests {
         std::fs::remove_file(&codex_path).unwrap();
 
         let mut lazy = SourceMessageCache::open();
+        lazy.set_scan_roots(vec![source_dir.path().to_path_buf()]);
         lazy.ensure_namespace_loaded(cursor);
         lazy.save_if_dirty();
 
@@ -9318,13 +9861,42 @@ mod tests {
 
         #[test]
         #[serial]
-        fn test_full_refresh_writes_what_ticks_held() {
+        fn test_full_refresh_writes_held_turns_only_with_their_shard() {
             let fixture = Fixture::new();
             fixture.append("turn-2\n");
             fixture.tick_saves(&["t1", "t2"], &[]);
-            // A full refresh that parsed nothing new still writes.
             fixture.full().save_if_dirty();
+            assert_eq!(fixture.on_disk(), ["t1"], "nothing new in the shard");
+            assert_eq!(fixture.seen_by(&fixture.full()), ["t1", "t2"]);
+
+            // Another shard is written; this one stays held.
+            let shard_of = |path: &Path| CacheKey::new(claude(), path).shard();
+            let elsewhere = (0..)
+                .map(|n| fixture.source.with_file_name(format!("other-{n}.jsonl")))
+                .find(|path| shard_of(path) != shard_of(&fixture.source))
+                .unwrap();
+            std::fs::write(&elsewhere, b"turn-9\n").unwrap();
+            let mut cache = fixture.full();
+            cache.insert(CachedSourceEntry::new(
+                claude(),
+                &elsewhere,
+                SourceFingerprint::from_path_samples_only(&elsewhere).unwrap(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ));
+            cache.save_if_dirty();
+            let root = fixture.root.join(CACHE_SHARD_DIRNAME);
+            assert!(shard_path(&root, &shard_of(&elsewhere)).exists());
+            assert_eq!(fixture.on_disk(), ["t1"], "another shard was written");
+
+            // Its own shard is written, so the held turn goes with it.
+            let mut cache = fixture.full();
+            cache.rewrite_shards.insert(shard_of(&fixture.source));
+            cache.dirty = true;
+            cache.save_if_dirty();
             assert_eq!(fixture.on_disk(), ["t1", "t2"]);
+            assert!(!pending_writes().roots.contains_key(&fixture.root));
         }
 
         #[test]
@@ -9386,10 +9958,11 @@ mod tests {
             assert_eq!(fixture.seen_by(&fixture.tick()), ["t1", "t2"]);
             assert_eq!(fixture.seen_by(&fixture.full()), ["t1", "t2"]);
             unblock();
-            assert!(flush_pending_cache_writes());
+            fixture.full().save_if_dirty();
             assert_eq!(fixture.on_disk(), ["t1", "t2"]);
 
-            // A tick's immediate write that fails.
+            // A tick's immediate write that fails. Its source no longer has t1
+            // and t2, so the next full refresh must not leave them in memory.
             std::fs::write(&fixture.source, b"t\n").unwrap();
             let mut cache = fixture.tick();
             cache.insert(fixture.entry(&["t1", "t2", "t3"], &["t1", "t2"]));
@@ -9397,7 +9970,7 @@ mod tests {
             cache.save_if_dirty();
             drop(cache);
             unblock();
-            assert!(flush_pending_cache_writes());
+            fixture.full().save_if_dirty();
             assert_eq!(fixture.on_disk(), ["t1", "t2", "t3"]);
 
             // A full refresh that fails holds nothing: it can be everything.
@@ -9411,7 +9984,7 @@ mod tests {
             // One shard that cannot be written.
             fixture.append("turn-4\n");
             fixture.tick_saves(&["t1", "t2", "t3", "t4"], &[]);
-            fixture.full().save_if_dirty_with_limit(1);
+            SourceMessageCache::open_to_write_held(&fixture.root).save_if_dirty_with_limit(1);
             assert!(pending_writes().roots.contains_key(&fixture.root));
         }
 
@@ -9440,7 +10013,10 @@ mod tests {
             std::fs::remove_file(&fixture.source).unwrap();
 
             // The full load prunes the missing source.
-            fixture.full().save_if_dirty();
+            let mut full = SourceMessageCache::open_from_root(Some(&fixture.root));
+            full.set_scan_roots(vec![fixture.source.parent().unwrap().to_path_buf()]);
+            full.ensure_namespace_loaded(claude());
+            full.save_if_dirty();
             assert!(fixture.on_disk().is_empty());
             assert!(!pending_writes().roots.contains_key(&fixture.root));
         }

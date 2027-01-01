@@ -235,7 +235,9 @@ const REMOTE_DOMAIN: &[u8] = b"tokenbar-remote-source-context-v1";
 ///    `~/Library/Application Support/orca/agy-sessions/*/conversations` (macOS)
 ///    and `<roaming>/orca/agy-sessions/*/conversations` (Windows) are scanned
 ///    under `antigravity-cli` (syrtis #627).
-const RESOLVER_CONTRACT_VERSION: u32 = 7;
+/// 8: Grok Build 2.x sessions, `agent-host/sessions` beside every Grok
+///    `sessions` root (syrtis #704).
+const RESOLVER_CONTRACT_VERSION: u32 = 8;
 
 const ENV_HOME: &str = "HOME";
 const ENV_XDG_DATA_HOME: &str = "XDG_DATA_HOME";
@@ -743,6 +745,13 @@ impl ResolvedLocalSourceContext {
     /// depend on the caller's filter, and a remote producer claims byte-parity
     /// with the pure fold, which has no such fallback.
     pub(crate) fn selection_ignores_report_filter(&self) -> bool {
+        self.injected_remote
+    }
+
+    /// Whether the cache folder is a remote producer's own, which its owner can
+    /// delete while this process goes on. A scan may leave nothing to be
+    /// written into it later.
+    pub(crate) fn cache_folder_can_go(&self) -> bool {
         self.injected_remote
     }
 
@@ -2907,15 +2916,19 @@ mod tests {
         // syrtis #627) moved it again, only through that field. The macOS
         // value was measured on Apple hardware; the Linux value was confirmed
         // by CI's ubuntu-latest leg (run 49279423060).
+        //
+        // `RESOLVER_CONTRACT_VERSION` 7 -> 8 (Grok Build 2.x sessions under
+        // `agent-host/sessions`, syrtis #704) moved it again, only through that
+        // field. Measured on Apple hardware and on x86_64 Linux.
         #[cfg(target_os = "macos")]
         assert_eq!(
             identity,
-            "sc1:9befa45176c1140b441ed59e3dc735de482107ba2bad4aa72afdd1f5fd93b421"
+            "sc1:eead056f7d736c68d0e213a565c2ee576334fe80075329bbd4965614e624b440"
         );
         #[cfg(target_os = "linux")]
         assert_eq!(
             identity,
-            "sc1:28db7f0c3cbf1b59df6675aabf2e3f9f025e947655aea442aee0a261ed852ed8"
+            "sc1:80d9d4b667a3b53fb475a46edbcd8006b25e2e570684c60a2aecbede00f57ef8"
         );
 
         // The raw-byte path encoding, unlike the identity, is genuinely

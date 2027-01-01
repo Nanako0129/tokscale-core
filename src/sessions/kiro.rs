@@ -14,12 +14,12 @@
 
 use super::utils::{back_anchor_timestamp, file_modified_timestamp_ms};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::source_health::NoteSqlite;
 use crate::TokenBreakdown;
-use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -173,7 +173,7 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let fallback_timestamp = file_modified_timestamp_ms(path);
 
-    let mut json_bytes = match std::fs::read(path) {
+    let mut json_bytes = match crate::source_health::read(path) {
         Ok(bytes) => bytes,
         Err(_) => return Vec::new(),
     };
@@ -231,11 +231,11 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
     };
     let mut content_by_message_id: HashMap<String, KiroMessageContent> = HashMap::new();
 
-    if let Ok(jsonl_file) = std::fs::File::open(&jsonl_path) {
+    if let Ok(jsonl_file) = crate::source_health::open(&jsonl_path) {
         let reader = BufReader::new(jsonl_file);
         let mut pending_prompt: Option<(usize, Option<i64>)> = None;
 
-        for line in reader.lines() {
+        for line in crate::sessions::utils::readable_lines(reader) {
             let line = match line {
                 Ok(l) => l,
                 Err(_) => continue,
@@ -494,7 +494,7 @@ pub(crate) fn is_kiro_ide_session_path(path: &Path) -> bool {
 fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let fallback_timestamp = file_modified_timestamp_ms(path);
 
-    let session_json = match std::fs::read_to_string(path) {
+    let session_json = match crate::source_health::read_to_string(path) {
         Ok(contents) => contents,
         Err(_) => return Vec::new(),
     };
@@ -529,10 +529,11 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
     let messages_path = path.with_file_name("messages.jsonl");
-    if !messages_path.is_file() {
+    // Opening a named pipe would wait for a writer.
+    if std::fs::metadata(&messages_path).is_ok_and(|metadata| !metadata.is_file()) {
         return Vec::new();
     }
-    let jsonl_file = match std::fs::File::open(&messages_path) {
+    let jsonl_file = match crate::source_health::open(&messages_path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };
@@ -559,7 +560,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let mut flat_model_id: Option<String> = None;
     let mut flat_assistant_turns = 0i32;
 
-    for line in reader.lines() {
+    for line in crate::sessions::utils::readable_lines(reader) {
         let line = match line {
             Ok(line) => line,
             Err(_) => continue,
@@ -961,7 +962,7 @@ fn kiro_global_storage_workspace(path: &Path) -> Option<String> {
 
 fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
     let fallback_timestamp = file_modified_timestamp_ms(path);
-    let json = match std::fs::read_to_string(path) {
+    let json = match crate::source_health::read_to_string(path) {
         Ok(contents) => contents,
         Err(_) => return Vec::new(),
     };
@@ -1349,11 +1350,11 @@ pub(crate) fn merge_kiro_source_messages(
 }
 
 pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
-    let conn = match Connection::open_with_flags(
+    let conn = match crate::source_health::open_sqlite(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        Ok(c) => c,
+        Ok(conn) => conn,
         Err(err) => {
             warn!(
                 db_path = %db_path.display(),
@@ -1363,9 +1364,12 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Vec::new();
         }
     };
+    if !crate::source_health::sqlite_is_readable(&conn) {
+        return Vec::new();
+    }
 
     let query = "SELECT key, conversation_id, value FROM conversations_v2";
-    let mut stmt = match conn.prepare(query) {
+    let mut stmt = match conn.prepare(query).noted() {
         Ok(s) => s,
         Err(err) => {
             warn!(
@@ -1377,13 +1381,16 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         }
     };
 
-    let rows = match stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    }) {
+    let rows = match stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .noted()
+    {
         Ok(r) => r,
         Err(err) => {
             warn!(
@@ -1397,7 +1404,7 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
     let mut messages = Vec::new();
 
-    for row in rows.flatten() {
+    for row in rows.flat_map(NoteSqlite::noted) {
         let (cwd, conversation_id, json_str) = row;
         let parsed = match serde_json::from_str::<KiroDbConversation>(&json_str) {
             Ok(p) => p,
@@ -1549,6 +1556,7 @@ fn kiro_db_request_count(request_metadata: &Value) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::collections::HashSet;
     use std::fs;
     use std::io::Write;
@@ -1738,6 +1746,28 @@ not valid json at all
         fs::write(&session_path, session_json).unwrap();
         fs::write(sess_path.join("messages.jsonl"), messages_jsonl).unwrap();
         session_path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ide_session_whose_messages_are_a_named_pipe_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new().unwrap();
+        let messages = "{\"role\":\"user\",\"content\":\"hello\"}\n\
+            {\"role\":\"assistant\",\"content\":\"hello back\"}\n";
+        let session = create_ide_session_files(&dir, "w", "sess_1", r#"{"id": "s"}"#, messages);
+        assert_eq!(parse_kiro_file(&session).len(), 1, "control: it is read");
+        let pipe = session.with_file_name("messages.jsonl");
+        fs::remove_file(&pipe).unwrap();
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated string for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(parse_kiro_file(&session).len());
+        });
+        let parsed = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(parsed, Ok(0));
     }
 
     #[test]

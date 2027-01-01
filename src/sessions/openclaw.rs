@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_archive(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::source_health::open(path)?;
     let mut decoder = zstd::stream::read::Decoder::new(file)?;
     decoder.window_log_max(26)?;
     let mut bytes = Vec::new();
@@ -41,7 +41,7 @@ fn transcript_lines(path: &Path) -> Option<Box<dyn Iterator<Item = String>>> {
             .collect();
         return Some(Box::new(lines.into_iter()));
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::source_health::open(path).ok()?;
     // A line that is not valid UTF-8 is skipped and the lines after it are
     // still read, as before; an I/O error ends the file instead of retrying.
     let mut reader = BufReader::new(file);
